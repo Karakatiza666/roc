@@ -54,10 +54,11 @@ const CallKey = struct { method: NameId, subject: ?TypeId };
 
 /// What a contract call resolved to.
 const Resolved = union(enum) {
-    /// A procedure, through its checked evidence edge. A local procedure
-    /// (a method of a type declared in a function body) is the family's
-    /// local value `local`.
-    callable: struct { node: static_dispatch.EvidenceNodeId, fn_ty: TypeId, checked_fn: checked.CheckedTypeId, local: ?u32 = null },
+    /// A procedure, through its checked evidence edge: the call `node` of
+    /// the contract `derivation`, the root's or a nested one's. A local
+    /// procedure (a method of a type declared in a function body) is the
+    /// family's local value `local`.
+    callable: struct { derivation: DerivationId, node: static_dispatch.EvidenceNodeId, fn_ty: TypeId, checked_fn: checked.CheckedTypeId, local: ?u32 = null },
     /// A nested generated derivation, walked structurally by this family.
     structural: DerivationId,
     /// A call checking rejected.
@@ -468,7 +469,7 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
             const resolved: Resolved = switch (call.resolution) {
                 .pending => invariant("a generated codec contract retained an unlinked call"),
                 .checked_error => .{ .checked_error = try convertIn(program, env, call.callable_ty) },
-                .callable => |node| .{ .callable = .{ .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty } },
+                .callable => |node| .{ .callable = .{ .derivation = id, .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty } },
                 .forwarded => |ref| .{ .forwarded = .{
                     .local = @intCast(std.mem.findScalar(u32, forwarded_refs, ref) orelse invariant("a forwarded generated codec call is outside its family's forwarded calls")),
                     .fn_ty = try convertIn(program, env, call.callable_ty),
@@ -988,6 +989,7 @@ pub fn lowerIntrinsic(b: *Builder, intrinsic: checked.IntrinsicId, params: []con
         .field_names_iter => try gen.fieldNamesIter(params[0], null, worker.ret),
         .field_names_for_size => try gen.fieldNamesIter(params[0], params[1], worker.ret),
         .field_name => (try gen.field(params[0], worker.params[0], "name")).value,
+        .code_prim, .code_type_id, .code_ty_of => invariant("Code.prim, Code.type_id and Code.ty_of lower as the constant the description step wrote for each call"),
         // The descriptor-guided walkers (design.md "Dynamic Values In LIR").
         .str_inspect => blk: {
             const text = try b.closedLocal(.str);
@@ -1364,7 +1366,11 @@ const Gen = struct {
                     // A method bound to a computed callable is a call of the
                     // function value its root evaluated.
                     .callable_binding => |binding| {
-                        const value = try b.callableBindingMethodValue(binding, callable.fn_ty);
+                        // The entry wrapper is described at the call's edge
+                        // (design.md "Code Instance Tables").
+                        const edge: checked.LiteralEdge = .{ .derivation_call = .{ .derivation = callable.derivation, .node = callable.node } };
+                        const entry = try program_.callableEvalEntryWorker(b.module, program_.callableEvalBinding(binding), callable.fn_ty);
+                        const value = try b.callableBindingMethodValue(binding, callable.fn_ty, try b.contractCallInstanceWord(check.CodeOutput.CodeEdge.ofLiteralEdge(edge), entry));
                         const ret_ty = fnRet(program_, callable.fn_ty);
                         return .{ .value = try b.emitErasedCall(value, callable.fn_ty, args, ret_ty), .ty = ret_ty };
                     },
@@ -1381,13 +1387,23 @@ const Gen = struct {
                     .from_callable, .through_alias => invariant("a generated codec call's evidence is not resolved"),
                 };
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                // The call's literal arguments are those of its edge in its
+                // own contract: module-level roots, or unread ones in a
+                // template's own instance. No argument is forwarded, as a
+                // relation that mentions a scheme's variable is validated at
+                // each use of the scheme (design.md "Literal Arguments").
+                // Content-equal contracts call at equal types, so the edge
+                // of the family's first contract serves every contract that
+                // shares the family.
+                const edge: checked.LiteralEdge = .{ .derivation_call = .{ .derivation = callable.derivation, .node = callable.node } };
+                if (b.module != self.fam().module) invariant("a generated codec piece is lowered outside its family's module");
+                // The target is described at the same edge (design.md "Code
+                // Instance Tables").
+                const instances = try b.contractCallInstanceWord(check.CodeOutput.CodeEdge.ofLiteralEdge(edge), callee);
                 const instance = switch (node.instantiation) {
-                    .alias => blk: {
-                        if (b.module != self.fam().module) invariant("a generated codec piece is lowered outside its family's module");
-                        break :blk try b.aliasTargetInstance(node, callee, .{ .node = callable.node });
-                    },
-                    .derived_from_callable => |callable_ty| try b.callableDerivedInstance(callee, &.{}, try b.convert(callable_ty)),
-                    .callable, .monomorphic => try b.callInstanceAt(callee, subst, nested, callable.fn_ty, .{ .node = callable.node }),
+                    .alias => try b.aliasTargetInstanceWith(node, callee, edge, instances),
+                    .derived_from_callable => |callable_ty| try b.callableDerivedInstance(callee, &.{}, try b.convert(callable_ty), instances),
+                    .callable, .monomorphic => try b.callInstanceAtWith(callee, subst, nested, callable.fn_ty, edge, instances),
                 };
                 defer b.allocator.free(instance.hidden);
                 const ret_ty = fnRet(program_, callable.fn_ty);

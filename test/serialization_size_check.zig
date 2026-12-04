@@ -40,8 +40,8 @@ const expected_node_payload_align = 4;
 const expected_node_size = 20;
 // Independent descriptor (word and payload), record-field and tag columns add
 // three 24-byte headers.
-const expected_moduleenv_size = 3416; // Includes the serialized source-digest, literal-only expression bits, string-literal dedup table, type-store written flags and tag pattern-only marks, invoking-definitions, callable-checking-fact, top-level-def-owner, checking-dependency, hosted-error origin, numeral-fact, numeral-node index, interpolation-metadata, derived-map-plan, type-store nominal and alias identity, generated-codec-renaming, generated-codec-recurrence, identifier end and fingerprint, erroneous-node, selected-hoisted-root, promoted-local-procedure, platform-requirement solution and identity-variable, and exhaustiveness columns.
-const expected_nodestore_size = 624; // Platform-independent size
+const expected_moduleenv_size = 3616; // Includes the `CodeInlined`, `CodeOutlined`, `CodeProxy` and `Code.Binds` idents, the bound-capture-encoding records, the recorded `Code.prim` and `Code.type_id` calls, the `code_primitives` ident, the reify-only-definition, reify-only-frame and reify-only-text columns, and the serialized source-digest, literal-only expression bits, string-literal dedup table, type-store written flags and tag pattern-only marks, invoking-definitions, callable-checking-fact, top-level-def-owner, checking-dependency, hosted-error origin, slot-kind, numeral-fact, numeral-node index, interpolation-metadata, derived-map-plan, type-store nominal and alias identity, generated-codec-renaming, generated-codec-recurrence, identifier end and fingerprint, erroneous-node, selected-hoisted-root, promoted-local-procedure, platform-requirement solution and identity-variable, and exhaustiveness columns.
+const expected_nodestore_size = 672; // Platform-independent size, with the literal-only expression bits and the recorded `Code.prim` and `Code.type_id` calls
 
 // Compile-time assertions - build will fail if sizes don't match expected values
 comptime {

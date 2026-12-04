@@ -12,7 +12,8 @@
 //! slot holding its divergence, inspect-elision, state-merge and
 //! loop-mutation facts; the module has one slot for its diagnostic-error
 //! facts, whose recovery path follows constant references across units, and
-//! one for its single-source calls.
+//! one for its single-source calls. The module's code facts
+//! (`code_analyses.CodeAnalyses`) live beside them.
 
 const std = @import("std");
 const base = @import("base");
@@ -22,6 +23,7 @@ const collections = @import("collections");
 const canonical = @import("canonical_names.zig");
 const checked_artifact = @import("checked_artifact.zig");
 const checked_bodies = @import("checked_bodies.zig");
+const code_analyses = @import("code_analyses.zig");
 const static_dispatch = @import("static_dispatch_registry.zig");
 
 const Allocator = std.mem.Allocator;
@@ -41,7 +43,7 @@ fn invariant(comptime message: []const u8) noreturn {
 pub const NodeKind = enum(u8) { unreached, expr, pattern, statement };
 
 /// Per-node declaration facts of the module index.
-pub const NodeFlags = packed struct(u8) {
+pub const NodeFlags = packed struct(u16) {
     /// The pattern of a global value definition.
     top_level_def_pattern: bool = false,
     /// A method declaration statement whose right-hand side checking
@@ -61,6 +63,12 @@ pub const NodeFlags = packed struct(u8) {
     /// (`bindsDestructuredSchemeAlias`): set on its statement and on each
     /// binder its pattern binds.
     destructured_alias: bool = false,
+    /// A `Code` site or a `Code.prim`, `Code.type_id` or `Code.ty_of` call
+    /// (`NodeStore.code_reification_sites`, `NodeStore.code_identity_uses`).
+    /// Its value is a compile-time description, so every body analysis reads
+    /// it as a leaf.
+    code_site: bool = false,
+    _padding: u7 = 0,
 };
 
 /// Whether an expression's own kind is a literal or a construction: it does
@@ -256,6 +264,15 @@ pub const ModuleIndex = struct {
         return self.nodeKind(@backingInt(expr)) == .expr;
     }
 
+    /// Whether a `Code.Binds` capture read's encoding runs: the bodies reach
+    /// its site and its read. A read below an expression that checking
+    /// replaced with a runtime error is not reached, so its encoding has no
+    /// plan (`StaticDispatchPlanTable.boundCaptureEncoderPlan`).
+    pub fn reachesBoundCaptureEncoding(self: *const ModuleIndex, encoding: ModuleEnv.BoundCaptureEncoding) bool {
+        return self.reachesExpr(@fromBackingInt(@intCast(encoding.site_node))) and
+            self.reachesExpr(@fromBackingInt(@intCast(encoding.read_expr)));
+    }
+
     pub fn reachesPattern(self: *const ModuleIndex, pattern: PatternId) bool {
         return self.nodeKind(@backingInt(pattern)) == .pattern;
     }
@@ -390,6 +407,11 @@ pub const ModuleIndex = struct {
 
     pub fn isDefault(self: *const ModuleIndex, expr: ExprId) bool {
         return self.flags(@backingInt(expr)).default;
+    }
+
+    /// Whether the expression is a `Code` site or a `Code` identity call.
+    pub fn isCodeSite(self: *const ModuleIndex, expr: ExprId) bool {
+        return self.flags(@backingInt(expr)).code_site;
     }
 
     fn orderTopLevelDef(key: u32, item: TopLevelDef) std.math.Order {
@@ -612,6 +634,25 @@ pub const ModuleIndex = struct {
             }
 
             try self.indexDeclarations();
+            self.indexCodeSites();
+        }
+
+        /// The `Code` sites and identity calls checking recorded. A node
+        /// that checking replaced with a runtime error is not a site: it
+        /// keeps the error. An identity call is a site only while it is a
+        /// call.
+        fn indexCodeSites(self: *Builder) void {
+            const store = &self.env.store;
+            for (store.codeReificationSites()) |site| {
+                const expr: ExprId = @fromBackingInt(@intCast(site.node_idx));
+                if (store.getExpr(expr) == .e_runtime_error) continue;
+                self.node_flags[site.node_idx].code_site = true;
+            }
+            for (store.codeIdentityUses()) |use| {
+                const expr: ExprId = @fromBackingInt(@intCast(use.call));
+                if (store.getExpr(expr) != .e_call) continue;
+                self.node_flags[use.call].code_site = true;
+            }
         }
 
         fn beginUnit(self: *Builder, kind: UnitKind, root: u32) Allocator.Error!UnitId {
@@ -1178,6 +1219,12 @@ pub const BodyAnalyses = struct {
     indexed: collections.OnceSlot(*Indexed, .body_module_index) = .empty,
     dispatch_crashes: collections.OnceSlot(*NodeBits, .body_dispatch_crashes) = .empty,
     single_source: collections.OnceSlot(*SingleSourceFacts, .body_single_source_calls) = .empty,
+    /// Whether each reached node contains a diagnostic error
+    /// (`diagnosticErrors`). Only the description step reads it: it refuses
+    /// a `Code` site whose function holds one.
+    code_diagnostic_errors: collections.OnceSlot(*NodeBits, .body_code_diagnostic_errors) = .empty,
+    /// The module's code facts: cuts and instance inventories.
+    code: code_analyses.CodeAnalyses,
 
     /// The analyses of `env`'s bodies. `promoted` lists the module's
     /// promoted local procedures, each with its binding `pattern`.
@@ -1196,6 +1243,7 @@ pub const BodyAnalyses = struct {
             .io = io,
             .env = env,
             .promoted_patterns = promoted_patterns,
+            .code = code_analyses.CodeAnalyses.init(allocator, io),
         };
         return analyses;
     }
@@ -1212,7 +1260,12 @@ pub const BodyAnalyses = struct {
             bits.deinit(allocator);
             allocator.destroy(bits);
         }
+        if (self.code_diagnostic_errors.peek()) |bits| {
+            bits.deinit(allocator);
+            allocator.destroy(bits);
+        }
         if (self.single_source.peek()) |facts| facts.destroy(allocator);
+        self.code.deinit();
         allocator.free(self.promoted_patterns);
         allocator.destroy(self);
     }
@@ -1273,6 +1326,30 @@ pub const BodyAnalyses = struct {
     pub fn dispatchCrashes(self: *BodyAnalyses, bodies: *const CheckedBodies) Allocator.Error!*const NodeBits {
         return self.dispatch_crashes.getOrCompute(self.io, Allocator.Error, DispatchCrashRequest{ .analyses = self, .bodies = bodies }, DispatchCrashRequest.compute);
     }
+
+    /// Whether `expr` contains a diagnostic error, for the description step
+    /// (`code_diagnostic_errors`).
+    pub fn exprContainsDiagnosticError(self: *BodyAnalyses, bodies: *const CheckedBodies, expr: ExprId) Allocator.Error!bool {
+        // The facts are the module's, so a reader with a value site opened
+        // reads them as the reader with none does.
+        var plain = bodies.*;
+        plain.open_value_site = null;
+        const bits = try self.code_diagnostic_errors.getOrCompute(self.io, Allocator.Error, DiagnosticRequest{ .analyses = self, .bodies = plain }, DiagnosticRequest.compute);
+        return bits.isSet(@backingInt(expr));
+    }
+
+    const DiagnosticRequest = struct {
+        analyses: *BodyAnalyses,
+        bodies: CheckedBodies,
+
+        fn compute(request: DiagnosticRequest) Allocator.Error!*NodeBits {
+            const allocator = request.analyses.allocator;
+            const bits = try allocator.create(NodeBits);
+            errdefer allocator.destroy(bits);
+            bits.* = try diagnosticErrors(allocator, &request.bodies);
+            return bits;
+        }
+    };
 
     const DispatchCrashRequest = struct {
         analyses: *BodyAnalyses,
@@ -1420,7 +1497,7 @@ fn appendDispatchOperands(bodies: *const CheckedBodies, raw_node: u32, out: anyt
     const plan = plans.plans.items()[@backingInt(plan_id)];
     for (plan.argsSlice(plans)) |operand| switch (operand) {
         .checked_expr => |expr| try out.add(expr),
-        .generated_interpolation_segments, .generated_numeral, .generated_quote, .literal_pattern_value, .literal_pattern_conversion => {},
+        .generated_interpolation_segments, .generated_numeral, .generated_quote, .literal_pattern_value, .literal_pattern_conversion, .bound_capture_default => {},
     };
 }
 
@@ -1503,6 +1580,7 @@ pub fn exprDivergence(kind: ExprKind) ExprDivergence {
         .closure,
         .lambda,
         .anno_only,
+        .code_site,
         .hosted_lambda,
         => .{ .evaluation = false, .dispatch_plan = false },
     };
@@ -1571,6 +1649,7 @@ pub fn exprEvaluationHasNoEffect(kind: ExprKind) bool {
         .expect,
         .ellipsis,
         .anno_only,
+        .code_site,
         .break_,
         .return_,
         .for_,
@@ -1747,7 +1826,8 @@ const DivergenceScan = struct {
         const raw = @backingInt(id);
         if (raw < self.evidence_crashes.len and self.evidence_crashes[raw]) return .{ .value = diverges_both };
         if (self.crashes.isSet(raw)) return .{ .value = diverges_both };
-        const bodies = self.bodies;
+        // A value site a call binds runs its expression there.
+        const bodies = self.bodies.running(id);
         return switch (bodies.exprDataKind(id)) {
             .crash,
             .ellipsis,
@@ -1833,7 +1913,7 @@ const DivergenceScan = struct {
             .method_eq,
             .type_dispatch_call,
             => blk: {
-                try appendDispatchOperands(bodies, raw, self);
+                try appendDispatchOperands(&bodies, raw, self);
                 break :blk self.any();
             },
             .numeral,
@@ -1846,6 +1926,7 @@ const DivergenceScan = struct {
             .empty_record,
             .zero_argument_tag,
             .anno_only,
+            .code_site,
             => .{ .value = 0 },
         };
     }
@@ -1989,7 +2070,7 @@ const InspectElision = struct {
             switch (data) {
                 .lambda, .closure, .lookup_local, .lookup_external, .lookup_required => break true,
                 .field_access => {},
-                .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => break false,
+                .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => break false,
             }
             const access = data.field_access;
             if (bodies.rowCoercion(access.receiver) != null) break false;
@@ -2312,7 +2393,8 @@ const ReassignmentPublisher = struct {
     }
 
     fn pushExprParts(self: *ReassignmentPublisher, id: ExprId) Allocator.Error!void {
-        const bodies = self.bodies;
+        // A value site a call binds runs its expression there.
+        const bodies = self.bodies.running(id);
         const children = self.beginChildren();
         defer self.endChildren(children);
         switch (bodies.exprDataKind(id)) {
@@ -2403,9 +2485,10 @@ const ReassignmentPublisher = struct {
             .crash,
             .ellipsis,
             .anno_only,
+            .code_site,
             .break_,
             => {},
-            .dispatch_call, .method_eq, .type_dispatch_call => try appendDispatchOperands(bodies, @backingInt(id), self),
+            .dispatch_call, .method_eq, .type_dispatch_call => try appendDispatchOperands(&bodies, @backingInt(id), self),
         }
     }
 
@@ -2582,7 +2665,8 @@ const DiagnosticScan = struct {
     }
 
     fn pushExprItems(self: *DiagnosticScan, id: ExprId) Allocator.Error!void {
-        const bodies = self.bodies;
+        // A value site holds the error of the expression written there.
+        const bodies = self.bodies.openingValueSiteIf(id);
         switch (bodies.exprDataKind(id)) {
             .runtime_error => try self.pushItem(.diagnostic_error),
             inline .str, .list, .tuple => |kind| try self.pushExprs(bodies.exprDataOf(id, kind)),
@@ -2639,7 +2723,7 @@ const DiagnosticScan = struct {
             },
             inline .unary_minus, .dbg, .expect => |kind| try self.pushExpr(bodies.exprDataOf(id, kind)),
             .field_access => try self.pushExpr(bodies.exprDataOf(id, .field_access).receiver),
-            .dispatch_call, .method_eq, .type_dispatch_call => try appendDispatchOperands(bodies, @backingInt(id), self),
+            .dispatch_call, .method_eq, .type_dispatch_call => try appendDispatchOperands(&bodies, @backingInt(id), self),
             .interpolation => {
                 const interpolation = bodies.exprDataOf(id, .interpolation);
                 try self.pushExpr(interpolation.first);
@@ -2678,6 +2762,7 @@ const DiagnosticScan = struct {
             .crash,
             .ellipsis,
             .anno_only,
+            .code_site,
             .break_,
             => {},
         }
@@ -2908,8 +2993,9 @@ const SourceCallShapes = struct {
                     const tag = bodies.nodeTag(raw);
                     if (tag != .expr_call and tag != .expr_var) continue;
                     const id: ExprId = @fromBackingInt(raw);
-                    // A retired call or lookup evaluates as a runtime error.
-                    if (bodies.exprIsRetired(id)) continue;
+                    // A retired call or lookup evaluates as a runtime error,
+                    // and a `Code` site is its description.
+                    if (bodies.exprIsRetired(id) or bodies.index().isCodeSite(id)) continue;
                     const data_kind = store.exprKind(id);
                     if (data_kind == .e_call) {
                         shapes.callees.set(@backingInt(store.exprView(id).e_call.get(.func)));

@@ -617,6 +617,10 @@ pub const ModuleState = struct {
     /// that every environment installed for this module borrows as its
     /// `qualified_module_name`; no cache entry carries it.
     qualified_name: []const u8,
+    /// Name of the package that holds this module (e.g., "pf"), borrowed from
+    /// the package state. Workspace information like `qualified_name`, which
+    /// every installed environment borrows as its `package_name`.
+    package_name: []const u8,
     /// Filesystem path to the .roc file
     path: []const u8,
     /// Source-relative import base override for materialized modules.
@@ -687,10 +691,11 @@ pub const ModuleState = struct {
     /// lowers a depth.
     pub const unreached_depth: u32 = std.math.maxInt(u32);
 
-    pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8) ModuleState {
+    pub fn init(name: []const u8, qualified_name: []const u8, package_name: []const u8, path: []const u8) ModuleState {
         return .{
             .name = name,
             .qualified_name = qualified_name,
+            .package_name = package_name,
             .path = path,
             .cached_ast = null,
             .phase = .Parse,
@@ -1036,7 +1041,7 @@ pub const PackageState = struct {
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
 
-        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, owned_path));
+        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, self.name, owned_path));
         errdefer _ = self.modules.pop();
         try self.module_names.put(owned_name, id);
 
@@ -1816,6 +1821,10 @@ const BoxyObjects = struct {
         const bindings = try self.coordinator.libraryHostedBindings(artifact, self.arena.allocator());
         const views = try self.coordinator.collectImportedArtifactViews(gpa, artifact);
         errdefer gpa.free(views);
+        // A unit can start while checking continues, before the program's
+        // finalization runs the description step of the modules it reads.
+        try self.coordinator.describePreparedModule(artifact.key.digest());
+        for (views) |view| try self.coordinator.describePreparedModule(view.key.digest());
         var config = self.lowering.config;
         config.boxy_unit = .{ .imports = self.interfaces, .root = false, .names = &self.digests.names, .hosted_bindings = bindings };
         // The unit's ARC and code generation run their waves on the same
@@ -3347,6 +3356,7 @@ pub const Coordinator = struct {
                 &.{},
                 null,
             );
+            try self.describeModuleCode(paired_ptr, null);
             return;
         }
         self.platform_pairing_count += 1;
@@ -3947,32 +3957,15 @@ pub const Coordinator = struct {
         // left unevaluated joins this evaluation, which evaluates the ones
         // this compilation demands against that same checked artifact
         // (design.md "Demand-Driven Compile-Time Evaluation").
-        var reopen = self.packages.iterator();
-        while (reopen.next()) |package| {
-            const reopen_pkg = package.value_ptr.*;
-            for (reopen_pkg.modules.items) |*mod| {
-                if (mod.pending_evaluation != null) continue;
-                const artifact = mod.checkedArtifact() orelse continue;
-                if (artifact.evaluation_state != .finalized or !artifact.hasUnevaluatedRequests(self.specialization_strategy)) continue;
-                if (dependency_root != null and !dependencies.contains(artifact.key.bytes)) continue;
-                // The platform-alone pass completed every demanded value.
-                // A different strategy can still need its function form.
-                if (artifact.hasUnboundPlatformRequirements()) {
-                    for (artifact.root_requests.compile_time_requests.items()) |request| {
-                        const root = artifact.compile_time_roots.root(request.compile_time_root.get().?);
-                        if (root.needsEvaluation(self.specialization_strategy) and root.boxy_value == null and
-                            (root.payload == .pending or root.payload == .unevaluated))
-                        {
-                            coordinatorInvariant("platform awaiting its app relation left compile-time roots unevaluated", .{});
-                        }
-                    }
-                }
-                const state = try self.reopenedEvaluationState(reopen_pkg, mod);
-                errdefer state.deinit();
-                try artifact.reopenForEvaluation(self.specialization_strategy);
-                mod.pending_evaluation = state;
-                mod.reopened_unevaluated = unevaluatedRequestCount(artifact, self.specialization_strategy);
-            }
+        try self.reopenFinalizedModules(self.specialization_strategy, dependency_root, &dependencies);
+        // An `.lss` compilation evaluates its literal argument and
+        // interpolation roots under `.boxy`, and such a root reads the `.boxy`
+        // representation of each value it reads, which an `.lss` compilation
+        // does not store for a value holding a function. A finalized
+        // artifact that misses one joins the evaluation too, which evaluates
+        // the ones those roots read (design.md "Stored Function Values").
+        if (self.specialization_strategy == .lss and self.evaluationHasBoxyRoots(dependency_root, &dependencies)) {
+            try self.reopenFinalizedModules(.boxy, dependency_root, &dependencies);
         }
         var entries = std.ArrayList(Entry).empty;
         defer entries.deinit(self.gpa);
@@ -4203,14 +4196,78 @@ pub const Coordinator = struct {
     }
 
     /// The roots a compilation under `strategy` has yet to evaluate
-    /// (`CheckedModuleArtifact.hasUnevaluatedRequests`).
+    /// (`CheckedModuleArtifact.hasUnevaluatedRequests`). An `.lss`
+    /// compilation's literal validation evaluates under `.boxy` too, so a
+    /// root missing its `.boxy` representation counts there as well.
     fn unevaluatedRequestCount(artifact: *const CheckedArtifact.CheckedModuleArtifact, strategy: base.SpecializationStrategy) usize {
         var count: usize = 0;
         for (artifact.root_requests.compile_time_requests.items()) |request| {
-            const root = request.compile_time_root.get() orelse continue;
-            if (artifact.compile_time_roots.root(root).needsEvaluation(strategy)) count += 1;
+            const root = artifact.compile_time_roots.root(request.compile_time_root.get() orelse continue);
+            if (root.needsEvaluation(strategy) or (strategy == .lss and root.needsEvaluation(.boxy))) count += 1;
         }
         return count;
+    }
+
+    /// Reopen every finalized artifact in reach (all of them without
+    /// `dependency_root`, otherwise its dependencies) that has requested
+    /// roots to evaluate under `view`, so it joins this evaluation
+    /// (`CheckedModuleArtifact.reopenForEvaluation`).
+    fn reopenFinalizedModules(
+        self: *Coordinator,
+        view: base.SpecializationStrategy,
+        dependency_root: ?CheckedArtifact.CheckedModuleArtifactKey,
+        dependencies: *const std.AutoHashMap([32]u8, void),
+    ) CoordinatorError!void {
+        var reopen = self.packages.iterator();
+        while (reopen.next()) |package| {
+            const reopen_pkg = package.value_ptr.*;
+            for (reopen_pkg.modules.items) |*mod| {
+                if (mod.pending_evaluation != null) continue;
+                const artifact = mod.checkedArtifact() orelse continue;
+                if (artifact.evaluation_state != .finalized or !artifact.hasUnevaluatedRequests(view)) continue;
+                if (dependency_root != null and !dependencies.contains(artifact.key.bytes)) continue;
+                // The platform-alone pass completed every demanded value.
+                // A different strategy can still need its function form.
+                if (artifact.hasUnboundPlatformRequirements()) {
+                    for (artifact.root_requests.compile_time_requests.items()) |request| {
+                        const root = artifact.compile_time_roots.root(request.compile_time_root.get().?);
+                        if (root.needsEvaluation(view) and root.boxy_value == null and
+                            (root.payload == .pending or root.payload == .unevaluated))
+                        {
+                            coordinatorInvariant("platform awaiting its app relation left compile-time roots unevaluated", .{});
+                        }
+                    }
+                }
+                const state = try self.reopenedEvaluationState(reopen_pkg, mod);
+                errdefer state.deinit();
+                try artifact.reopenForEvaluation(self.specialization_strategy);
+                mod.pending_evaluation = state;
+                mod.reopened_unevaluated = unevaluatedRequestCount(artifact, self.specialization_strategy);
+            }
+        }
+    }
+
+    /// Whether a module that joins this evaluation (one in reach, as for
+    /// `reopenFinalizedModules`) has a root the `.boxy` evaluator owns
+    /// (`CompileTimeRoot.isBoxyEvaluated`) left to evaluate.
+    fn evaluationHasBoxyRoots(
+        self: *Coordinator,
+        dependency_root: ?CheckedArtifact.CheckedModuleArtifactKey,
+        dependencies: *const std.AutoHashMap([32]u8, void),
+    ) bool {
+        var packages = self.packages.iterator();
+        while (packages.next()) |package| {
+            for (package.value_ptr.*.modules.items) |*mod| {
+                if (mod.pending_evaluation == null) continue;
+                const artifact = mod.checkedArtifact().?;
+                if (dependency_root != null and !dependencies.contains(artifact.key.bytes)) continue;
+                for (artifact.root_requests.compile_time_requests.items()) |request| {
+                    const root = artifact.compile_time_roots.root(request.compile_time_root.get() orelse continue);
+                    if (root.isBoxyEvaluated() and root.payload == .pending) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// The evaluation state of a cached module this compilation reopens: its
@@ -4527,6 +4584,12 @@ pub const Coordinator = struct {
     ) CoordinatorError!bool {
         const mod = candidate.mod;
         const views = candidate.views;
+        // The evaluation reads the code output of the module and of each
+        // module its lowering sees (a bound literal root reads its closing
+        // table), and it starts while checking continues, before the
+        // program's finalization runs their description step.
+        try self.describePreparedModule(mod.checkedArtifact().?.key.digest());
+        for (views) |view| try self.describePreparedModule(view.key.digest());
         var program_modules = std.ArrayList(eval.CompileTimeFinalization.ProgramModule).empty;
         defer program_modules.deinit(self.gpa);
         try program_modules.append(self.gpa, .{ .module = mod.checkedArtifact().?, .problem_store = &mod.pending_evaluation.?.problems });
@@ -4722,12 +4785,46 @@ pub const Coordinator = struct {
         return false;
     }
 
+    /// The description step of one module, when its code output is
+    /// pending, and the fill of its `codeInventories` slot, with every
+    /// checked module the coordinator holds in reach. A module from the cache
+    /// runs only the fill: lowering reads the slot and never computes it.
+    fn describeModuleCode(self: *Coordinator, artifact: *CheckedArtifact.CheckedModuleArtifact, problems: ?*check.problem.Store) Allocator.Error!void {
+        var reach = std.ArrayList(CheckedArtifact.ImportedModuleView).empty;
+        defer reach.deinit(self.gpa);
+        try appendImportedArtifactViewIfMissing(&reach, self.gpa, artifact.key, &self.builtin_modules.checked_artifact);
+        var artifacts = self.checked_artifact_index.iterator();
+        while (artifacts.next()) |entry| {
+            const other = self.checkedArtifactByKey(.{ .bytes = entry.key_ptr.* }).?;
+            try appendImportedArtifactViewIfMissing(&reach, self.gpa, artifact.key, other);
+        }
+        if (artifact.code_output.state == .pending) try eval.CodeDescriptions.describeModule(self.gpa, artifact, problems, reach.items);
+        try eval.CodeDescriptions.fillCodeInventories(self.gpa, &.{CheckedArtifact.importedView(artifact)}, reach.items);
+    }
+
+    /// The description step of the checked module `key`, when its code
+    /// output is pending, ahead of the finalization that evaluates it. The
+    /// step reads only checked data and code slots, so its output is the same
+    /// whenever it runs (design.md "The Description Step"). Its problems join
+    /// the module's pending evaluation reports.
+    fn describePreparedModule(self: *Coordinator, key: CheckedArtifact.ModuleId) Allocator.Error!void {
+        const known = self.checkedArtifactByKey(key) orelse coordinatorInvariant("a unit read a module the coordinator does not hold", .{});
+        if (known.code_output.state != .pending) return;
+        const location = self.checked_artifact_index.get(key.bytes) orelse coordinatorInvariant("a module with a pending code output is not registered", .{});
+        const mod = location.module();
+        const state = mod.pending_evaluation orelse coordinatorInvariant("a module with a pending code output has no pending evaluation", .{});
+        try self.describeModuleCode(mod.checkedArtifact().?, &state.problems);
+    }
+
     /// Commit a finalized module and, when its checked entry can reproduce
     /// everything it reported, queue that entry's write. `report_arena` holds
     /// the queued entries' reports until they are written.
     fn commitPreparedModule(self: *Coordinator, mod: *ModuleState, stores: *std.ArrayList(PendingStore), report_arena: Allocator) CoordinatorError!void {
         const state = mod.pending_evaluation.?;
         const artifact = mod.checkedArtifact().?;
+        // A module that finishes with no evaluator still runs the
+        // description step (design.md "Code Reification").
+        try self.describeModuleCode(artifact, &state.problems);
         try eval.CompileTimeFinalization.finishPendingExhaustiveness(artifact, &state.problems);
         artifact.evaluation_state = .finalized;
         try artifact.verifyComplete();
@@ -5834,6 +5931,8 @@ pub const Coordinator = struct {
         // package-qualified name comes from the module being installed.
         cached_env.qualified_module_name = mod.qualified_name;
         cached_env.staged_source_map = current_env.staged_source_map;
+        cached_env.package_name = mod.package_name;
+        cached_env.source_path = mod.path;
 
         const artifact_serialized: *const check.CheckedArtifact.CheckedModuleArtifact.Serialized = @ptrCast(@alignCast(artifact_buffer.ptr));
         // The envelope establishes completeness and layout compatibility.
@@ -6126,6 +6225,9 @@ pub const Coordinator = struct {
         self.module_time_sum_ns += module_time;
 
         try installPlatformRequirementSurface(mod);
+        // A Boxy unit started during checking can read this module's
+        // inventories before finalization runs.
+        if (mod.checkedArtifact()) |artifact| try self.describeModuleCode(artifact, null);
 
         self.cache_hits += 1;
         const module_id = pkg.getModuleId(mod.name) orelse return;
@@ -6628,20 +6730,27 @@ pub const Coordinator = struct {
             // Like the display name, how a staged entry's lines map back to
             // the user's file is workspace information, never part of an entry.
             env.staged_source_map = self.stagedSourceMap(mod.path);
+            env.package_name = mod.package_name;
+            env.source_path = mod.path;
 
             if (can.BuiltinLowLevel.isBuiltinModule(env)) {
                 try can.BuiltinLowLevel.apply(env);
-            } else if (self.enable_hosted_transform) {
+            } else {
                 // Only the platform package provides hosted functions, so only
                 // its modules' annotation-only declarations become hosted
                 // lambdas. Regular package/module dependencies may legitimately
                 // contain annotation-only (unimplemented) declarations; turning
                 // those into hosted lambdas would incorrectly make the
-                // effectful-function-name check flag them as effects.
+                // effectful-function-name check flag them as effects. Those
+                // declarations are intrinsics, whatever the hosted transform says.
                 const is_platform_pkg = self.platform_root_package_name != null and
                     std.mem.eql(u8, package_name, self.platform_root_package_name.?);
                 if (is_platform_pkg) {
-                    try can.HostedCompiler.replaceAnnoOnlyWithHosted(env);
+                    if (self.enable_hosted_transform) {
+                        try can.HostedCompiler.replaceAnnoOnlyWithHosted(env);
+                    }
+                } else {
+                    can.HostedCompiler.markAnnoOnlyAsIntrinsic(env);
                 }
             }
         }

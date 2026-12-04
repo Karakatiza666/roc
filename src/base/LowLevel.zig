@@ -682,6 +682,13 @@ pub const LowLevel = enum(u16) {
 
     // Crash/panic
     crash,
+    /// (site: U64, row: U32, node: U32, message: Str) -> {}: `Code.refuse_or`
+    /// (plan I9). Inside a compile-time evaluation it records node `node` of
+    /// row `row` of the site keyed `site` and crashes with `message`, and
+    /// compile-time evaluation reports the refusal at the node's sources.
+    /// Anywhere else it returns. The regime is a fact of the running
+    /// evaluation, so the code is the same in both.
+    code_refuse_if_reported,
 
     /// Index into `builtins.simd.Op`. The SIMD entries are intentionally one
     /// contiguous, order-pinned block so the interpreter and compile-time
@@ -1531,6 +1538,7 @@ pub const LowLevel = enum(u16) {
         .f64_from_str = byType(.none()).total(),
         .compare = byType(.none()).total(),
         .crash = byType(.none()),
+        .code_refuse_if_reported = byType(.none()),
     };
 
     /// ARC-only primitive variant whose result may borrow from an argument.

@@ -132,7 +132,9 @@ pub fn imageRoot(
 
 /// Write `value`, in memory at the host's width, as part `plan` at
 /// `layout_idx` of an image `graph` is building, at `dest`: the copying pass
-/// `imageRoot` runs over a root's parts.
+/// `imageRoot` runs over a root's parts. The graph knows each allocation of
+/// `value` by its address, so that memory must stay in place until the
+/// graph is finished.
 pub fn imagePart(graph: *ImageGraph, plan: Program.ConstPlanId, layout_idx: layout.Idx, value: Value, dest: Destination) Error!void {
     var builder = ImageBuilder{ .graph = graph.*, .callables = .{} };
     defer graph.* = builder.graph;

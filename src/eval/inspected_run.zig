@@ -317,6 +317,7 @@ fn runInterpreter(allocator: Allocator, program: Program, execution_host: Execut
             .context = &bound_host,
             .dispatch = BoundHostedCallDependency.dispatch,
         },
+        .fall_back,
     );
     defer interp.deinit();
     static_data.install(&interp);

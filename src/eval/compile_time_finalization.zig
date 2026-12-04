@@ -25,6 +25,7 @@ const NativeRootExport = @import("native_root_export.zig");
 const FrozenRootTranscode = @import("frozen_root_transcode.zig");
 const CompileTimeHost = @import("compile_time_host.zig");
 const checked_root_graph = @import("checked_root_graph.zig");
+const code_descriptions = @import("code_descriptions.zig");
 const Value = @import("value.zig").Value;
 const interpreter_mod = @import("interpreter.zig");
 const interpreter_static_data = @import("interpreter_static_data.zig");
@@ -370,6 +371,9 @@ const ModuleOwners = struct {
     unfinalized: ?UnfinalizedReports = null,
     /// The failures of this program's literal roots, when it has any.
     literal_failures: ?*LiteralRootFailures = null,
+    /// The program's checked modules, which include the modules whose
+    /// finalization completed in an earlier compilation.
+    checked_modules: ?lir.CheckedPipeline.CheckedModuleSet = null,
 
     /// The report destinations of source owned by one lowering module.
     /// Every report made through them is a literal's, which the program's
@@ -1038,6 +1042,9 @@ pub fn finalizeProgram(
     defer if (unfiltered_options.timing) |timing| timing.finish(total_started_ns, .total);
     if (unfiltered_program_roots.source_modules.len != 0 and unfiltered_program_roots.source_modules.len != unfiltered_program_roots.requests.len)
         finalizationInvariant("program roots omitted their checked owners");
+    // The description step comes first: every root lowering reads a code
+    // site's description from its module's output.
+    try describeProgramModules(allocator, modules, lowering_modules, unfiltered_options.post_check_executor);
     if (unfiltered_options.strategy == .boxy) return finalizeProgramBoxy(allocator, modules, lowering_modules, unfiltered_program_roots, runtime_roots, runtime_target, unfiltered_options);
     // A literal argument root is the `.boxy` evaluator's: a Solved program
     // neither specializes nor discovers through it, and the `.boxy`
@@ -1163,8 +1170,11 @@ fn evaluateBoxyValidationRoots(
     options: Options,
     debug_events: *DebugEvents,
 ) FinalizeError!void {
-    // The pending roots of the first artifact of each checked identity;
-    // another artifact of the same identity repeats its results.
+    // The roots of the first artifact of each checked identity that a
+    // `.boxy` program cannot read yet; another artifact of the same identity
+    // repeats its results. A root the Solved program completed with a
+    // function in its value is one of them: a `.boxy` read needs the root's
+    // own function representation (design.md "Stored Function Values").
     var pending = std.ArrayList(checked_root_graph.Root).empty;
     defer pending.deinit(allocator);
     var any_literal = false;
@@ -1176,8 +1186,8 @@ fn evaluateBoxyValidationRoots(
         for (entry.module.root_requests.compile_time_requests.items()) |request| {
             const root_id = compileTimeRootForRequest(entry.module, request);
             const root = entry.module.compile_time_roots.root(root_id);
-            if (root.payload != .pending) continue;
-            if (root.isBoxyEvaluated()) any_literal = true;
+            if (!root.needsEvaluation(.boxy)) continue;
+            if (demandedBoxyRoot(root)) any_literal = true;
             try pending.append(allocator, .{ .module = @intCast(index), .root = root_id, .request = request });
         }
     }
@@ -1193,7 +1203,7 @@ fn evaluateBoxyValidationRoots(
     var work = std.ArrayList(u32).empty;
     defer work.deinit(allocator);
     for (pending.items, chosen, 0..) |root, *flag, ordinal| {
-        flag.* = artifacts[root.module].compile_time_roots.root(root.root).isBoxyEvaluated();
+        flag.* = demandedBoxyRoot(artifacts[root.module].compile_time_roots.root(root.root));
         if (flag.*) try work.append(allocator, @intCast(ordinal));
     }
     while (work.pop()) |ordinal| for (graph.deps[ordinal]) |read| {
@@ -1212,6 +1222,41 @@ fn evaluateBoxyValidationRoots(
     for (modules) |entry| {
         if (entry.problem_store) |store| try finishPendingExhaustiveness(entry.module, store);
     }
+}
+
+/// Whether validation evaluates `root` for its own sake: a root the `.boxy`
+/// evaluator owns that this compilation demands. The other roots it
+/// evaluates are the ones such a root reads.
+fn demandedBoxyRoot(root: checked.CompileTimeRoot) bool {
+    return root.isBoxyEvaluated() and root.payload == .pending;
+}
+
+/// Fill the code slots of every module, the cached ones included, then run
+/// the description step of each module this finalization completes whose
+/// code output is pending (design.md "Code Reification"). Every module the
+/// lowering sees is in reach.
+fn describeProgramModules(
+    allocator: Allocator,
+    modules: []const ProgramModule,
+    lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
+    executor: ?base.post_check_task_executor.Executor,
+) FinalizeError!void {
+    const batch = try allocator.alloc(code_descriptions.BatchModule, modules.len);
+    defer allocator.free(batch);
+    for (modules, batch) |entry, *module| module.* = .{ .module = entry.module, .problem_store = entry.problem_store };
+    var reach = std.ArrayList(checked.ImportedModuleView).empty;
+    defer reach.deinit(allocator);
+    try reach.append(allocator, checked.importedView(lowering_modules.root.module));
+    try reach.appendSlice(allocator, lowering_modules.imports);
+    try reach.appendSlice(allocator, lowering_modules.root.relation_modules);
+    for (modules) |entry| try reach.append(allocator, checked.importedView(entry.module));
+    // Each module of the batch publishes its own inventories with its object
+    // interface; lowering computes any other module's on demand.
+    const own = try allocator.alloc(checked.ImportedModuleView, modules.len);
+    defer allocator.free(own);
+    for (modules, own) |entry, *view| view.* = checked.importedView(entry.module);
+    try code_descriptions.fillCodeInventories(allocator, own, reach.items);
+    try code_descriptions.describeModules(allocator, batch, reach.items, executor);
 }
 
 /// Report destinations for a specialization whose literal roots an earlier
@@ -3548,6 +3593,7 @@ const ProgramBuild = struct {
         if (self.build_options.compile_time_program_observer) |observer| try observer.observe(observer.context, &lowered.lir_result);
         self.owners = try ModuleOwners.init(allocator, lowered.lir_result.lowering_modules.items, self.modules);
         self.owners.?.unfinalized = self.build_options.unfinalized_reports;
+        self.owners.?.checked_modules = self.lowering_modules;
         self.program = try initEvaluationProgram(ProgramPtr, allocator, self.lowering_modules, lowered, self.build_options);
         try markRootSlotsUnfilled(self.program.?.ptr(), lowered);
     }
@@ -4000,7 +4046,7 @@ fn evaluateStaged(
 
     const ProgramPtr = if (comptime compilerHostMustUseInterpreterForCtfe()) *InterpreterProgram else *DevProgram;
     var evaluation: Evaluation(ProgramPtr) = undefined;
-    try evaluation.init(allocator, modules, published, lifted.loweringModules(), producers, options);
+    try evaluation.init(allocator, modules, published, lifted.loweringModules(), lowering_modules, producers, options);
     defer evaluation.deinit();
     var groups = try ProducerGroups.build(allocator, &evaluation, graph.deps);
     defer groups.deinit(allocator);
@@ -4175,12 +4221,14 @@ fn Evaluation(comptime ProgramPtr: type) type {
             modules: []const ProgramModule,
             published: *const PublishedRequests,
             lowering_modules: []const checked.ModuleId,
+            checked_modules: lir.CheckedPipeline.CheckedModuleSet,
             producers: Producers,
             options: Options,
         ) FinalizeError!void {
             var owners = try ModuleOwners.init(allocator, lowering_modules, modules);
             errdefer owners.deinit(allocator);
             owners.unfinalized = options.unfinalized_reports;
+            owners.checked_modules = checked_modules;
             const states = try allocator.alloc(State, modules.len);
             var initialized: usize = 0;
             errdefer {
@@ -4529,7 +4577,7 @@ fn Evaluation(comptime ProgramPtr: type) type {
                 switch (entry) {
                     .own => |own| {
                         const lowered = program orelse finalizationInvariant("a literal root failed without running");
-                        try reportLiteralRootFailure(&self.owners, lowered, lowered.lir_result.literal_roots.items[self.literalPlanIn(lowered, index)], own.borrow(self.literal_failures.messages.items));
+                        try reportLiteralRootFailure(&self.owners, self.program.modules, lowered, lowered.lir_result.literal_roots.items[self.literalPlanIn(lowered, index)], own.borrow(self.literal_failures.messages.items));
                     },
                     .literal, .checked => {},
                 }
@@ -5046,6 +5094,18 @@ fn finalize(
 ) FinalizeError!void {
     const raw_options = context orelse finalizationInvariant("the checking finalizer was installed without its options");
     const options = @as(*const Options, @ptrCast(@alignCast(raw_options))).*;
+    {
+        var reach = std.ArrayList(checked.ImportedModuleView).empty;
+        defer reach.deinit(allocator);
+        for (imports) |import_artifact| try reach.append(allocator, import_artifact.view);
+        try reach.appendSlice(allocator, available_modules);
+        try reach.appendSlice(allocator, relation_modules);
+        if (module.code_output.state == .pending) try code_descriptions.describeModule(allocator, module, problem_store, reach.items);
+        try reach.append(allocator, checked.importedView(module));
+        // The module publishes its own inventories with its object
+        // interface; lowering computes any other module's on demand.
+        try code_descriptions.fillCodeInventories(allocator, &.{checked.importedView(module)}, reach.items);
+    }
     const requests = module.root_requests.compile_time_requests.items();
     const total_started_ns = if (requests.len != 0) if (options.timing) |timing| timing.start() else 0 else 0;
     if (requests.len != 0) {
@@ -5257,7 +5317,7 @@ fn evalInterpreterProgramRoots(
                 break :blk stored;
             }
 
-            const eval_result = try evalCompileTimeRoot(interpreter, problem_store, owners, root.owner, module, compile_time_root, &lowered.lir_result, program.slotEnvironment(), root.proc, root.ret_layout, options.retry);
+            const eval_result = try evalCompileTimeRoot(interpreter, problem_store, owners, root.owner, module, program.modules, compile_time_root, &lowered.lir_result, program.slotEnvironment(), root.proc, root.ret_layout, options.retry);
             switch (eval_result) {
                 .retry => continue,
                 .value => |value| {
@@ -5331,6 +5391,7 @@ const LiteralRootFailures = struct {
         meaning: ?lir.LIR.FailureMeaning,
         region: ?base.Region,
         loc: ?base.SourceLoc,
+        refusal: ?builtins.in_process_host.CodeRefusal,
 
         fn borrow(self: OwnedFailure, messages: []const u8) LiteralRootFailure {
             return .{
@@ -5338,6 +5399,7 @@ const LiteralRootFailures = struct {
                 .meaning = self.meaning,
                 .region = self.region,
                 .loc = self.loc,
+                .refusal = self.refusal,
             };
         }
     };
@@ -5384,6 +5446,7 @@ const LiteralRootFailures = struct {
                     .meaning = failure.meaning,
                     .region = failure.region,
                     .loc = failure.loc,
+                    .refusal = failure.refusal,
                 } };
             },
         };
@@ -5505,6 +5568,9 @@ fn loweredModuleOfKey(lir_result: *const lir.Program.Result, key: [32]u8) checke
 /// Whether a checked root's failure was reported by that root. A guarded
 /// hoisted root reports none: its failure leaves the original expression to
 /// runtime, so a root that reads its failed value reports the crash itself.
+/// The root can be of a module whose finalization completed in an earlier
+/// compilation, which reported the failure then; this compilation replays
+/// that module's reports.
 fn checkedProducerReportedFailure(
     owners: *const ModuleOwners,
     module: checked.ModuleId,
@@ -5514,7 +5580,23 @@ fn checkedProducerReportedFailure(
         if (!artifactMatches(module, owner.module.key)) continue;
         return !owner.module.compile_time_roots.root(root_id).guarded;
     }
-    finalizationInvariant("value guard producer belonged to a module this finalization does not complete");
+    const modules = owners.checked_modules orelse finalizationInvariant("a program whose roots read checked values has no checked modules");
+    const view = modules.moduleByKey(module) orelse finalizationInvariant("value guard producer belonged to a module its program does not lower");
+    const root = view.compile_time_roots.root(root_id);
+    if (builtin.mode == .debug) {
+        // Such a module evaluated every root a `.boxy` program reads before
+        // the program was lowered, so the read is of a failure it stored.
+        const stored_failure = switch (root.payloadFor(.boxy)) {
+            .const_node => |node| switch (view.const_store.get(node)) {
+                .crash, .checked_error => true,
+                .pending, .image, .list, .box, .tuple, .record, .tag, .nominal, .fn_value, .boxy_fn => false,
+            },
+            .runtime => true,
+            .pending, .unevaluated, .fn_value, .discarded, .expect => false,
+        };
+        if (!stored_failure) finalizationInvariant("a failed read of a module this finalization does not complete is no failure that module stored");
+    }
+    return !root.guarded;
 }
 
 /// What a checked root's failure reports in its own module.
@@ -5591,6 +5673,7 @@ fn reportEmbeddedFailure(
             .numeral => _ = try store.appendProblem(.{ .comptime_invalid_numeral = .{ .message = message_idx, .region = site.region, .origin = origin } }),
             .quote => _ = try store.appendProblem(.{ .comptime_invalid_quote = .{ .message = message_idx, .region = site.region, .origin = origin } }),
             .interpolation => _ = try store.appendProblem(.{ .comptime_invalid_interpolation = .{ .message = message_idx, .region = site.region, .origin = origin } }),
+            .bound_call => unreachable, // no conversion rejects a bound call's root (`LiteralRejectionKind.bound_call`)
         }
     } else {
         const message_idx = try store.putExtraString(embedded.message);
@@ -5640,6 +5723,7 @@ fn reportForeignLiteralRejection(
         .numeral => _ = try store.appendProblem(.{ .comptime_invalid_numeral = .{ .message = message_idx, .region = failure_site.region, .origin = origin } }),
         .quote => _ = try store.appendProblem(.{ .comptime_invalid_quote = .{ .message = message_idx, .region = failure_site.region, .origin = origin } }),
         .interpolation => _ = try store.appendProblem(.{ .comptime_invalid_interpolation = .{ .message = message_idx, .region = failure_site.region, .origin = origin } }),
+        .bound_call => unreachable, // no conversion rejects a bound call's root (`LiteralRejectionKind.bound_call`)
     }
     return .reported;
 }
@@ -5651,6 +5735,9 @@ const LiteralRootFailure = struct {
     meaning: ?lir.LIR.FailureMeaning,
     region: ?base.Region,
     loc: ?base.SourceLoc,
+    /// The node a translator refused, where the root is a generic bound
+    /// call's (design.md "Bound Instance Roots") and its translator refused.
+    refusal: ?builtins.in_process_host.CodeRefusal = null,
 };
 
 /// Where a compile-time evaluation failed: the statement it stopped at, as
@@ -5708,12 +5795,19 @@ fn evalInterpreterLiteralRoot(
                 error.InvalidHostedFunctionSignature => finalizationInvariant("literal root reached an invalid hosted function signature"),
                 error.ExpectErr => unreachable, // expect_err statements occur only in top-level expect test roots, not literal roots
             };
+            // Only a crash can be a translator's refusal.
+            const refusal = switch (err) {
+                error.Crash => interpreter.getFailedRefusal(),
+                error.RuntimeError, error.DivisionByZero => null,
+                error.OutOfMemory, error.UnsupportedHostedFunction, error.InvalidHostedFunctionSignature, error.ExpectErr => unreachable, // the switch above returned or stopped
+            };
             const failed_at = interpreterFailedAt(&lowered.lir_result, interpreter, program.slotEnvironment());
             break :evaluated .{
                 .message = message,
                 .meaning = failed_at.meaning,
                 .region = failed_at.region,
                 .loc = failed_at.loc,
+                .refusal = refusal,
             };
         };
         defer interpreter.dropValue(result.value, plan.ret_layout);
@@ -5760,7 +5854,7 @@ fn evalDevLiteralRoot(
     host.resetForRun();
     var root_call: DevRootCall = .{ .host = &host, .executable = &native.executable, .entry_offset = entry_offset, .ret = ret_buf.ptr };
     var crash_boundary = host.enterCrashBoundary();
-    const entered = builtins.in_process_host.enter(host.ops(), null);
+    const entered = builtins.in_process_host.enterCompileTime(host.ops(), null);
     const ran = crash_boundary.run(DevRootCall, &root_call, DevRootCall.call);
     builtins.in_process_host.leave(entered);
     crash_boundary.deinit();
@@ -5771,7 +5865,7 @@ fn evalDevLiteralRoot(
         .returned => null,
         .crashed => crashed: {
             const failed_at = native.failedAt(host.failure);
-            break :crashed .{ .message = host.crashMessage() orelse "Roc crashed", .meaning = failed_at.meaning, .region = failed_at.region, .loc = failed_at.loc };
+            break :crashed .{ .message = host.crashMessage() orelse "Roc crashed", .meaning = failed_at.meaning, .region = failed_at.region, .loc = failed_at.loc, .refusal = host.refusal };
         },
         .host_oom => return error.OutOfMemory,
     };
@@ -5823,6 +5917,7 @@ fn recordLiteralRootFailure(
 /// a crash of the conversion, reported at the literal.
 fn reportLiteralRootFailure(
     owners: *const ModuleOwners,
+    modules: lir.CheckedPipeline.CheckedModuleSet,
     lowered: *const lir.CheckedPipeline.LoweredProgram,
     plan: LirProgram.LiteralRootPlan,
     failure: LiteralRootFailure,
@@ -5835,6 +5930,11 @@ fn reportLiteralRootFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
+        // A translator's refusal is reported at the node it refused.
+        if (failure.refusal) |refused| {
+            try reportRefusal(store, owner.module, modules, literal_region, refused, failure.message);
+            continue;
+        }
         const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, failure.region, failure.loc);
         const message_idx = try store.putExtraString(failure.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
@@ -6221,6 +6321,9 @@ const InterpreterProgram = struct {
     /// so published values may reference them for the whole finalization.
     static_strings: Interpreter.StaticStrings.Table,
     interpreter: Interpreter,
+    /// The lowering's modules, any of which a refusal's site may come from
+    /// (I9c).
+    modules: lir.CheckedPipeline.CheckedModuleSet,
     /// Owner named by the callable headers of every image this program's
     /// slot environment installs: its static callables run on `interpreter`.
     callable_owner: Interpreter.StaticCallableOwner = .unbound,
@@ -6242,6 +6345,7 @@ const InterpreterProgram = struct {
         self.allocator = allocator;
         self.timing_io = null;
         self.shared_slots = null;
+        self.modules = modules;
         self.callable_owner = .unbound;
         self.shared_callable_owner = null;
         self.callable_images = 0;
@@ -6255,7 +6359,7 @@ const InterpreterProgram = struct {
         errdefer self.host.deinit();
         self.static_strings = try Interpreter.buildStaticStrings(allocator, &lowered.lir_result.store);
         errdefer self.static_strings.deinit();
-        self.interpreter = try Interpreter.init(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, self.static_strings.view(), self.host.ops());
+        self.interpreter = try Interpreter.init(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, self.static_strings.view(), self.host.ops(), .report);
         errdefer self.interpreter.deinit();
         self.host.bindInterpreter(&self.interpreter);
         self.callable_owner = .forInterpreter(&self.interpreter);
@@ -6290,9 +6394,10 @@ const InterpreterProgram = struct {
             .host = CompilerHost.init(allocator),
             .static_strings = undefined,
             .interpreter = undefined,
+            .modules = self.modules,
         };
         errdefer child.host.deinit();
-        child.interpreter = try Interpreter.init(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, self.interpreter.static_strings, child.host.ops());
+        child.interpreter = try Interpreter.init(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, self.interpreter.static_strings, child.host.ops(), .report);
         errdefer child.interpreter.deinit();
         child.host.bindInterpreter(&child.interpreter);
         child.refreshCallableMetadata();
@@ -6847,6 +6952,9 @@ const DevProgram = struct {
     /// The program's lowering, whose module table reads the modules failure
     /// meanings name (`lir.Program.Result.meaningByCheckedKey`).
     lir_result: *const lir.Program.Result,
+    /// The lowering's modules, any of which a refusal's site may come from
+    /// (I9c).
+    modules: lir.CheckedPipeline.CheckedModuleSet,
 
     const Extraction = struct {
         /// The string literals the procedures were compiled against.
@@ -7033,6 +7141,7 @@ const DevProgram = struct {
             .image_selection = image_selection,
             .lir_store = &lowered.lir_result.store,
             .lir_result = &lowered.lir_result,
+            .modules = modules,
         };
     }
 
@@ -7408,8 +7517,10 @@ fn evalDevProgramRoots(
                 break :crashed try devCrashedRootPayload(
                     problem_store,
                     module,
+                    native.modules,
                     job.compile_time_root,
                     job.root.request,
+                    job.host.refusal,
                     message,
                     failed_at,
                     owners,
@@ -7472,7 +7583,7 @@ fn devRootWorker(_: Allocator, context: *DevRunContext, item_id: usize) void {
 
     var root_call: DevRootCall = .{ .host = &job.host, .executable = &context.program.executable, .entry_offset = job.entry_offset, .ret = job.ret_buf.ptr };
     var crash_boundary = job.host.enterCrashBoundary();
-    const entered = builtins.in_process_host.enter(job.host.ops(), null);
+    const entered = builtins.in_process_host.enterCompileTime(job.host.ops(), null);
     const ran = crash_boundary.run(DevRootCall, &root_call, DevRootCall.call);
     builtins.in_process_host.leave(entered);
     crash_boundary.deinit();
@@ -7667,8 +7778,10 @@ fn devComptimeExhaustivenessRootPayload(
 fn devCrashedRootPayload(
     problem_store: ?*check.problem.Store,
     module: *checked.CheckedModuleArtifact,
+    modules: lir.CheckedPipeline.CheckedModuleSet,
     root: checked.CompileTimeRoot,
     request: checked.RootRequest,
+    refusal: ?builtins.in_process_host.CodeRefusal,
     message: []const u8,
     failed_at: FailedAt,
     owners: *const ModuleOwners,
@@ -7676,6 +7789,11 @@ fn devCrashedRootPayload(
     had_problem: *bool,
 ) FinalizeError!checked.CompileTimeRootPayload {
     const lir_store = &lir_result.store;
+    if (refusal) |refused| if (problem_store) |store| {
+        try reportRefusal(store, module, modules, devRootSourceRegion(module, root), refused, message);
+        had_problem.* = true;
+        return try failedRootPayload(module, root, message, .crash);
+    };
     switch (try reportEmbeddedFailure(problem_store, module, devRootSourceRegion(module, root), owners, lir_result, failed_at, message)) {
         .reported => {
             had_problem.* = true;
@@ -7706,6 +7824,148 @@ fn devCrashedRootPayload(
     } });
     had_problem.* = true;
     return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
+}
+
+/// Report a translator's refusal (I9c) at each source of the node it
+/// refused, with the calls each source was inlined through.
+fn reportRefusal(
+    store: *check.problem.Store,
+    module: *const checked.CheckedModuleArtifact,
+    modules: lir.CheckedPipeline.CheckedModuleSet,
+    root_region: base.Region,
+    refusal: builtins.in_process_host.CodeRefusal,
+    message: []const u8,
+) Allocator.Error!void {
+    const message_idx = try store.putExtraString(message);
+    const found = refusalSite(module, modules, refusal.site) orelse
+        finalizationInvariant("a refusal named a reification site that no module's provenance holds");
+    const chains = found.table.origins(found.site, refusal.row, refusal.node) orelse {
+        _ = try store.appendProblem(.{ .translation_refused = .{
+            .message = message_idx,
+            .region = root_region,
+            .path = try store.putRefusalCalls(&.{}),
+            .unplaced = true,
+        } });
+        return;
+    };
+    if (chains.len == 0) finalizationInvariant("a reified node has no source");
+    const named = found.table.intrinsicsOf(found.site, refusal.row, refusal.node) orelse
+        finalizationInvariant("a reified node with sources has no intrinsics entry");
+    const names = try store.gpa.alloc(check.problem.ExtraStringIdx, named.len);
+    defer store.gpa.free(names);
+    for (names, named) |*name, span| name.* = try store.putExtraString(found.table.intrinsicText(span));
+    const intrinsics = try store.putExtraStrings(names);
+    for (chains) |chain| {
+        const links = found.table.links.items()[chain.start..][0..chain.len];
+        const place = refusalPlace(module, modules, found, links[0]);
+        // A foreign source is shown here at the innermost call in this module
+        // that reached it.
+        var region = if (place.foreign) root_region else place.region;
+        var placed = !place.foreign;
+        var path: std.ArrayList(check.problem.RefusalCall) = .empty;
+        defer path.deinit(store.gpa);
+        for (links[1..]) |link| {
+            const call = refusalPlace(module, modules, found, link);
+            if (!placed and !call.foreign) {
+                region = call.region;
+                placed = true;
+            }
+            try path.append(store.gpa, .{
+                .text = try store.putExtraString(call.text),
+                .place = if (call.foreign) .{ .foreign = .{
+                    .path = try store.putExtraString(call.path),
+                    .line = call.line,
+                    .column = call.column,
+                    .end_line = call.end_line,
+                    .end_column = call.end_column,
+                } } else .{ .local = call.region },
+            });
+        }
+        _ = try store.appendProblem(.{ .translation_refused = .{
+            .message = message_idx,
+            .region = region,
+            .origin = if (place.foreign) .{
+                .path = try store.putExtraString(place.path),
+                .line = place.line,
+                .column = place.column,
+                .end_line = place.end_line,
+                .end_column = place.end_column,
+            } else null,
+            .path = try store.putRefusalCalls(path.items),
+            .intrinsics = intrinsics,
+        } });
+    }
+}
+
+const RefusalSite = struct {
+    table: *const checked.CodeProvenanceTable,
+    site: checked.CodeProvenanceTable.Site,
+};
+
+/// The provenance of the site whose `Code` value carries `key`: the
+/// evaluated module's, or that of another module of the lowering when that
+/// module made the value. The evaluated module need not be the lowering's
+/// root, so the root and its relation modules are searched as well as its
+/// imports.
+fn refusalSite(
+    module: *const checked.CheckedModuleArtifact,
+    modules: lir.CheckedPipeline.CheckedModuleSet,
+    key: u64,
+) ?RefusalSite {
+    if (module.code().provenance.site(key)) |site| return .{ .table = &module.code().provenance, .site = site };
+    if (modules.root.module.code().provenance.site(key)) |site| return .{ .table = &modules.root.module.code().provenance, .site = site };
+    for ([_][]const checked.ImportedModuleView{ modules.imports, modules.root.relation_modules }) |views| {
+        for (views) |view| if (view.code_output.provenance.site(key)) |site| return .{ .table = &view.code_output.provenance, .site = site };
+    }
+    return null;
+}
+
+const RefusalPlace = struct {
+    region: base.Region,
+    foreign: bool,
+    /// The path of the file that holds the source
+    /// (`ModuleEnv.diagnosticSourceName`).
+    path: []const u8,
+    text: []const u8,
+    line: u32,
+    column: u32,
+    end_line: u32,
+    end_column: u32,
+};
+
+/// The view of the module with `key` that this lowering sees: the root, an
+/// import or a relation module. Null when the lowering does not see it.
+fn loweringModuleView(lowering_modules: lir.CheckedPipeline.CheckedModuleSet, key: checked.ModuleId) ?checked.ImportedModuleView {
+    if (moduleKeyBytesEqual(key.bytes, lowering_modules.root.module.key.bytes)) return checked.importedView(lowering_modules.root.module);
+    for (lowering_modules.imports) |view| if (moduleKeyBytesEqual(view.key.bytes, key.bytes)) return view;
+    for (lowering_modules.root.relation_modules) |view| if (moduleKeyBytesEqual(view.key.bytes, key.bytes)) return view;
+    return null;
+}
+
+/// Where one source of a site is: its region, its module and its text.
+fn refusalPlace(
+    module: *const checked.CheckedModuleArtifact,
+    modules: lir.CheckedPipeline.CheckedModuleSet,
+    found: RefusalSite,
+    link: u32,
+) RefusalPlace {
+    const src = found.table.source(found.site, link);
+    const key = found.table.modules.items()[src.module];
+    const region = base.Region.from_raw_offsets(src.region_start, src.region_end);
+    const local = std.meta.eql(key, module.key);
+    const env = if (local) module.moduleEnvConst() else (loweringModuleView(modules, key.digest()) orelse
+        finalizationInvariant("a reification source names a module that finalization does not see")).module_env;
+    const info = env.calcRegionInfo(region);
+    return .{
+        .region = region,
+        .foreign = !local,
+        .path = env.diagnosticSourceName(),
+        .text = env.getSource(region),
+        .line = info.start_line_idx + 1,
+        .column = info.start_col_idx + 1,
+        .end_line = info.end_line_idx + 1,
+        .end_column = info.end_col_idx + 1,
+    };
 }
 
 fn reportDevHostEvents(
@@ -7834,6 +8094,7 @@ fn reportLiteralRejection(
                 .region = failure_site.region,
                 .origin = try comptimeFailureOrigin(store, failure_site),
             } }),
+            .bound_call => unreachable, // no conversion rejects a bound call's root (`LiteralRejectionKind.bound_call`)
         }
     }
 }
@@ -7845,6 +8106,7 @@ fn literalRejectionReported(store: *const check.problem.Store, kind: lir.LIR.Lit
             .numeral => if (problem == .comptime_invalid_numeral) problem.comptime_invalid_numeral.region else continue,
             .quote => if (problem == .comptime_invalid_quote) problem.comptime_invalid_quote.region else continue,
             .interpolation => if (problem == .comptime_invalid_interpolation) problem.comptime_invalid_interpolation.region else continue,
+            .bound_call => unreachable, // no conversion rejects a bound call's root (`LiteralRejectionKind.bound_call`)
         };
         if (regionsEqual(reported_region, region)) return true;
     }
@@ -7933,6 +8195,7 @@ fn evalCompileTimeRoot(
     owners: *const ModuleOwners,
     root_owner: lir.LIR.LoweringModuleId,
     module: *checked.CheckedModuleArtifact,
+    modules: lir.CheckedPipeline.CheckedModuleSet,
     root: checked.CompileTimeRoot,
     lir_result: *const lir.Program.Result,
     slots: *const StaticSlotEnvironment,
@@ -7961,6 +8224,10 @@ fn evalCompileTimeRoot(
                 if (exhaustivenessFailure(failed_at.meaning)) |failure| {
                     return .{ .failed = .{ .message = message, .payload = try reportCompileTimeExhaustiveness(problem_store, owners, root_owner, module, root, lir_result, failure, proc) } };
                 }
+                if (interpreter.getFailedRefusal()) |refused| if (problem_store) |store| {
+                    try reportRefusal(store, module, modules, devRootSourceRegion(module, root), refused, message);
+                    return .{ .failed = .{ .message = message, .payload = try failedRootPayload(module, root, message, .crash) } };
+                };
                 return .{ .failed = .{ .message = message, .payload = try reportCompileTimeCrash(problem_store, module, root, failed_at, owners, lir_result, message) } };
             },
             error.ExpectErr => finalizationInvariant("compile-time root reached an expect_err statement"),
@@ -9086,7 +9353,7 @@ fn testInterpreterSlot(failure_message: ?[]const u8) (FinalizeError || Interpret
     owner.idle_forks = .empty;
     owner.active_forks = 0;
     owner.static_strings = try Interpreter.buildStaticStrings(allocator, &result.store);
-    owner.interpreter = try Interpreter.init(allocator, &result.store, &result.layouts, owner.static_strings.view(), owner.host.ops());
+    owner.interpreter = try Interpreter.init(allocator, &result.store, &result.layouts, owner.static_strings.view(), owner.host.ops(), .report);
     owner.host.bindInterpreter(&owner.interpreter);
     owner.callable_owner = .forInterpreter(&owner.interpreter);
     defer owner.deinit();
@@ -9192,7 +9459,7 @@ test "shared frozen erased callables execute on interpreter dev and LLVM" {
     defer host.deinit();
     var static_strings = try Interpreter.buildStaticStrings(allocator, &program.store);
     defer static_strings.deinit();
-    var interpreter = try Interpreter.init(allocator, &program.store, &program.layouts, static_strings.view(), host.ops());
+    var interpreter = try Interpreter.init(allocator, &program.store, &program.layouts, static_strings.view(), host.ops(), .fall_back);
     defer interpreter.deinit();
     host.bindInterpreter(&interpreter);
     data.install(&interpreter);
@@ -9247,7 +9514,7 @@ test "shared frozen erased callables execute on interpreter dev and LLVM" {
     defer mapped_data.deinit();
     var mapped_static_strings = try Interpreter.buildStaticStrings(allocator, &view.store);
     defer mapped_static_strings.deinit();
-    var mapped_interpreter = try Interpreter.init(allocator, &view.store, &view.layouts, mapped_static_strings.view(), host.ops());
+    var mapped_interpreter = try Interpreter.init(allocator, &view.store, &view.layouts, mapped_static_strings.view(), host.ops(), .fall_back);
     defer mapped_interpreter.deinit();
     host.bindInterpreter(&mapped_interpreter);
     mapped_data.install(&mapped_interpreter);

@@ -53,6 +53,7 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) (eval.LirInterpret
         &program.layouts,
         static_strings.view(),
         host.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
     if (static_data) |*data| {

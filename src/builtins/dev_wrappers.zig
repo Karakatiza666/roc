@@ -676,6 +676,33 @@ pub fn roc_builtins_expect_err_str(str_ptr: *const RocStr, region_start: u32, re
     roc_ops.crash(str_ptr.asSlice());
 }
 
+const CodeRefusalRecorder = in_process_host.CodeRefusalRecorder;
+
+/// The recorder for a refused node, resolved exactly like
+/// `expectErrRegionRecorder`.
+inline fn codeRefusalRecorder() ?CodeRefusalRecorder {
+    if (in_process_host.codeRefusalRecorder()) |recorder| return recorder;
+    if (comptime builtin.target.cpu.arch != .wasm64) return null;
+    const recorder = @extern(CodeRefusalRecorder, .{ .name = in_process_host.roc_code_refused, .linkage = .weak });
+    var address: usize = if (recorder) |pointer| @intFromPtr(pointer) else 0;
+    asm volatile (""
+        : [address] "+r" (address),
+    );
+    if (address == 0) return null;
+    return @ptrFromInt(address);
+}
+
+/// `Code.refuse_or`: when the running evaluation reports refusals (a
+/// compile-time evaluation in the compiler's process), name the refused node
+/// (the site's key, the row, and the node in it) to the compiler's process and
+/// crash with the message. The compiler reports the refusal at the node's
+/// sources. Anywhere else it returns, and the translator's fallback runs.
+pub fn roc_builtins_code_refuse_if_reported(str_ptr: *const RocStr, site: u64, row: u32, node: u32) callconv(.c) void {
+    const record = codeRefusalRecorder() orelse return;
+    if (record(site, row, node) == 0) return;
+    in_process_host.ops().crash(str_ptr.asSlice());
+}
+
 const CheckedErrorRecorder = in_process_host.CheckedErrorRecorder;
 
 /// The recorder for a crash at code checking rejected, resolved exactly like

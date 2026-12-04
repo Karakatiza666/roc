@@ -86,7 +86,7 @@ fn freshJoinPointId(next: *u32) LIR.JoinPointId {
 fn runProcU64(allocator: Allocator, store: *const LirStore, layouts: *const layout.Store, proc: LIR.LirProcSpecId, runtime_env: *RuntimeHostEnv) TrmcLirTestError!u64 {
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, store);
     defer static_strings.deinit();
-    var interp = try eval.Interpreter.init(allocator, store, layouts, static_strings.view(), runtime_env.get_ops());
+    var interp = try eval.Interpreter.init(allocator, store, layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
     defer interp.deinit();
     const result = try interp.eval(.{ .proc_id = proc, .arg_layouts = &.{} });
     return result.value.read(u64);
@@ -523,7 +523,7 @@ fn runProcU64Args(
 ) TrmcLirTestError!u64 {
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, store);
     defer static_strings.deinit();
-    var interp = try eval.Interpreter.init(allocator, store, layouts, static_strings.view(), runtime_env.get_ops());
+    var interp = try eval.Interpreter.init(allocator, store, layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
     defer interp.deinit();
     const arg_layouts = try allocator.alloc(layout.Idx, args.len);
     defer allocator.free(arg_layouts);
@@ -561,7 +561,7 @@ test "trmc transforms the canonical repeat shape and builds correct structure" {
 
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
     defer static_strings.deinit();
-    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
     defer interp.deinit();
     for ([_]u64{ 0, 1, 3 }) |n| {
         var arg = n;
@@ -595,7 +595,7 @@ test "trmc'd repeat escapes the interpreter call-depth cap" {
 
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
         defer static_strings.deinit();
-        var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+        var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
         defer interp.deinit();
         var arg: u64 = 2000;
         try std.testing.expectError(error.Crash, interp.eval(.{
@@ -623,7 +623,7 @@ test "trmc'd repeat escapes the interpreter call-depth cap" {
 
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
         defer static_strings.deinit();
-        var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+        var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
         defer interp.deinit();
         var arg: u64 = 2000;
         const result = try interp.eval(.{
@@ -998,7 +998,7 @@ test "mixed construct and plain-tail branches both become jumps" {
     // branches must loop for this to survive the 1024-frame cap.
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
     defer static_strings.deinit();
-    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
     defer interp.deinit();
     var arg: u64 = 2000;
     const result = try interp.eval(.{

@@ -18,6 +18,7 @@ const std = @import("std");
 const base = @import("base");
 const check = @import("check");
 const lir = @import("lir");
+const collections = @import("collections");
 
 const Allocator = std.mem.Allocator;
 const checked = check.CheckedArtifact;
@@ -289,6 +290,7 @@ pub const Walker = struct {
         if (self.modules[root.module].compile_time_roots.root(root.root).literal_argument) |argument| {
             try self.walkLiteralEdge(root.module, argument.edge);
             if (argument.site.kind == .constant_instance) try self.walkConstantInstance(root.module, argument);
+            try self.boundRootReads(root.module, root.root, argument);
         }
         while (self.pending.pop()) |next| try self.walkTemplate(next);
         std.sort.pdq(Read, self.reads.items, {}, Read.lessThan);
@@ -359,8 +361,9 @@ pub const Walker = struct {
         return switch (edge) {
             .literal => null,
             .canonical => |template| .{ .module = module, .template = template },
+            .implicit => |index| self.templateKey(artifact.checked_procedure_templates.literalImplicitEdge(index).template),
             .requirement => |requirement| .{ .module = module, .template = requirement.template },
-            .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
+            inline .node, .derivation_call => |key, tag| switch (artifact.static_dispatch_plans.evidenceNode(if (tag == .node) key else key.node).target.kind) {
                 .procedure => |procedure| self.templateKey(procedure.template),
                 .callable_binding => |binding| blk: {
                     const binding_module = self.moduleOf(binding.module) orelse break :blk null;
@@ -470,6 +473,9 @@ pub const Walker = struct {
         // The literal argument roots the template's edges read (design.md
         // "Literal Arguments").
         for (module.checked_procedure_templates.templateLiteralArgumentDemand(&template)) |root| try self.readRoot(key.module, root);
+        // The literal roots the code descriptions of the template's unit
+        // read (design.md "Code Reification").
+        try self.codeReads(key.module, template);
         const summary: DirectDependencies = .{
             .templates_start = @intCast(self.summary_templates.items.len),
             .templates_len = @intCast(self.pending.items.len - templates_start),
@@ -539,22 +545,31 @@ pub const Walker = struct {
     }
 
     /// Walk the scheme a literal argument root's edge instantiates: the
-    /// root's body converts the literal in that scheme's frames.
+    /// root's body converts the literal in that scheme's frames. The edge's
+    /// evidence is walked as at any other site: it names the methods the
+    /// scheme's constraints resolve to at the edge's types, the literal's
+    /// conversion among them, and a template the edge reaches finds them
+    /// only through that evidence.
     fn walkLiteralEdge(self: *Walker, module: u32, edge: checked.LiteralEdge) Allocator.Error!void {
         const artifact = self.modules[module];
+        self.evidence_visit += 1;
         switch (edge) {
             .literal => {},
-            .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
-                .procedure => |procedure| try self.pushTemplate(procedure.template),
-                .callable_binding => |binding| try self.readCallableBinding(binding),
-                .local_proc, .structural => {},
+            inline .node, .derivation_call => |key, tag| {
+                try self.nodes.append(self.allocator, if (tag == .node) key else key.node);
+                try self.drainNodes(module);
             },
             .use => |expr| {
                 const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse return;
                 try self.walkRef(artifact.resolved_value_refs.ref(ref_id));
+                if (artifact.static_dispatch_plans.siteEvidence(expr)) |evidence| {
+                    try self.walkEntries(module, evidence);
+                    try self.drainNodes(module);
+                }
             },
             .requirement => |requirement| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), requirement.template)),
             .canonical => |template| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), template)),
+            .implicit => |index| try self.readCallableBinding(artifact.checked_procedure_templates.literalImplicitEdge(index).binding),
         }
     }
 
@@ -639,6 +654,92 @@ pub const Walker = struct {
                 try self.readRoot(module, root);
             },
             .checked_error => {},
+        }
+    }
+
+    /// Read the literal roots that the code descriptions of the top-level
+    /// unit holding `template`'s body read: each described site's reads,
+    /// and the reads of each entry of each closing use's table, forward
+    /// tables included (`CodeOutput`). The description step completed the
+    /// output before the graph is built. A unit over-approximates the
+    /// template, as the graph does elsewhere.
+    fn codeReads(self: *Walker, module: u32, template: checked.CheckedProcedureTemplate) Allocator.Error!void {
+        const root_expr = switch (template.body) {
+            .checked_body => |root_expr| root_expr,
+            .intrinsic_wrapper, .entry_wrapper, .unimplemented => return,
+        };
+        const artifact = self.modules[module];
+        // The body index is built on demand (design.md "On-Demand Analyses And
+        // Write-Once Slots").
+        try artifact.checked_bodies.demandIndex();
+        const index = artifact.checked_bodies.index();
+        const unit = index.unitOf(@backingInt(root_expr));
+        const output = artifact.code_output;
+        for (output.sites.items()) |site| {
+            if (site.outcome != .value or index.unitOf(@backingInt(site.node)) != unit) continue;
+            try self.readCodeReads(output.reads.items()[site.reads.start..][0..site.reads.len]);
+        }
+        var tables: std.ArrayList(check.CodeOutput.TableId) = .empty;
+        defer tables.deinit(self.allocator);
+        for (output.edge_tables.items()) |edge| {
+            // A platform requirement's closing use is in no body.
+            if (edge.edge.kind != .use) continue;
+            if (edge.outcome != .value or index.unitOf(edge.edge.first) != unit) continue;
+            try tables.append(self.allocator, edge.table);
+        }
+        // A method call's table is keyed by the node it targets, which
+        // names no body: read the table of each call the unit holds.
+        const bodies = artifact.checked_bodies;
+        for (index.unitNodeSlice(unit)) |raw_node| {
+            if (index.nodeKind(raw_node) != .expr) continue;
+            const node = bodies.directDispatchNode(@fromBackingInt(raw_node)) orelse continue;
+            const closing = output.edgeTable(.{ .node = node }) orelse continue;
+            switch (closing) {
+                .table => |table| try tables.append(self.allocator, table),
+                .refused => {},
+            }
+        }
+        try self.readTables(output, &tables);
+    }
+
+    /// Read the literal roots that the entries of `tables` of `output`
+    /// read, forward tables included.
+    fn readTables(self: *Walker, output: *const check.CodeOutput.CodeOutput, tables: *std.ArrayList(check.CodeOutput.TableId)) Allocator.Error!void {
+        var seen: collections.DenseMapUnmanaged(check.CodeOutput.TableId, void) = .empty;
+        defer seen.deinit(self.allocator);
+        while (tables.pop()) |table| {
+            if ((try seen.getOrPut(self.allocator, table)).found_existing) continue;
+            for (0..output.tables.items()[@backingInt(table)].entries.len) |position| switch (output.entry(table, @intCast(position))) {
+                .node => |described| try self.readCodeReads(described.reads),
+                .forward => |forward| try tables.append(self.allocator, forward),
+                .refused => {},
+            };
+        }
+    }
+
+    /// A bound literal root (`CodeOutput.rootBound`) evaluates its call in
+    /// the frame its edge enters, whose instance sites read the table of
+    /// the edge's closing use: read the literal roots of that table.
+    fn boundRootReads(self: *Walker, module: u32, root: checked.ComptimeRootId, argument: checked.LiteralArgumentRoot) Allocator.Error!void {
+        const output = self.modules[module].code_output;
+        if (output.rootBound(root) == null) return;
+        const closing: ?check.CodeOutput.Use = switch (argument.edge) {
+            .use, .requirement, .node, .canonical, .implicit => output.edgeTable(check.CodeOutput.CodeEdge.ofLiteralEdge(argument.edge)),
+            .literal, .derivation_call => null,
+        };
+        var tables: std.ArrayList(check.CodeOutput.TableId) = .empty;
+        defer tables.deinit(self.allocator);
+        if (closing) |use| switch (use) {
+            .table => |table| try tables.append(self.allocator, table),
+            .refused => {},
+        };
+        try self.readTables(output, &tables);
+    }
+
+    fn readCodeReads(self: *Walker, reads: []const checked.CheckedCodeRead) Allocator.Error!void {
+        for (reads) |read| {
+            const module = self.by_key.get(read.module) orelse continue;
+            try self.readRoot(module, read.rootId());
         }
     }
 

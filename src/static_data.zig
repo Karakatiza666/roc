@@ -186,22 +186,22 @@ const ImageBlockKey = [32]u8;
 /// through the shared layout graph (design.md "Stored Images"). A reader
 /// whose own layout of a value differs from its image's reads the image's
 /// bytes through these layouts and re-encodes them at its own.
-const ImageLayouts = struct {
+pub const ImageLayouts = struct {
     allocator: Allocator,
-    store: layout.Store,
+    layouts: layout.Store,
     memo: std.AutoHashMapUnmanaged(Key, Committed) = .empty,
 
     const Key = struct { types: usize, ty: check.ConstStore.ConstTypeId };
     const Committed = struct { idx: layout.Idx, digest: ?layout.GraphDigest };
     const TypeStore = check.ConstStore.ConstTypeStore;
 
-    fn init(allocator: Allocator) Allocator.Error!ImageLayouts {
-        return .{ .allocator = allocator, .store = try layout.Store.init(allocator, .u64) };
+    pub fn init(allocator: Allocator) Allocator.Error!ImageLayouts {
+        return .{ .allocator = allocator, .layouts = try layout.Store.init(allocator, .u64) };
     }
 
-    fn deinit(self: *ImageLayouts) void {
+    pub fn deinit(self: *ImageLayouts) void {
         self.memo.deinit(self.allocator);
-        self.store.deinit();
+        self.layouts.deinit();
     }
 
     /// The stored type `ty` of `types` past every alias: an alias is its
@@ -219,7 +219,7 @@ const ImageLayouts = struct {
 
     /// The layout image bytes of a value of stored type `ty` of `types` are
     /// at.
-    fn layoutOf(self: *ImageLayouts, types: *const TypeStore, start: check.ConstStore.ConstTypeId) Allocator.Error!layout.Idx {
+    pub fn layoutOf(self: *ImageLayouts, types: *const TypeStore, start: check.ConstStore.ConstTypeId) Allocator.Error!layout.Idx {
         const ty = unaliased(types, start);
         const key: Key = .{ .types = @intFromPtr(types), .ty = ty };
         if (self.memo.get(key)) |committed| return committed.idx;
@@ -237,7 +237,7 @@ const ImageLayouts = struct {
             const node_ty = order.items[cursor];
             graph.setNode(nodes.get(node_ty).?, try self.nodeContent(types, &graph, &nodes, &order, node_ty));
         }
-        var commit = try self.store.commitGraph(&graph, root);
+        var commit = try self.layouts.commitGraph(&graph, root);
         defer commit.deinit(self.allocator);
         if (layout.graphInputCommitted(root)) |idx| return idx;
         var it = nodes.iterator();
@@ -258,9 +258,9 @@ const ImageLayouts = struct {
     /// every strategy lays it out.
     fn directLayout(self: *ImageLayouts, types: *const TypeStore, ty: check.ConstStore.ConstTypeId) Allocator.Error!?layout.Idx {
         return switch (types.get(ty)) {
-            .func, .erased => try self.store.insertErasedCallable(),
+            .func, .erased => try self.layouts.insertErasedCallable(),
             .box => |payload| switch (types.get(unaliased(types, payload))) {
-                .func, .erased => try self.store.insertErasedCallable(),
+                .func, .erased => try self.layouts.insertErasedCallable(),
                 .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst => null,
             },
             .primitive => |primitive| switch (primitive) {
@@ -852,7 +852,7 @@ const StaticInitializerMachine = struct {
         const image_layouts = try self.imageLayouts();
         const source_layout = try image_layouts.layoutOf(&store_.type_store, image.root_type);
         if (builtin.mode == .debug) {
-            const digest = try image_layouts.store.contentDigest(source_layout);
+            const digest = try image_layouts.layouts.contentDigest(source_layout);
             if (!std.mem.eql(u8, &digest, &image.layout_digest)) staticDataInvariant("an image's stored type lays out differently from the layout it was written at");
         }
         const names = self.namesOf(module);
@@ -903,7 +903,7 @@ const StaticInitializerMachine = struct {
         const a = self.allocator();
         const types = &store_.type_store;
         const image_layouts = &self.image_layouts.?;
-        const source_store = &image_layouts.store;
+        const source_store = &image_layouts.layouts;
         const plans = self.lowered.lir_result.const_plans.items;
         var write = start;
         // A named type shares its backing's layout on both sides.
@@ -1139,7 +1139,7 @@ const StaticInitializerMachine = struct {
             .zst, .box_of_zst => return,
             .hole, .dynamic, .scalar, .box, .list, .list_of_zst, .closure, .erased_callable, .ptr, .tag_union => staticDataInvariant("stored product had a non-struct layout"),
         }
-        const source_store = &self.image_layouts.?.store;
+        const source_store = &self.image_layouts.?.layouts;
         const source_value = source_store.getLayout(source_layout);
         if (source_value.tag != .struct_) staticDataInvariant("an image's product had a non-struct layout");
         const source_struct = source_value.getStruct().idx;

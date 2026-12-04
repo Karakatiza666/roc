@@ -98,6 +98,12 @@ pub const Recipe = union(enum) {
     /// (`StaticDescs.namesWord`): a node, or the null word for a type with
     /// no label in its reach.
     names_block: struct { desc: Operand },
+    /// Entry `index` of the Code instance table `table` (design.md "Code
+    /// Instance Tables"), read from the description step's output at the
+    /// instantiation (`Program.instanceEntryWord`): a node entry's
+    /// description thunk, a forward entry's nested table, or the refused
+    /// crash word. Every entry of a refused table is the refused crash word.
+    instance_entry: struct { table: Operand, index: u32 },
 };
 
 /// What a recipe reads: another recipe of the same worker, or a static word.
@@ -112,20 +118,25 @@ pub const Operand = union(enum) {
 /// or one whose requirements the worker's own dictionaries discharge.
 pub const ScopedOverride = struct { nominal: TypeId, methods: [3]?Operand };
 
-/// How many descriptors, dictionaries and literal arguments a scope holds.
+/// How many descriptors, dictionaries, literal arguments and Code instance
+/// tables a scope holds.
 pub const InputCounts = struct {
     descs: u32 = 0,
     dicts: u32 = 0,
     literals: u32 = 0,
+    /// One where the scope has a Code instance table (design.md "Code
+    /// Instance Tables"), else zero.
+    instances: u32 = 0,
 
     pub fn total(self: InputCounts) u32 {
-        return self.descs + self.dicts + self.literals;
+        return self.descs + self.dicts + self.literals + self.instances;
     }
 };
 
 /// Where a worker's scope inputs are. A worker's scope is, in order, the
-/// descriptors of its variables, its dictionaries, then its literal
-/// arguments. A lambda worker's scope extends its creator's: its variables
+/// descriptors of its variables, its dictionaries, its literal arguments,
+/// then its Code instance table. A lambda's instance table is its
+/// creator's, which it reads through its creator's table. A lambda worker's scope extends its creator's: its variables
 /// follow the creator's, and its own dictionaries and literal arguments lead
 /// the creator's (`lower.Worker.dict_scopes`). Its table's inputs are its
 /// creator's table, when the creator has one (`scope_table`), then only the
@@ -154,6 +165,7 @@ pub const InputLayout = struct {
             .descs = self.inherited.descs + self.own.descs,
             .dicts = self.inherited.dicts + self.own.dicts,
             .literals = self.inherited.literals + self.own.literals,
+            .instances = self.inherited.instances + self.own.instances,
         };
     }
 
@@ -184,9 +196,14 @@ pub const InputLayout = struct {
             return .{ .inherited = self.inherited.descs + dict - self.own.dicts };
         }
         const literal = dict - scope.dicts;
-        if (literal >= scope.literals) invariant("a scope input index is past its worker's scope");
-        if (literal < self.own.literals) return .{ .input = base + self.own.descs + self.own.dicts + literal };
-        return .{ .inherited = self.inherited.descs + self.inherited.dicts + literal - self.own.literals };
+        if (literal < scope.literals) {
+            if (literal < self.own.literals) return .{ .input = base + self.own.descs + self.own.dicts + literal };
+            return .{ .inherited = self.inherited.descs + self.inherited.dicts + literal - self.own.literals };
+        }
+        const instance = literal - scope.literals;
+        if (instance >= scope.instances) invariant("a scope input index is past its worker's scope");
+        if (instance < self.own.instances) return .{ .input = base + self.own.descs + self.own.dicts + self.own.literals + instance };
+        return .{ .inherited = self.inherited.descs + self.inherited.dicts + self.inherited.literals + instance - self.own.instances };
     }
 };
 
@@ -278,7 +295,7 @@ pub const Recipes = struct {
         std.debug.assert(self.items.items[@backingInt(id)] == .reserved);
         switch (recipe) {
             .callable, .table, .desc => {},
-            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => invariant("a reserved recipe is not a callable, a table, or a descriptor"),
+            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block, .instance_entry => invariant("a reserved recipe is not a callable, a table, or a descriptor"),
         }
         if (self.interned.get(recipe)) |existing| {
             self.items.items[@backingInt(id)] = .{ .same = existing };
@@ -389,6 +406,7 @@ pub const Recipes = struct {
             .update_plan => |update| .{ .update_plan = .{ .base = renumber.operand(self, numbered_view, update.base), .result = renumber.operand(self, numbered_view, update.result), .names = try allocator.dupe(NameId, update.names) } },
             .adapt_plan => |plan| .{ .adapt_plan = .{ .from = renumber.operand(self, numbered_view, plan.from), .to = renumber.operand(self, numbered_view, plan.to) } },
             .names_block => |block| .{ .names_block = .{ .desc = renumber.operand(self, numbered_view, block.desc) } },
+            .instance_entry => |entry| .{ .instance_entry = .{ .table = renumber.operand(self, numbered_view, entry.table), .index = entry.index } },
         };
         const numbered_slots = try allocator.alloc(RecipeId, slots.len);
         for (numbered_slots, slots) |*out, slot| out.* = numbers.get(@backingInt(self.resolve(slot))).?;
@@ -408,7 +426,7 @@ pub const Recipes = struct {
             .args_desc => |args| .{ .args_desc = .{ .leading = args.leading, .elems = try arena.dupe(Operand, args.elems), .capture_record = args.capture_record } },
             .callable => |callable| .{ .callable = .{ .entry = callable.entry, .captures = try arena.dupe(Operand, callable.captures) } },
             .table => |table| .{ .table = .{ .worker = table.worker, .inputs = try arena.dupe(Operand, table.inputs) } },
-            .tag_index, .field_index, .adapt_plan, .names_block => recipe,
+            .tag_index, .field_index, .adapt_plan, .names_block, .instance_entry => recipe,
             .update_plan => |update| .{ .update_plan = .{ .base = update.base, .result = update.result, .names = try arena.dupe(NameId, update.names) } },
         };
     }
@@ -441,6 +459,7 @@ pub fn appendOperands(allocator: Allocator, out: *std.ArrayList(Operand), recipe
         .update_plan => |update| try out.appendSlice(allocator, &.{ update.base, update.result }),
         .adapt_plan => |plan| try out.appendSlice(allocator, &.{ plan.from, plan.to }),
         .names_block => |block| try out.append(allocator, block.desc),
+        .instance_entry => |entry| try out.append(allocator, entry.table),
     }
 }
 
@@ -684,7 +703,9 @@ pub const Evaluation = struct {
             .callable => |callable| blk: {
                 const words = try self.operandWords(callable.captures);
                 defer self.allocator.free(words);
-                break :blk .{ .callable = (try program.static_descs.dictionary(program.worker(callable.entry).proc, words)).node };
+                const node = (try program.static_descs.dictionary(program.worker(callable.entry).proc, words)).node;
+                try program.noteInstanceTableWord(callable.entry, node);
+                break :blk .{ .callable = node };
             },
             .table => |table| blk: {
                 const words = try self.operandWords(table.inputs);
@@ -696,6 +717,7 @@ pub const Evaluation = struct {
             .update_plan => |update| .{ .node = try program.static_descs.updatePlan(describedType(self.operandWord(update.base)), describedType(self.operandWord(update.result)), update.names) },
             .adapt_plan => |plan| .{ .node = try program.static_descs.adaptPlan(self.operandWord(plan.from), self.operandWord(plan.to)) },
             .names_block => |block| try program.static_descs.namesWord(self.operandWord(block.desc)),
+            .instance_entry => |entry| try program.instanceEntryWord(self.operandWord(entry.table), entry.index),
         };
     }
 
@@ -820,11 +842,11 @@ pub const Evaluation = struct {
         for (order) |member| switch (self.source.get(member)) {
             .callable => |callable| self.words.items[@backingInt(member)] = .{ .callable = try static_descs.reserveCallable(program.worker(callable.entry).proc, @intCast(callable.captures.len)) },
             .desc, .table => {},
-            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
+            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block, .instance_entry => invariant("only callables, descriptors, and tables lead back to themselves"),
         };
         for (order) |member| switch (self.source.get(member)) {
             .desc => |desc| self.words.items[@backingInt(member)] = try self.descWord(desc.ty, desc.scoped, desc.substitute_inputs),
-            .callable, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .callable, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block, .instance_entry => {},
         };
         // A table reads its creator's table, which can be a member too, so
         // each is evaluated once the members it reads are. No two tables read
@@ -832,7 +854,7 @@ pub const Evaluation = struct {
         var tables_left: usize = 0;
         for (order) |member| switch (self.source.get(member)) {
             .table => tables_left += 1,
-            .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block, .instance_entry => {},
         };
         while (tables_left != 0) {
             const before = tables_left;
@@ -847,7 +869,7 @@ pub const Evaluation = struct {
                     self.words.items[@backingInt(member)] = try self.evaluateOne(.{ .table = table });
                     tables_left -= 1;
                 },
-                .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+                .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block, .instance_entry => {},
             };
             if (tables_left == before) invariant("the tables of a recipe group read one another");
         }
@@ -857,7 +879,7 @@ pub const Evaluation = struct {
                 defer self.allocator.free(words);
                 try static_descs.fillCallable(self.words.items[@backingInt(member)].?.callable, program.worker(callable.entry).proc, words);
             },
-            .desc, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .desc, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block, .instance_entry => {},
         };
         const words = try self.allocator.alloc(StaticDescs.CaptureWord, order.len);
         defer self.allocator.free(words);
@@ -934,7 +956,7 @@ pub const Evaluation = struct {
                     try static_descs_file.appendKeyWord(allocator, key, @intCast(table.inputs.len));
                     for (table.inputs) |operand| try self.operandKey(order, operand, key);
                 },
-                .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
+                .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block, .instance_entry => invariant("only callables, descriptors, and tables lead back to themselves"),
             }
         }
     }
@@ -1033,6 +1055,10 @@ fn hashRecipe(hasher: *std.hash.Wyhash, recipe: Recipe) void {
             hashOperand(hasher, plan.to);
         },
         .names_block => |block| hashOperand(hasher, block.desc),
+        .instance_entry => |entry| {
+            hashOperand(hasher, entry.table);
+            hashWord(hasher, entry.index);
+        },
     }
 }
 
@@ -1069,6 +1095,7 @@ fn recipesEqual(a: Recipe, b: Recipe) bool {
         .update_plan => |update| operandEqual(update.base, b.update_plan.base) and operandEqual(update.result, b.update_plan.result) and std.mem.eql(NameId, update.names, b.update_plan.names),
         .adapt_plan => |plan| operandEqual(plan.from, b.adapt_plan.from) and operandEqual(plan.to, b.adapt_plan.to),
         .names_block => |block| operandEqual(block.desc, b.names_block.desc),
+        .instance_entry => |entry| entry.index == b.instance_entry.index and operandEqual(entry.table, b.instance_entry.table),
     };
 }
 
