@@ -96,6 +96,8 @@ pub const BoxyFunctionMetadata = postcheck.Boxy.StoredFn;
 pub const BoxyValueSchema = postcheck.Boxy.ValueSchema;
 /// The names the modules of one link give their workers and nominal types.
 pub const BoxyModuleNames = postcheck.Boxy.Types.ModuleNames;
+/// The digest of a Code instance table a `.boxy` unit read of another module.
+pub const BoxyTableDigest = postcheck.Boxy.TableDigest;
 
 /// The host boundary of a `.boxy` platform entrypoint: the layouts its
 /// arguments and result are committed at and the named schemas they reach,
@@ -1866,6 +1868,7 @@ pub fn prepareCheckedModulesMonotype(
 ) LowerResourceError!PreparedMonotype {
     if (target.specialization_strategy != .lss) checkedPipelineInvariant("Monotype preparation requires LSS");
     try modules.demandBodyIndexes();
+    try modules.demandCodeInventories(allocator);
     try verifyCheckedBoundary(modules, target);
     try requireHostedProceduresBound(modules, target);
 

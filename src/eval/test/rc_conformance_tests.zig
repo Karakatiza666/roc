@@ -1349,6 +1349,7 @@ fn runCase(allocator: Allocator, case: Case) SweepError!void {
         &lowered.view.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interp.deinit();
 

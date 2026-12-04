@@ -169,9 +169,18 @@ const MaterializationState = enum {
     multiple,
 };
 
+/// The uses of every instance of one lifted function together.
+const SourceUse = struct {
+    external_calls: usize = 0,
+    value_refs: usize = 0,
+};
+
 const InlineAnalyzer = struct {
     allocator: std.mem.Allocator,
     procedure_usage: []const Instances.ProcedureUse,
+    /// Per lifted function, the uses of all its instances, for the
+    /// single-use rule. Empty unless the rule is `.program`.
+    source_usage: []const SourceUse,
     solved: *const Solved.Program,
     solved_types: SolvedType.Store.View,
     decisions: []Decision,
@@ -191,9 +200,13 @@ const InlineAnalyzer = struct {
         errdefer allocator.free(decisions);
         @memset(decisions, .unknown);
 
+        const source_usage = if (rule == .program) try sourceUsage(allocator, procedure_usage, solved) else &.{};
+        defer allocator.free(source_usage);
+
         var analyzer = InlineAnalyzer{
             .allocator = allocator,
             .procedure_usage = procedure_usage,
+            .source_usage = source_usage,
             .solved = solved,
             .solved_types = solved.types.view(),
             .decisions = decisions,
@@ -241,6 +254,27 @@ const InlineAnalyzer = struct {
         };
     }
 
+    /// Sum the uses of each spec function into the lifted function it is an
+    /// instance of (`Instances.Table.specFnSource`). Every instance is the
+    /// same body read under another environment, so these are the uses of
+    /// that body in the program.
+    fn sourceUsage(
+        allocator: std.mem.Allocator,
+        procedure_usage: []const Instances.ProcedureUse,
+        solved: *const Solved.Program,
+    ) std.mem.Allocator.Error![]SourceUse {
+        const table = &solved.instances;
+        const usage = try allocator.alloc(SourceUse, table.fn_count);
+        @memset(usage, .{});
+        for (procedure_usage, 0..) |fn_use, index| {
+            const source_fn = table.specFnSource(@fromBackingInt(@as(u32, @intCast(index))));
+            const total = &usage[@backingInt(source_fn)];
+            total.external_calls += fn_use.external_calls;
+            total.value_refs += fn_use.value_refs;
+        }
+        return usage;
+    }
+
     fn use(self: *const InlineAnalyzer, fn_id: SpecFnId) Instances.ProcedureUse {
         return self.procedure_usage[specIndex(fn_id)];
     }
@@ -286,6 +320,11 @@ const InlineAnalyzer = struct {
     fn singleUseCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) ?Lifted.ExprId {
         const fn_use = self.use(fn_id);
         if (fn_use.external_calls != 1 or fn_use.value_refs != 0 or fn_use.is_root) return null;
+        // One call to each of several instances is several uses of one body:
+        // the body stays one procedure per instance, as it was one procedure
+        // before its group had further instances.
+        const source_use = self.source_usage[@backingInt(self.source(fn_id))];
+        if (source_use.external_calls != 1 or source_use.value_refs != 0) return null;
 
         const call_expr_id = fn_use.external_call_expr orelse
             Common.invariant("single-use function had no external call expression");

@@ -298,6 +298,17 @@ pub const OutOfMemoryUnwind = struct {
     }
 };
 
+/// What a `Code.refuse_or` does in an interpreter's evaluations.
+pub const CodeRefusals = enum {
+    /// Record the refused node and crash with the message, which compile-time
+    /// evaluation reports at the node's sources. Only compile-time
+    /// evaluation reports.
+    report,
+    /// Return, so the translator's other branch runs. Every evaluation of the
+    /// program itself falls back.
+    fall_back,
+};
+
 /// Interprets statement-only LIR procs directly.
 pub const Interpreter = struct {
     const LirInterpreter = @This();
@@ -426,6 +437,11 @@ pub const Interpreter = struct {
     failed_stmt_inline_scope: InlineScopeId = InlineScopeId.none,
     /// The crash statement that ended the current evaluation, if one did.
     failed_crash_stmt: ?LIR.CFStmtId = null,
+    /// The node a translator refused, when the evaluation ended at a
+    /// `Code.refuse_or` that reported it (plan I9c).
+    failed_refusal: ?builtins.in_process_host.CodeRefusal = null,
+    /// What a `Code.refuse_or` does in this interpreter's evaluations.
+    code_refusals: CodeRefusals,
     /// Heap-pinned owner used by host-facing integrations whose erased
     /// callables can outlive the evaluation that created them.
     retained_owner: ?*Retained = null,
@@ -516,6 +532,7 @@ pub const Interpreter = struct {
                 parts.static_strings,
                 ops,
                 parts.synchronization_io,
+                .fall_back,
             ) catch {
                 ops.crash("static interpreted callable could not initialize the LIR interpreter");
             };
@@ -773,6 +790,7 @@ pub const Interpreter = struct {
             static_strings: backend.StaticStringData.View,
             caller_roc_ops: *RocOps,
             synchronization_io: std.Io,
+            code_refusals: CodeRefusals,
         ) Allocator.Error!*Retained {
             const self = try allocator.create(Retained);
             errdefer allocator.destroy(self);
@@ -787,6 +805,7 @@ pub const Interpreter = struct {
                     layout_store,
                     static_strings,
                     caller_roc_ops,
+                    code_refusals,
                 ),
             };
             self.interpreter.retained_owner = self;
@@ -877,6 +896,7 @@ pub const Interpreter = struct {
         layout_store: *const layout_mod.Store,
         static_strings: backend.StaticStringData.View,
         caller_roc_ops: *RocOps,
+        code_refusals: CodeRefusals,
     ) Allocator.Error!LirInterpreter {
         return initWithHostedCallHandler(
             allocator,
@@ -885,6 +905,7 @@ pub const Interpreter = struct {
             static_strings,
             caller_roc_ops,
             null,
+            code_refusals,
         );
     }
 
@@ -896,6 +917,7 @@ pub const Interpreter = struct {
         static_strings: backend.StaticStringData.View,
         caller_roc_ops: *RocOps,
         hosted_call_handler: ?HostedCallHandler,
+        code_refusals: CodeRefusals,
     ) Allocator.Error!LirInterpreter {
         const roc_env = try allocator.create(InterpreterRocEnv);
         roc_env.* = InterpreterRocEnv.init(allocator, caller_roc_ops);
@@ -925,6 +947,7 @@ pub const Interpreter = struct {
                 .hosted_fns = caller_roc_ops.hosted_fns,
             },
             .hosted_call_handler = hosted_call_handler,
+            .code_refusals = code_refusals,
             .expect_observer = null,
             .static_strings = static_strings,
             .static_data = &.{},
@@ -1029,6 +1052,12 @@ pub const Interpreter = struct {
     /// The crash statement that ended the last evaluation, if one did.
     pub fn getFailedCrashStmt(self: *const LirInterpreter) ?LIR.CFStmtId {
         return self.failed_crash_stmt;
+    }
+
+    /// The node a translator refused, when the last evaluation ended at a
+    /// `Code.refuse_or` that reported it.
+    pub fn getFailedRefusal(self: *const LirInterpreter) ?builtins.in_process_host.CodeRefusal {
+        return self.failed_refusal;
     }
 
     pub fn getFailedSourceLoc(self: *const LirInterpreter) ?base.SourceLoc {
@@ -1180,6 +1209,7 @@ pub const Interpreter = struct {
         self.failed_stmt_region = base.Region.zero();
         self.failed_stmt_inline_scope = InlineScopeId.none;
         self.failed_crash_stmt = null;
+        self.failed_refusal = null;
         if (builtin.mode == .debug) self.inflight_zeroed_box_payloads.clearRetainingCapacity();
     }
 
@@ -1409,6 +1439,7 @@ pub const Interpreter = struct {
         self.failed_stmt_region = base.Region.zero();
         self.failed_stmt_inline_scope = InlineScopeId.none;
         self.failed_crash_stmt = null;
+        self.failed_refusal = null;
         if (builtin.mode == .debug) self.inflight_zeroed_box_payloads.clearRetainingCapacity();
         // The result is copied to scratch before the root's frame ends, so
         // every frame this evaluation pushes is released when it returns,
@@ -6540,6 +6571,14 @@ pub const Interpreter = struct {
 
             // ── Crash ──
             .crash => return self.triggerCrash("Roc crashed"),
+            .code_refuse_if_reported => switch (self.code_refusals) {
+                .fall_back => Value.zst,
+                .report => {
+                    self.failed_refusal = .{ .site = args[0].read(u64), .row = args[1].read(u32), .node = args[2].read(u32) };
+                    // The message is borrowed; the crash copies it.
+                    return self.triggerCrash(self.readRocStr(args[3]));
+                },
+            },
 
             // ── Numeric conversions ──
             // Every op that no arm above names must be a numeric conversion;
@@ -8906,13 +8945,89 @@ test "interpreter float NaN mode preserves runtime payloads and normalizes compi
 
     var static_strings = try Interpreter.buildStaticStrings(allocator, &store);
     defer static_strings.deinit();
-    var interpreter = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    var interpreter = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
     defer interpreter.deinit();
 
     const f32_result = try interpreter.eval(.{ .proc_id = f32_proc, .ret_layout = .f32 });
     try std.testing.expectEqual(@as(u32, 0xffc1_2345), f32_result.value.read(u32));
     const f64_result = try interpreter.eval(.{ .proc_id = f64_proc, .ret_layout = .f64 });
     try std.testing.expectEqual(@as(u64, 0xfff9_2345_6789_abcd), f64_result.value.read(u64));
+}
+
+test "code_refuse_if_reported reports only in an interpreter that reports refusals" {
+    const RuntimeHostEnv = @import("runtime_host.zig");
+    const allocator = std.testing.allocator;
+
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+    var runtime_env = RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+
+    const message_text = "this node has no form";
+    const site = try store.addLocal(.{ .layout_idx = .u64 });
+    const row = try store.addLocal(.{ .layout_idx = .u32 });
+    const node = try store.addLocal(.{ .layout_idx = .u32 });
+    const message = try store.addLocal(.{ .layout_idx = .str });
+    const unit = try store.addLocal(.{ .layout_idx = .zst });
+    const result = try store.addLocal(.{ .layout_idx = .u64 });
+    const ret_stmt = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const after = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 7, .layout_idx = .u64 } },
+        .next = ret_stmt,
+    } }, .test_fixture);
+    const refuse = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = unit,
+        .op = .code_refuse_if_reported,
+        .rc_effect = try store.addRcEffect(base.LowLevel.code_refuse_if_reported.rcEffect()),
+        .args = try store.addLocalSpan(&.{ site, row, node, message }),
+        .next = after,
+    } }, .test_fixture);
+    const message_stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = message,
+        .value = .{ .str_literal = .{ .backing = try store.insertString(message_text), .offset = 0, .len = message_text.len } },
+        .next = refuse,
+    } }, .test_fixture);
+    const node_stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = node,
+        .value = .{ .i64_literal = .{ .value = 3, .layout_idx = .u32 } },
+        .next = message_stmt,
+    } }, .test_fixture);
+    const row_stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = row,
+        .value = .{ .i64_literal = .{ .value = 2, .layout_idx = .u32 } },
+        .next = node_stmt,
+    } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_literal = .{
+        .target = site,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = row_stmt,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = LIR.LocalSpan.empty(),
+        .body = .some(body),
+        .ret_layout = .u64,
+        .frame_locals = try store.addLocalSpan(&.{ site, row, node, message, unit, result }),
+    }, .none);
+
+    var static_strings = try Interpreter.buildStaticStrings(allocator, &store);
+    defer static_strings.deinit();
+
+    var falls_back = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
+    defer falls_back.deinit();
+    const returned = try falls_back.eval(.{ .proc_id = proc, .ret_layout = .u64 });
+    try std.testing.expectEqual(@as(u64, 7), returned.value.read(u64));
+    try std.testing.expect(falls_back.getFailedRefusal() == null);
+
+    var reports = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .report);
+    defer reports.deinit();
+    try std.testing.expectError(error.Crash, reports.eval(.{ .proc_id = proc, .ret_layout = .u64 }));
+    try std.testing.expectEqualStrings(message_text, reports.getCrashMessage());
+    try std.testing.expectEqual(builtins.in_process_host.CodeRefusal{ .site = 1, .row = 2, .node = 3 }, reports.getFailedRefusal().?);
 }
 
 test "interpreter evaluates explicit static data by compact id" {
@@ -8951,7 +9066,7 @@ test "interpreter evaluates explicit static data by compact id" {
 
     var static_strings = try Interpreter.buildStaticStrings(allocator, &store);
     defer static_strings.deinit();
-    var interpreter = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    var interpreter = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
     defer interpreter.deinit();
     interpreter.setStaticData(static_addresses.items);
 
@@ -9001,7 +9116,7 @@ test "interpreter turns a compiler host allocation failure into a Roc crash" {
 
     var static_strings = try Interpreter.buildStaticStrings(allocator, &store);
     defer static_strings.deinit();
-    var interpreter = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), host.ops());
+    var interpreter = try Interpreter.init(allocator, &store, &layouts, static_strings.view(), host.ops(), .fall_back);
     defer interpreter.deinit();
     host.bindInterpreter(&interpreter);
 

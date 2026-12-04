@@ -760,6 +760,119 @@ test "constants of one type that one writer stores share one stored type" {
     try expectSameType(app, first_type.?, app, second_type.?);
 }
 
+/// An allocator that gives a freed block of the same length and alignment
+/// back at the next allocation, as a release compiler's allocator does. The
+/// testing allocator holds each address for one allocation only, so a test
+/// on it cannot see a part known by an address that a freed allocation had.
+const ReusingAllocator = struct {
+    backing: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    freed: [capacity]Block = undefined,
+    freed_len: usize = 0,
+
+    const capacity = 64;
+    const Block = struct { memory: []u8, alignment: std.mem.Alignment };
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn allocator(self: *ReusingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    /// Free the held blocks to the backing allocator.
+    fn deinit(self: *ReusingAllocator) void {
+        for (self.freed[0..self.freed_len]) |block| self.backing.rawFree(block.memory, block.alignment, @returnAddress());
+        self.freed_len = 0;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ReusingAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        var index = self.freed_len;
+        while (index > 0) {
+            index -= 1;
+            const block = self.freed[index];
+            if (block.memory.len != len or block.alignment != alignment) continue;
+            self.freed[index] = self.freed[self.freed_len - 1];
+            self.freed_len -= 1;
+            return block.memory.ptr;
+        }
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ReusingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ReusingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ReusingAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        if (self.freed_len == capacity) {
+            const oldest = self.freed[0];
+            std.mem.copyForwards(Block, self.freed[0 .. capacity - 1], self.freed[1..capacity]);
+            self.freed_len -= 1;
+            self.backing.rawFree(oldest.memory, oldest.alignment, ret_addr);
+        }
+        self.freed[self.freed_len] = .{ .memory = memory, .alignment = alignment };
+        self.freed_len += 1;
+    }
+};
+
+/// The `u64` items of the `List(U64)` whose descriptor is at block offset
+/// `offset` of `image`.
+fn imageU64Items(image: ConstStore.ConstImageView, offset: usize) []const u8 {
+    // `RocList`'s 64-bit words: bytes, length, capacity.
+    const start = std.mem.readInt(u64, image.bytes[offset..][0..8], .little);
+    const len = std.mem.readInt(u64, image.bytes[offset + 8 ..][0..8], .little);
+    return image.bytes[@intCast(start)..][0..@intCast(len * 8)];
+}
+
+test "a value-form root keeps apart two constants it reads whose images are alike" {
+    if (is_freestanding) return error.SkipZigTest;
+    var reusing: ReusingAllocator = .{ .backing = std.testing.allocator };
+    defer reusing.deinit();
+    // `first` and `second` have images of one length, so the copies of
+    // them that the writer reads are allocations of one length.
+    var checked = try checkApp(reusing.allocator(),
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\import pf.Echo
+        \\first : List(U64)
+        \\first = [1, 2]
+        \\second : List(U64)
+        \\second = [1, 3]
+        \\both : List(List(U64))
+        \\both = [first, second]
+        \\main! = |_args| {
+        \\    Echo.line!(Str.inspect(both))
+        \\    Ok({})
+        \\}
+    , &.{}, .boxy, .write);
+    defer checked.deinit();
+    try checked.expectErrors(false);
+    const app = checked.app();
+    var seen = false;
+    for (app.compile_time_roots.roots.items()) |root| {
+        const name = rootName(app, root) orelse continue;
+        if (!std.mem.eql(u8, name, "both")) continue;
+        try std.testing.expectEqual(check.CheckedArtifact.CompileTimeRootCompletion.write_value, root.completion);
+        const image = app.const_store.image(app.const_store.imageOf(root.payload.const_node) orelse return error.TestUnexpectedResult);
+        const items_start: usize = @intCast(std.mem.readInt(u64, image.bytes[0..8], .little));
+        try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, image.bytes[8..16], .little));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]u64{ 1, 2 }), imageU64Items(image, items_start));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]u64{ 1, 3 }), imageU64Items(image, items_start + 24));
+        seen = true;
+    }
+    try std.testing.expect(seen);
+}
+
 test "a literal checking rejects is evaluated and reported" {
     if (is_freestanding) return error.SkipZigTest;
     var checked = try checkApp(std.testing.allocator,

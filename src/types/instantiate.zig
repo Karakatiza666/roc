@@ -840,6 +840,11 @@ pub const Instantiator = struct {
     /// recorded requirement's callable afterwards (`DeferredCallable`).
     /// Requirements with interpolation parts are always copied.
     deferred_slots: ?*std.ArrayListUnmanaged(u32) = null,
+    /// The `runs` bit of the use this instantiation is for. Each copied
+    /// static-dispatch constraint takes its source's bit ANDed with this one
+    /// (design.md "The Runs Bit"). True
+    /// keeps every source bit, which is what a faithful copy with no use does.
+    runs_mask: bool = true,
     /// Source vars this instantiation must SHARE rather than copy, mapped to
     /// themselves in `var_map` before the walk starts. Used by a predeclared
     /// scheme for an annotation with `_` inference holes: a hole's type is
@@ -2036,6 +2041,9 @@ pub const Instantiator = struct {
         // the list can no longer move.
         const source_start: usize = @backingInt(source.start);
         _ = constraints.appendSliceAssumeCapacity(constraints.items()[source_start..][0..source.count]);
+        if (!self.runs_mask) {
+            for (constraints.items()[fresh_start..][0..source.count]) |*fresh| fresh.runs = false;
+        }
         return fresh_start;
     }
 
@@ -2074,7 +2082,13 @@ pub const Instantiator = struct {
                         base.invariant("an instantiation reached a deferred requirement callable before its use linked it", .{});
                     }
                     self.current_reach = .nested;
-                    if (!try self.requestVar(constraint.fn_var, false)) return false;
+                    // The copy of a dispatcher owns its relation. A callable
+                    // that names no variable (such as `{} -> Str`) is never
+                    // generalized, so rank alone would share it between
+                    // every copy; it is copied (roc-lang/roc#13562). A
+                    // callable that names a variable of an enclosing scope
+                    // stays shared with that scope.
+                    if (!try self.requestVar(constraint.fn_var, try self.callableIsGround(constraint.fn_var))) return false;
                 },
                 .await_fn => {
                     frame.fresh_fn_var = machine.value_stack.pop().?;
@@ -2134,6 +2148,64 @@ pub const Instantiator = struct {
                     frame.stage = .dispatch_fn;
                 },
             }
+        }
+    }
+
+    /// Whether no variable is reachable from the callable `fn_var`: its
+    /// type is closed, so a copy of it relates exactly what it does.
+    fn callableIsGround(self: *Self, fn_var: Var) std.mem.Allocator.Error!bool {
+        var pending: std.ArrayListUnmanaged(Var) = .empty;
+        defer pending.deinit(self.store.gpa);
+        var visited: std.AutoHashMapUnmanaged(Var, void) = .empty;
+        defer visited.deinit(self.store.gpa);
+        try pending.append(self.store.gpa, fn_var);
+        while (pending.pop()) |next| {
+            const resolved = self.store.resolveVar(next);
+            if ((try visited.getOrPut(self.store.gpa, resolved.var_)).found_existing) continue;
+            switch (resolved.desc.content) {
+                .flex, .rigid, .err => return false,
+                .field_presence => {},
+                .alias => |alias| {
+                    var arg_span = alias.vars.nonempty;
+                    arg_span.dropFirstElem();
+                    try self.appendVarRange(&pending, arg_span);
+                },
+                .structure => |flat_type| switch (flat_type) {
+                    .empty_record, .empty_tag_union => {},
+                    .tuple => |tuple| try self.appendVarRange(&pending, tuple.elems),
+                    .nominal_type => |nominal| try self.appendVarRange(&pending, TypesStore.getNominalArgsRange(nominal)),
+                    .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                        try self.appendVarRange(&pending, func.args);
+                        try pending.append(self.store.gpa, func.ret);
+                        try self.appendVarRange(&pending, func.effect_deps);
+                    },
+                    .record => |record| {
+                        var i: u32 = 0;
+                        while (i < record.fields.count) : (i += 1) {
+                            const field = self.store.record_fields.get(@fromBackingInt(@intCast(@backingInt(record.fields.start) + i)));
+                            try pending.append(self.store.gpa, field.presence.typeVar());
+                            if (field.presence.presenceVar()) |presence_var| try pending.append(self.store.gpa, presence_var);
+                        }
+                        try pending.append(self.store.gpa, record.ext);
+                    },
+                    .tag_union => |tag_union| {
+                        var i: u32 = 0;
+                        while (i < tag_union.tags.count) : (i += 1) {
+                            const tag = self.store.tags.get(@fromBackingInt(@intCast(@backingInt(tag_union.tags.start) + i)));
+                            try self.appendVarRange(&pending, tag.args);
+                        }
+                        try pending.append(self.store.gpa, tag_union.ext);
+                    },
+                },
+            }
+        }
+        return true;
+    }
+
+    fn appendVarRange(self: *Self, pending: *std.ArrayListUnmanaged(Var), vars: Var.SafeList.Range) std.mem.Allocator.Error!void {
+        var i: u32 = 0;
+        while (i < vars.count) : (i += 1) {
+            try pending.append(self.store.gpa, self.store.vars.items[@backingInt(vars.start) + i]);
         }
     }
 
@@ -2471,6 +2543,7 @@ pub const Instantiator = struct {
         force_root_copy: bool,
     ) std.mem.Allocator.Error!StaticDispatchConstraint {
         var result = constraint;
+        result.runs = constraint.runs and self.runs_mask;
         if (self.deferredCallable(constraint)) |source| {
             result.fn_var = source;
             return result;

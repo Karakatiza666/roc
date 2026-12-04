@@ -53,15 +53,36 @@ pub const roc_checked_error_reached = shim_symbols.roc_checked_error_reached;
 /// Records that code checking rejected was reached before it crashes.
 pub const CheckedErrorRecorder = *const fn () callconv(.c) void;
 
+/// The symbol through which a `Code.refuse_or` asks whether the running
+/// evaluation reports refusals, and records the node it refuses when it does.
+pub const roc_code_refused = shim_symbols.roc_code_refused;
+
+/// The node of a reification site a translator refused (plan I9c): the key
+/// of the site, the index of the row in the site's graph, and the index of
+/// the node in that row.
+pub const CodeRefusal = struct {
+    site: u64,
+    row: u32,
+    node: u32,
+};
+
+/// Records the refused node and returns 1 when the evaluation this thread
+/// entered reports refusals (`enterCompileTime`). Otherwise it records
+/// nothing and returns 0, and the translator's fallback runs.
+pub const CodeRefusalRecorder = *const fn (u64, u32, u32) callconv(.c) u8;
+
 threadlocal var current_ops: ?*RocOps = null;
 threadlocal var current_expect_observer: ?ExpectObserver = null;
 threadlocal var last_expect_err_region: ?ExpectErrRegion = null;
 threadlocal var checked_error_reached: bool = false;
+threadlocal var last_code_refusal: ?CodeRefusal = null;
+threadlocal var reports_code_refusals: bool = false;
 
 /// What `enter` displaced; `leave` restores it.
 pub const Saved = struct {
     ops: ?*RocOps,
     expect_observer: ?ExpectObserver,
+    reports_code_refusals: bool,
 };
 
 /// Make `ops` the host of every Roc call on this thread until `leave`. An
@@ -72,19 +93,37 @@ pub const Saved = struct {
 /// explicitly or uses `ops()`; a call from one is a compile error, because
 /// entering writes the thread-local and a platform may run where no
 /// thread-local storage exists.
+///
+/// The evaluation does not report refusals: a `Code.refuse_or` in it returns,
+/// and the translator's fallback runs.
 pub fn enter(roc_ops: *RocOps, expect_observer: ?ExpectObserver) Saved {
     comptime assertInProcessHost("enter");
-    const saved = Saved{ .ops = current_ops, .expect_observer = current_expect_observer };
+    return enterWith(roc_ops, expect_observer, false);
+}
+
+/// `enter` for a compile-time evaluation. It reports refusals: a
+/// `Code.refuse_or` in it records the node and crashes, and compile-time
+/// evaluation reports the refusal. An evaluation that it starts with `enter`
+/// does not report refusals until that one leaves.
+pub fn enterCompileTime(roc_ops: *RocOps, expect_observer: ?ExpectObserver) Saved {
+    comptime assertInProcessHost("enterCompileTime");
+    return enterWith(roc_ops, expect_observer, true);
+}
+
+fn enterWith(roc_ops: *RocOps, expect_observer: ?ExpectObserver, reports: bool) Saved {
+    const saved = Saved{ .ops = current_ops, .expect_observer = current_expect_observer, .reports_code_refusals = reports_code_refusals };
     current_ops = roc_ops;
     current_expect_observer = expect_observer;
+    reports_code_refusals = reports;
     return saved;
 }
 
-/// Restore what `enter` displaced.
+/// Restore what `enter` or `enterCompileTime` displaced.
 pub fn leave(saved: Saved) void {
     comptime assertInProcessHost("leave");
     current_ops = saved.ops;
     current_expect_observer = saved.expect_observer;
+    reports_code_refusals = saved.reports_code_refusals;
 }
 
 /// The ops of the evaluation this thread is inside, if any. A platform never
@@ -134,6 +173,25 @@ pub fn takeCheckedErrorReached() bool {
 pub fn checkedErrorRecorder() ?CheckedErrorRecorder {
     if (host_abi.host_role == .platform) return null;
     return &rocCheckedErrorReached;
+}
+
+/// Return and clear the node recorded by the most recent `roc_code_refused`
+/// call on this thread that recorded one. The compile-time host reads it as
+/// the crash that follows the record reaches it, to report the refusal at the
+/// node's sources.
+pub fn takeCodeRefusal() ?CodeRefusal {
+    if (host_abi.host_role == .platform) return null;
+    const refusal = last_code_refusal;
+    last_code_refusal = null;
+    return refusal;
+}
+
+/// The in-process recorder compiled code calls at a `Code.refuse_or`. A
+/// platform never reads it back, so it has no recorder, and a refusal there
+/// always returns.
+pub fn codeRefusalRecorder() ?CodeRefusalRecorder {
+    if (host_abi.host_role == .platform) return null;
+    return &rocCodeRefused;
 }
 
 fn assertInProcessHost(comptime operation: []const u8) void {
@@ -245,6 +303,12 @@ fn rocCheckedErrorReached() callconv(.c) void {
     checked_error_reached = true;
 }
 
+fn rocCodeRefused(site: u64, row: u32, node: u32) callconv(.c) u8 {
+    if (!reports_code_refusals) return 0;
+    last_code_refusal = .{ .site = site, .row = row, .node = node };
+    return 1;
+}
+
 test "in-process host scopes restore ops and expect observers" {
     const TestEnv = @import("utils.zig").TestEnv;
     const Observer = struct {
@@ -275,9 +339,37 @@ test "in-process host scopes restore ops and expect observers" {
     try std.testing.expectEqual(@as(u32, 7), count);
 }
 
+test "only a compile-time evaluation reports code refusals" {
+    const TestEnv = @import("utils.zig").TestEnv;
+    var env = TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    _ = takeCodeRefusal();
+
+    const runtime = enter(env.getOps(), null);
+    try std.testing.expectEqual(@as(u8, 0), rocCodeRefused(1, 2, 3));
+    try std.testing.expect(takeCodeRefusal() == null);
+    {
+        const compile_time = enterCompileTime(env.getOps(), null);
+        defer leave(compile_time);
+        try std.testing.expectEqual(@as(u8, 1), rocCodeRefused(4, 5, 6));
+        try std.testing.expectEqual(CodeRefusal{ .site = 4, .row = 5, .node = 6 }, takeCodeRefusal().?);
+        {
+            const nested = enter(env.getOps(), null);
+            defer leave(nested);
+            try std.testing.expectEqual(@as(u8, 0), rocCodeRefused(7, 8, 9));
+            try std.testing.expect(takeCodeRefusal() == null);
+        }
+        try std.testing.expectEqual(@as(u8, 1), rocCodeRefused(10, 11, 12));
+        try std.testing.expectEqual(CodeRefusal{ .site = 10, .row = 11, .node = 12 }, takeCodeRefusal().?);
+    }
+    try std.testing.expectEqual(@as(u8, 0), rocCodeRefused(13, 14, 15));
+    try std.testing.expect(takeCodeRefusal() == null);
+    leave(runtime);
+}
+
 /// The runtime symbols an in-process host defines, in `runtime_set` order,
-/// followed by the test host's expect observer, the `?` region recorder, and
-/// the checked-error recorder.
+/// followed by the test host's expect observer, the `?` region recorder, the
+/// checked-error recorder, and the refusal recorder.
 pub const Symbol = enum(u8) {
     roc_alloc,
     roc_dealloc,
@@ -288,6 +380,7 @@ pub const Symbol = enum(u8) {
     roc_expect_observed,
     roc_expect_err_region,
     roc_checked_error_reached,
+    roc_code_refused,
 
     /// The symbol's name.
     pub fn name(self: Symbol) [:0]const u8 {
@@ -301,6 +394,7 @@ pub const Symbol = enum(u8) {
             .roc_expect_observed => roc_expect_observed,
             .roc_expect_err_region => roc_expect_err_region,
             .roc_checked_error_reached => roc_checked_error_reached,
+            .roc_code_refused => roc_code_refused,
         };
     }
 
@@ -316,6 +410,7 @@ pub const Symbol = enum(u8) {
             .roc_expect_observed => @intFromPtr(&rocExpectObserved),
             .roc_expect_err_region => @intFromPtr(&rocExpectErrRegion),
             .roc_checked_error_reached => @intFromPtr(&rocCheckedErrorReached),
+            .roc_code_refused => @intFromPtr(&rocCodeRefused),
         };
     }
 
@@ -346,5 +441,6 @@ comptime {
         @export(&rocExpectObserved, .{ .name = roc_expect_observed, .linkage = .weak });
         @export(&rocExpectErrRegion, .{ .name = roc_expect_err_region, .linkage = .weak });
         @export(&rocCheckedErrorReached, .{ .name = roc_checked_error_reached, .linkage = .weak });
+        @export(&rocCodeRefused, .{ .name = roc_code_refused, .linkage = .weak });
     }
 }

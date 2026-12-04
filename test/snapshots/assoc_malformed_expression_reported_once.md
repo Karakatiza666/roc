@@ -12,7 +12,6 @@ Once := [A].{
 ~~~
 # EXPECTED
 UNEXPECTED EXPRESSION SYNTAX - assoc_malformed_expression_reported_once.md:2:19:2:20
-DECLARATION HAS NO VALUE - assoc_malformed_expression_reported_once.md:2:5:2:19
 # PROBLEMS
 ~~~clojure
 (reports
@@ -41,18 +40,7 @@ DECLARATION HAS NO VALUE - assoc_malformed_expression_reported_once.md:2:5:2:19
 			(reflow "A comma separates items, but there must be a valid item on both sides of it.")
 			(line-break)
 			(line-break)
-			(source-region (file "assoc_malformed_expression_reported_once.md") (start 2 19) (end 2 20) (annotation error) (line-text "    x : U64 -> U64,"))))
-	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 2 5) (end 2 19))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "assoc_malformed_expression_reported_once.md") (start 2 5) (end 2 19) (annotation error) (line-text "    x : U64 -> U64,"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary."))))
+			(source-region (file "assoc_malformed_expression_reported_once.md") (start 2 19) (end 2 20) (annotation error) (line-text "    x : U64 -> U64,")))))
 ~~~
 # TOKENS
 ~~~zig
@@ -96,7 +84,7 @@ Once := [A].{
 (can-ir
 	(d-let
 		(p-assign (ident "Once.x"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-lookup (name "U64") (builtin))

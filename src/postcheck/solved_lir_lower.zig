@@ -435,7 +435,7 @@ const FnEntry = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FnEntry) == 552);
+    std.debug.assert(@sizeOf(FnEntry) == 588);
 }
 
 const LoweredFnBody = struct {
@@ -15895,6 +15895,7 @@ fn constFnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) std.mem.Allocator.Erro
         .evidence = evidence,
         .evidence_frames = evidence_frames,
         .evidence_frame_head = template.const_evidence_frame_head,
+        .instances = template.const_instances,
     };
 }
 

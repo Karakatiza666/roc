@@ -342,6 +342,10 @@ pub const Slot = union(SlotKind) {
 pub const StaticDispatchRelationMerge = struct {
     dropped_fn_var: Var,
     retained_fn_var: Var,
+    /// The `runs` bit of the dropped relation. The dropped relation selects
+    /// no target of its own, so the reify-only pass reads its bit here to
+    /// give its site a dispatch edge (design.md "Reify-Only Definitions").
+    dropped_runs: bool,
 };
 
 /// Two row parts that each store their own entry for one tag a match pattern
@@ -3144,6 +3148,19 @@ pub const Store = struct {
         try self.setDescWord(family, resolved.desc_idx, word);
     }
 
+    /// Mark a variable that stands in a record extension slot (design.md
+    /// "Record Extension Well-Formedness"). The mark travels with the class
+    /// and its copies.
+    pub fn markRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
+        var word = self.descs.getWord(resolved.desc_idx);
+        if (word.flags().record_row) return;
+        self.ground_epoch +%= 1;
+        word.setFlag(.record_row, true);
+        try self.setDescWord(.plain, resolved.desc_idx, word);
+    }
+
     /// Record the kind of a variable used as an extension. Aliases are
     /// transparent; a known non-row is rejected by the annotation checker.
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
@@ -4495,6 +4512,9 @@ pub const Store = struct {
         flags.bounded_row_ext = a_flags.bounded_row_ext or b_flags.bounded_row_ext;
         flags.requires_tag_row = a_flags.requires_tag_row or b_flags.requires_tag_row;
         flags.host_fixed_row = a_flags.host_fixed_row or b_flags.host_fixed_row;
+        // A record extension slot stays one: unification refuses a non-record
+        // content for it (design.md "Record Extension Well-Formedness").
+        flags.record_row = a_flags.record_row or b_flags.record_row;
         // A rejected dispatch edge is a fact about the constraint callable's
         // equivalence class, so merging two classes rejects the result if
         // either side was rejected.
@@ -5304,7 +5324,7 @@ test "sealing renumbers the variables above the canonical ones and what holders 
     const fn_var = try store.fresh();
     const fn_class = try store.fresh();
     try store.union_(fn_var, fn_class, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
-    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = fn_var, .origin = .method_call }});
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = fn_var, .origin = .method_call, .runs = true }});
     const receiver = try store.freshFromContent(.{ .flex = Flex.init().withConstraints(constraints) });
     const list = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ elem, receiver }) } } });
     try store.union_(node, list, store.resolveVar(list).desc);
@@ -5615,7 +5635,7 @@ test "sealing releases checker-only buffers and unused column capacity" {
             try @field(store, field).ensureTotalCapacity(gpa, 8);
         }
         try store.static_dispatch_constraint_room.ensureTotalCapacity(gpa, 8);
-        try store.static_dispatch_relation_merges.append(gpa, .{ .dropped_fn_var = alias, .retained_fn_var = value });
+        try store.static_dispatch_relation_merges.append(gpa, .{ .dropped_fn_var = alias, .retained_fn_var = value, .dropped_runs = true });
         try std.testing.expect(counter.allocated_bytes - counter.freed_bytes > solved_bytes);
         try store.seal();
 

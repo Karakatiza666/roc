@@ -453,7 +453,97 @@ pub const Constants = struct {
     /// sealed store keeps only the descriptors and pool entries its classes
     /// reach.
     /// 213: whole-file literal nodes name their file dependency.
-    pub const CACHE_VERSION = 213;
+    /// 244: code reification. Checked data records `Code` sites, identity
+    ///      calls and bound capture encodings; the evaluation output holds
+    ///      the code descriptions, instance tables and bound input slots.
+    /// 245: code reification on a base whose stored checking diagnostics
+    ///      include polymorphic recursion problems.
+    /// 246: a code reification site records the expression its chain ended
+    ///      in, and a nominal type built on `Code.Bound` is an opt-in.
+    /// 247: a code reification site records why the call that binds it is
+    ///      no compile-time root.
+    /// 248: a bound capture read gets its encoder requirement only when its
+    ///      type holds an opaque type or a type variable.
+    /// 250: Normal form 43: the number stage places each literal by the
+    ///      readers it has (N5), so described bodies change.
+    /// 251: Normal form 44: N15a flattens a checked `plus` chain only in
+    ///      the settle round, so described bodies change.
+    /// 252: Normal form 45: an earlier `And` or `Or` operand `Bool.not(x)`
+    ///      decides `x` (N13d), so described bodies change.
+    /// 253: the reify fork on the nightly 2026-11-09 base, whose
+    ///      compile-time strings store their own bytes.
+    /// 254: Code instance inventories gain `implicit` entries and code
+    ///      outputs the tables of descriptor methods at owner types (Q17).
+    /// 256: code outputs key each closing table by its Code edge
+    ///      (`edge_tables`), in place of the use and requirement columns.
+    /// 259: codec methods and methods `where` evidence selects get Code
+    ///      inventories and edge tables; the old refusals of both go.
+    /// 260: a generic bound call's requirement that mentions a scheme's
+    ///      variable forwards even where it also mentions a variable no
+    ///      scheme quantifies.
+    /// 261: a method call's table is keyed by the evidence node it targets;
+    ///      literal requirements and roots lose `dispatch_use`.
+    /// 262: a value at a `Code.Binds` position whose `a` is known is decided
+    ///      at its frame finish, and a site records `decided_late`.
+    /// 263: the reify fork on the nightly 2026-11-12 base, whose tables
+    ///      store optionals in compact zero-absent forms, and whose stored
+    ///      reports keep refusal calls and give a refusal place in the
+    ///      reporting module as a region.
+    /// 264: the reify fork on the nightly 2026-11-13 base, whose entries
+    ///      hold the upstream changes 180 to 187.
+    /// 265: the reify fork on the nightly 2026-11-14 base, whose entries
+    ///      hold the upstream changes 189 to 192.
+    /// 266: Normal form 46: a negation of a tag switch with `Bool` arms
+    ///      goes into the arms (N13t), an op over a switch that folds in
+    ///      its arms goes into them (N13v, also over the nested switches
+    ///      an N7d merge row reads a switch back as), and the same op in
+    ///      every arm comes out of the switch (N13x), so described bodies
+    ///      change.
+    /// 267: Normal form 47: a `Payload` in every arm comes out of the
+    ///      switch (N13x), so described bodies change.
+    /// 268: Normal form 48: `Bool.is_eq` is one sorted parity chain (N15d),
+    ///      a `Bool` switch whose arms are a value and its negation is a
+    ///      chain (N13y), so described bodies change.
+    /// 269: Normal form 49: N13y's N13n mirror makes a literal switch with one
+    ///      key whose arms are a value and its negation a parity chain, so
+    ///      described bodies change.
+    /// 270: Normal form 50: a test fact decides N13t's negation of its ref,
+    ///      and N15d flips a chain operand again while it flips, so described
+    ///      bodies change.
+    /// 271: Normal form 51: M1' of N13v's N7d mirror, and N13v's N7d and
+    ///      N13x mirrors over And and Or, so described bodies change.
+    /// 272: Normal form 52: N13v's fold test reads the other operands in
+    ///      each arm's view, so described bodies change.
+    /// 273: Normal form 53: the measure gains open_leaves and negations, and
+    ///      unordered_leaves moves after sunk_ops. Normal forms are unchanged,
+    ///      but a Code value carries the version.
+    /// 274: the reify fork on the nightly 2026-11-25 base, whose entries
+    ///      hold the upstream changes 193 to 210 and the reify changes
+    ///      244 to 273.
+    /// 275: a stored literal thunk names the closing table of the frame
+    ///      that made it.
+    /// 276: the reify fork on the nightly 2026-11-26 base, whose node store
+    ///      records which expressions are literal-only (upstream change 211).
+    /// 277: the Code refusal is a call that returns outside compile-time
+    ///      evaluation (`Code.refuse_or`), and a crash carries no refusal,
+    ///      so lowered code changes.
+    /// 278: the reify fork on the nightly 2026-11-27 base, whose entries
+    ///      hold the upstream change 212.
+    /// 279: a checked module records the literal arguments of each
+    ///      canonical instantiation (`literal_canonical_edges`,
+    ///      roc-lang/roc#13598).
+    /// 280: a closed type occurrence of a descriptor method's owner whose
+    ///      method is bound to a polymorphic callable binding is a literal
+    ///      edge (`LiteralEdge.implicit`) with an instance root.
+    /// 281: the reify fork on the nightly 2026-11-30 base, whose entries
+    ///      hold the upstream change 213.
+    /// 282: an interface digest covers each Code inventory's count of
+    ///      generic bound calls, whose workers its module's object
+    ///      defines (`WorkerKey.bound_call`).
+    /// 283: a stored function value's recipe names a polymorphic constant
+    ///      instance it restores by the constant and the closed type, not
+    ///      by the root that held it (`Program.storedConstantInstance`).
+    pub const CACHE_VERSION = 283;
 };
 
 /// Configuration for the Roc cache system.

@@ -7967,9 +7967,7 @@ const Inserter = struct {
                     }
                 },
                 .ret => |ret_stmt| try self.noteLivenessUseLocal(reads, ret_stmt.value),
-                .crash => |crash_stmt| if (crash_stmt.msg.localId()) |message| {
-                    try self.noteLivenessUseLocal(reads, message);
-                },
+                .crash => |crash_stmt| if (crash_stmt.msg.localId()) |message| try self.noteLivenessUseLocal(reads, message),
                 .dyn => |dyn_stmt| {
                     const Note = struct {
                         inserter: *const Inserter,

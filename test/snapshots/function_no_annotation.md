@@ -108,7 +108,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "x"))
 				(p-assign (ident "y")))
-			(e-dispatch-call (method "times") (constraint-fn-var 240)
+			(e-dispatch-call (method "times") (constraint-fn-var 394)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))
@@ -126,10 +126,10 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "x")))
-			(e-call (constraint-fn-var 252)
+			(e-call (constraint-fn-var 406)
 				(e-lookup-local
 					(p-assign (ident "print_number!")))
-				(e-call (constraint-fn-var 251)
+				(e-call (constraint-fn-var 405)
 					(e-lookup-local
 						(p-assign (ident "multiply")))
 					(e-lookup-local
@@ -137,11 +137,11 @@ NO CHANGE
 					(e-num (value "2"))))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-call (constraint-fn-var 261)
+		(e-call (constraint-fn-var 415)
 			(e-lookup-local
 				(p-assign (ident "process!")))
 			(e-num (value "42"))))
-	(s-import (mod "pf.Stdout")
+	(s-import (mod "pf.Stdout") (alias "Stdout")
 		(exposes)))
 ~~~
 # TYPES
