@@ -55,6 +55,9 @@ const max_exports = 4;
 const in_process_recorders = [_][]const u8{
     symbols.roc_expect_err_region,
     symbols.roc_checked_error_reached,
+    // Referenced weakly by the builtins; a platform executable leaves it
+    // undefined and a `Code.refuse_or` returns its fallback.
+    symbols.roc_code_refused,
 };
 
 const machine_code: Contract = .{

@@ -225,6 +225,7 @@ fn initWithImportLeaving(
     errdefer can.deinit();
 
     try can.canonicalizeFile();
+    can_mod.HostedCompiler.markIntrinsicsByModuleHeader(module_env);
     // Note: We skip validateForChecking() in unit tests since tests may not be valid
     // type modules. The validation is for real modules that will be imported.
 
@@ -430,6 +431,7 @@ fn initConfiguredWithDeepestRank(
     errdefer can.deinit();
 
     try can.canonicalizeFile();
+    can_mod.HostedCompiler.markIntrinsicsByModuleHeader(module_env);
     // Note: We skip validateForChecking() in unit tests since tests may not be valid
     // type modules. The validation is for real modules that will be imported.
 
@@ -540,6 +542,7 @@ pub fn countModuleNotFoundDiagnosticsAfterCanonicalization(module_name: []const 
     defer czer.deinit();
 
     try czer.canonicalizeFile();
+    can_mod.HostedCompiler.markIntrinsicsByModuleHeader(&module_env);
 
     // Whether a name denotes a module is settled by import resolution, so this
     // count comes from the drain with no imports available.

@@ -377,6 +377,10 @@ pub const Slot = union(SlotKind) {
 pub const StaticDispatchRelationMerge = struct {
     dropped_fn_var: Var,
     retained_fn_var: Var,
+    /// The `runs` bit of the dropped relation. The dropped relation selects
+    /// no target of its own, so the reify-only pass reads its bit here to
+    /// give its site a dispatch edge (design.md "Reify-Only Definitions").
+    dropped_runs: bool,
 };
 
 /// Two row parts that each store their own entry for one tag a match pattern
@@ -6266,7 +6270,7 @@ test "sealing renumbers the variables above the canonical ones and what holders 
     const fn_var = try store.fresh();
     const fn_class = try store.fresh();
     try store.union_(fn_var, fn_class, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
-    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = fn_var, .origin = .method_call }});
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = fn_var, .origin = .method_call, .runs = true }});
     const receiver = try store.freshFromContent(.{ .flex = Flex.init().withConstraints(constraints) });
     const list = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ elem, receiver }) } } });
     try store.union_(node, list, store.resolveVar(list).desc);
@@ -6650,7 +6654,7 @@ test "sealing releases checker-only buffers and unused column capacity" {
             try @field(store, field).ensureTotalCapacity(gpa, 8);
         }
         try store.static_dispatch_constraint_room.ensureTotalCapacity(gpa, 8);
-        try store.static_dispatch_relation_merges.append(gpa, .{ .dropped_fn_var = alias, .retained_fn_var = value });
+        try store.static_dispatch_relation_merges.append(gpa, .{ .dropped_fn_var = alias, .retained_fn_var = value, .dropped_runs = true });
         try std.testing.expect(counter.allocated_bytes - counter.freed_bytes > solved_bytes);
         try store.seal();
 

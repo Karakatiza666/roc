@@ -326,6 +326,7 @@ fn runEchoView(
         &view.layouts,
         static_strings.view(),
         &roc_ops,
+        .fall_back,
     ) catch |err| {
         diag.step("LirInterpreter.init", err);
         return err;

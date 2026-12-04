@@ -248,6 +248,91 @@ test "hoist roots selected for direct closed static dispatch function body" {
     try expectExprTag(&test_env, roots[0].expr, .e_dispatch_call);
 }
 
+test "hoist roots select a static dispatch on a concrete receiver that holds a function, as for the direct call" {
+    const sources = [_][]const u8{
+        \\Holder := [Run(I64 -> I64)].{
+        \\    apply = |Holder.Run(run), n| run(n)
+        \\}
+        \\
+        \\make = |k| Holder.Run(|v| v + k)
+        \\
+        \\main = |arg| {
+        \\    x = make(1.I64).apply(41.I64)
+        \\    x + arg
+        \\}
+        ,
+        \\Holder := [Run(I64 -> I64)].{
+        \\    apply = |Holder.Run(run), n| run(n)
+        \\}
+        \\
+        \\make = |k| Holder.Run(|v| v + k)
+        \\
+        \\main = |arg| {
+        \\    x = Holder.apply(make(1.I64), 41.I64)
+        \\    x + arg
+        \\}
+        ,
+    };
+    const tags = [_]std.meta.Tag(CIR.Expr){ .e_dispatch_call, .e_call };
+    for (sources, tags) |source, tag| {
+        var test_env = try TestEnv.init("Test", source);
+        defer test_env.deinit();
+
+        try test_env.assertNoErrors();
+        const roots = test_env.checker.selectedHoistedRoots();
+        try std.testing.expectEqual(@as(usize, 1), roots.len);
+        try std.testing.expect(roots[0].pattern.get() != null);
+        try expectExprTag(&test_env, roots[0].expr, tag);
+    }
+}
+
+test "hoist roots are selected for a static dispatch whose receiver holds only a decided variable" {
+    // `make` quantifies `a`, and nothing fixes the `a` of this call, nor does
+    // any binding's type reach it. So it is a decided variable: its one
+    // instantiation is the empty tag union, the dispatch depends on no
+    // instance through it, and the call is a root (design.md "Decided
+    // Variables").
+    var test_env = try TestEnv.init("Test",
+        \\Holder(a) := [Run(a -> a)].{
+        \\    count = |_| 1.I64
+        \\}
+        \\
+        \\make = || Holder.Run(|v| v)
+        \\
+        \\main = |arg| {
+        \\    x = make().count()
+        \\    x + arg
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 1), countExprRootsByTag(&test_env, .e_dispatch_call));
+}
+
+test "hoist roots are not selected for a static dispatch whose receiver holds a variable that is not decided" {
+    // The `a` of this call carries the `is_eq` requirement of `v == v`. It is
+    // no row tail, so no row default discharges it, and the variable is not
+    // decided: the dispatch needs the evidence of an instance, which a root
+    // evaluated once does not have.
+    var test_env = try TestEnv.init("Test",
+        \\Holder(a) := [Run(a -> Bool)].{
+        \\    count = |_| 1.I64
+        \\}
+        \\
+        \\make = || Holder.Run(|v| v == v)
+        \\
+        \\main = |arg| {
+        \\    x = make().count()
+        \\    x + arg
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 0), countExprRootsByTag(&test_env, .e_dispatch_call));
+}
+
 test "iterator producer calls leave their closed inputs available for hoisting" {
     var test_env = try TestEnv.init("Test",
         \\main = |runtime| {

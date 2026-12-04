@@ -244,6 +244,18 @@ pub fn annotationErroneous(self: Self, def: CIR.Def.Idx) bool {
     return self.env.store.getAnnotation(annotation).erroneous;
 }
 
+/// `Code.prim`, `Code.type_id` or `Code.ty_of`, when `node` is the definition
+/// or exposed binder of one, else null. Only Builtin declares them, and
+/// Builtin publishes no interface, so a module read through its interface
+/// declares none.
+pub fn codeIdentity(self: Self, node: u32) ?BuiltinLowLevel.IntrinsicId {
+    if (self.interface != null) {
+        if (self.env.module_role == .builtin) base.invariant("Builtin is never read through an interface", .{});
+        return null;
+    }
+    return BuiltinLowLevel.codeIdentityOfDef(self.env, node);
+}
+
 /// What a use of a definition refers to.
 pub const Use = union(ModuleInterface.Definition.Use) {
     value,
@@ -259,6 +271,11 @@ pub const Use = union(ModuleInterface.Definition.Use) {
     /// An erroneous annotation declares no type, so each use is erroneous at
     /// the use (design.md "Every Rejection Is Explicit Recovery").
     erroneous_annotation,
+    /// A declaration without a body outside the builtin and platform modules
+    /// (`AnnotationOnlyKind.intrinsic`). It is a value: only reified code can
+    /// use it, and the roots rule judges each reference that runs after
+    /// checking (design.md "Reify-Only Definitions").
+    intrinsic,
 
     /// Whether the definition is a declaration with nothing to evaluate.
     pub fn isValueless(self: Use) bool {
@@ -276,7 +293,7 @@ pub fn use(self: Self, def: CIR.Def.Idx) Use {
                 .kind = @fromBackingInt(@intCast(definition.derived_kind)),
                 .owner = @fromBackingInt(@intCast(definition.derived_owner)),
             } },
-            inline .value, .valueless, .unsupported_generated_method, .non_effectful_hosted, .erroneous_annotation => |tag| tag,
+            inline .value, .valueless, .unsupported_generated_method, .non_effectful_hosted, .erroneous_annotation, .intrinsic => |tag| tag,
         };
     }
     const annotation = self.env.store.getDef(def).annotation orelse return sourceUse(self.env, def, null);
@@ -292,7 +309,16 @@ pub fn sourceUse(env: *const ModuleEnv, def_idx: CIR.Def.Idx, annotated: ?types_
     if (kind == .e_anno_only) {
         const declaration = env.store.exprView(def.expr).e_anno_only.decode();
         if (BuiltinLowLevel.isBuiltinModule(env) and BuiltinLowLevel.isIntrinsicAnnotation(env, declaration.ident)) return .value;
-        return if (declaration.kind == .unsupported_generated_method) .unsupported_generated_method else .valueless;
+        return switch (declaration.kind) {
+            .ordinary => .valueless,
+            .unsupported_generated_method => .unsupported_generated_method,
+            .intrinsic => blk: {
+                // Canonicalization marks intrinsics only outside the builtin and
+                // platform modules (`HostedCompiler.markAnnoOnlyAsIntrinsic`).
+                if (BuiltinLowLevel.isBuiltinModule(env)) base.invariant("the builtin module declares no intrinsic of kind .intrinsic", .{});
+                break :blk .intrinsic;
+            },
+        };
     }
     if (kind == .e_hosted_lambda) if (annotated) |content| {
         // An annotation that failed to resolve has already been reported,
