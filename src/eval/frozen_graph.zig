@@ -206,6 +206,14 @@ pub fn Graph(comptime AllocationKey: type) type {
 /// points at. It has `Graph`'s interface, with every destination in the one
 /// block, so the root freezer writes either form.
 pub fn ImageGraph(comptime AllocationKey: type) type {
+    return ImageGraphOver(AllocationKey, Program.Result);
+}
+
+/// An `ImageGraph` whose layouts are the `layouts` store of a `Source`: an
+/// evaluated program's (`ImageGraph`), or the image layouts a stored type
+/// commits (`static_data.ImageLayouts`), which the description step writes
+/// its `Code` values at.
+pub fn ImageGraphOver(comptime AllocationKey: type, comptime Source: type) type {
     return struct {
         const Self = @This();
         /// An image holds no function, so the freezer never reaches the
@@ -219,7 +227,8 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
 
         /// Scratch for the allocation table and the result.
         allocator: Allocator,
-        program: *const Program.Result,
+        /// The source of the layouts the graph sizes its parts by.
+        program: *const Source,
         block: std.ArrayList(u8) = .empty,
         pointers: std.ArrayList(u32) = .empty,
         allocations: std.AutoHashMapUnmanaged(AllocationKey, Destination) = .empty,

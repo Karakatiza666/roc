@@ -32,7 +32,7 @@ const MkSafeMultiList = collections.SafeMultiList;
 test {
     // If your changes caused this number to go down, great! Please update it to the lower number.
     // If it went up, please make sure your changes are absolutely required!
-    // A rank counts nested generalization scopes in 14 bits. Source nesting
+    // A rank counts nested generalization scopes in 13 bits. Source nesting
     // scopes deeper than `Rank.deepest` is reported as a problem, and the
     // scopes past it are checked without being generalized
     // (`VarPool.pushRank`).
@@ -190,7 +190,13 @@ pub const DescriptorFlags = packed struct(u16) {
     /// This class occurs as a tag row's suffix, including when another
     /// position of a scheme names the same variable as an ordinary value.
     requires_tag_row: bool = false,
-    _padding: u1 = 0,
+    /// The class stands in a record's extension slot (`..r`), directly or
+    /// as the record-row argument of an alias or nominal application. It
+    /// accepts only a record row: a record, a row variable, an alias of one,
+    /// or a record-backed `:=` nominal (design.md "Record Extension
+    /// Well-Formedness"). A copy of the class is the same slot, so
+    /// instantiation carries the flag.
+    record_row: bool = false,
 
     /// The flags a copy of this class carries: those that describe its type.
     /// The others record what happened to this class itself—a rejection, a
@@ -210,6 +216,7 @@ pub const DescriptorFlags = packed struct(u16) {
             .annotation_tag_union = self.annotation_tag_union,
             .uncommitted_tag_tail = self.uncommitted_tag_tail,
             .requires_tag_row = self.requires_tag_row,
+            .record_row = self.record_row,
         };
     }
 
@@ -333,13 +340,13 @@ pub const Descriptor = struct {
     };
 
     /// A stored descriptor's flags, packed by kind (design.md "Descriptor
-    /// Words"). Seven flags are meaningful on every kind and keep their own
+    /// Words"). Eight flags are meaningful on every kind and keep their own
     /// bits. The remaining bits mean one thing on a flex and another on
     /// every other kind: a flex's uncommitted record tail marks and literal
     /// marker, and the other kinds' empty-tag-union, host-row and
     /// annotated-union marks. A flag that has no bit on a kind is false on
     /// it: setting it there is a compiler bug (`pack`).
-    pub const FlagBits = packed struct(u12) {
+    pub const FlagBits = packed struct(u13) {
         frozen: bool = false,
         static_dispatch_rejected: bool = false,
         default_decided: bool = false,
@@ -347,6 +354,7 @@ pub const Descriptor = struct {
         bounded_row_ext: bool = false,
         deferred_callable: bool = false,
         annotation_tag_ext: bool = false,
+        record_row: bool = false,
         /// `FlexBits` on a flex, `OtherBits` on every other kind.
         by_kind: u5 = 0,
 
@@ -410,6 +418,7 @@ pub const Descriptor = struct {
                 .bounded_row_ext = flags.bounded_row_ext,
                 .deferred_callable = flags.deferred_callable,
                 .annotation_tag_ext = flags.annotation_tag_ext,
+                .record_row = flags.record_row,
                 .by_kind = if (kind == .flex) @bitCast(FlexBits{
                     .tail = FlexBits.Tail.of(flags),
                     .literal = literal,
@@ -433,6 +442,7 @@ pub const Descriptor = struct {
                 .bounded_row_ext = self.bounded_row_ext,
                 .deferred_callable = self.deferred_callable,
                 .annotation_tag_ext = self.annotation_tag_ext,
+                .record_row = self.record_row,
             };
             if (kind == .flex) {
                 const flex = self.flexBits();
@@ -794,7 +804,7 @@ pub const ContentKind = enum(u4) {
 ///
 /// Keeping track of ranks makes type inference faster.
 ///
-pub const Rank = enum(u14) {
+pub const Rank = enum(u13) {
     /// When the corresponding type is generic, like in `List.len`.
     generalized = 0,
     outermost = 1,
@@ -803,7 +813,7 @@ pub const Rank = enum(u14) {
     /// own (`VarPool.pushRank`): the scope is checked at this rank and not
     /// generalized, after the module reports that its definitions nest too
     /// deeply.
-    deepest = std.math.maxInt(u14),
+    deepest = std.math.maxInt(u13),
     _,
 
     /// Get the lowest rank
@@ -1810,6 +1820,20 @@ pub const StaticDispatchConstraint = struct {
     /// so two structurally identical constraints with different provenance stay
     /// equal.
     provenance: Provenance = .{},
+    /// Whether some code that runs at run time uses this relation. It is
+    /// false when every use is in a description-only body (design.md
+    /// "The Runs Bit"): the body of a lambda
+    /// written at a `Code` place, a function name written as a `Code`
+    /// argument, or the body of a template. It has no default value, so each
+    /// creation site must choose it.
+    ///
+    /// - Creation sets it from the checker's description-only depth.
+    /// - Instantiation at a use ANDs it with the use's own bit.
+    /// - A merge that drops one of two equal relations ORs the two bits.
+    ///
+    /// This is METADATA, like `provenance`. Canonical type keys, constraint
+    /// equivalence and unification never read it, so it never changes typing.
+    runs: bool,
 
     /// The introducing site of a static dispatch constraint. `intro_expr` is the
     /// raw `CIR.Expr.Idx` of the expression that created the constraint, stored
@@ -1969,6 +1993,14 @@ pub const StaticDispatchConstraint = struct {
         desugared_binop: struct { negated: bool },
         desugared_unaryop, // From uniary operator desugaring (e.g., !)
         method_call, // From `.method()` syntax
+        /// From the typing rule "Bound Capture Encoding" (design.md "Code
+        /// Reification"): `fmt.default` and a capture read's `encoder_for` at
+        /// a `Code.Binds(code, fmt)` position. It checks as `method_call`,
+        /// except that an `encoder_for` whose dispatcher is a function is
+        /// satisfied: a captured function is described as code, not bound.
+        /// It rides the constraint through instantiation, so a copy of a
+        /// generic function reports its failure with the rule's own text.
+        bound_capture,
         /// From a where clause in a type annotation. `body_required` is true when
         /// the originating scheme's body provably forces this method: during the
         /// scheme's own check a body dispatch of this method matched and unified
@@ -1991,7 +2023,7 @@ pub const StaticDispatchConstraint = struct {
         pub fn literalKind(self: Origin) ?LiteralKind {
             return switch (self) {
                 .from_literal => |lit| lit,
-                .desugared_binop, .desugared_unaryop, .method_call, .where_clause => null,
+                .desugared_binop, .desugared_unaryop, .method_call, .bound_capture, .where_clause => null,
             };
         }
 
@@ -1999,7 +2031,7 @@ pub const StaticDispatchConstraint = struct {
         pub fn isOperator(self: Origin) bool {
             return switch (self) {
                 .desugared_binop, .desugared_unaryop => true,
-                .method_call, .where_clause, .from_literal => false,
+                .method_call, .bound_capture, .where_clause, .from_literal => false,
             };
         }
 
@@ -2008,7 +2040,7 @@ pub const StaticDispatchConstraint = struct {
         pub fn binopNegated(self: Origin) bool {
             return switch (self) {
                 .desugared_binop => |binop| binop.negated,
-                .desugared_unaryop, .method_call, .where_clause, .from_literal => false,
+                .desugared_unaryop, .method_call, .bound_capture, .where_clause, .from_literal => false,
             };
         }
     };
@@ -2097,10 +2129,9 @@ const FlagDomain = enum { every_kind, flex_only, non_flex_only };
 
 fn flagDomain(comptime flag: std.meta.FieldEnum(DescriptorFlags)) FlagDomain {
     return switch (flag) {
-        .frozen, .static_dispatch_rejected, .default_decided, .nominal_backing_structure, .bounded_row_ext, .deferred_callable, .annotation_tag_ext, .requires_tag_row => .every_kind,
+        .frozen, .static_dispatch_rejected, .default_decided, .nominal_backing_structure, .bounded_row_ext, .deferred_callable, .annotation_tag_ext, .requires_tag_row, .record_row => .every_kind,
         .uncommitted_record_tail, .uncommitted_copy, .record_pattern_tail => .flex_only,
         .host_fixed_row, .compared_plain, .annotation_tag_union, .uncommitted_tag_tail => .non_flex_only,
-        ._padding => unreachable, // the padding is no flag
     };
 }
 

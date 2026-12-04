@@ -1394,6 +1394,7 @@ fn compileSourceWithValidation(source: []const u8, module_name: []const u8, vali
         // Propagate this error up to halt compilation gracefully.
         return err;
     };
+    can.HostedCompiler.markIntrinsicsByModuleHeader(env);
 
     czer.runValidation() catch |err| {
         logDebug("compileSource: validation failed: {}\n", .{err});
@@ -1857,6 +1858,7 @@ fn buildEvaluateTestsHtml(data: CompilerStageData) PlaygroundEvaluateTestsError!
         &lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 

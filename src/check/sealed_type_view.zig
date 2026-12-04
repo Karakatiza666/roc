@@ -349,7 +349,7 @@ pub const SealedTypeView = struct {
             } },
             .flex => {
                 const flex = type_store.flexAt(desc_idx);
-                const variable_facts = checked_artifact.flexVariableFacts(env, flex, flags.bounded_row_ext);
+                const variable_facts = checked_artifact.flexVariableFacts(env, flex, flags.bounded_row_ext, flags.record_row);
                 return .{ .flex = .{
                     .name = if (flex.name) |name| checked_artifact.checkedVariableNameText(env, name) else null,
                     .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(flex.constraints), .names = self.sealedNames() } },
@@ -362,11 +362,12 @@ pub const SealedTypeView = struct {
                         .uncommitted_record
                     else
                         .ordinary,
+                    .record_row = variable_facts.record_row,
                 } };
             },
             .rigid => {
                 const rigid = type_store.rigidAt(desc_idx);
-                const variable_facts = checked_artifact.rigidVariableFacts(env, rigid);
+                const variable_facts = checked_artifact.rigidVariableFacts(env, rigid, flags.record_row);
                 return .{ .rigid = .{
                     .name = checked_artifact.checkedVariableNameText(env, rigid.name),
                     .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(rigid.constraints), .names = self.sealedNames() } },
@@ -374,6 +375,7 @@ pub const SealedTypeView = struct {
                     .row_default = self.rowDefault(var_, .{ .rigid = rigid }),
                     .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
                     .row_tail = if (variable_facts.bounded_row_ext) .bounded else .ordinary,
+                    .record_row = variable_facts.record_row,
                 } };
             },
             .alias => {

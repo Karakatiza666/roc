@@ -33,6 +33,10 @@ pub const builtin_static = @import("can").BuiltinStatic;
 pub const BuiltinModules = @import("BuiltinModules.zig").BuiltinModules;
 /// Checked-artifact compile-time evaluation finalizer
 pub const CompileTimeFinalization = @import("compile_time_finalization.zig");
+/// The description step of compile-time evaluation (code reification)
+pub const CodeDescriptions = @import("code_descriptions.zig");
+/// The images of the `Code` values the description step builds.
+pub const CodeImages = @import("code_images.zig");
 pub const checked_root_graph = @import("checked_root_graph.zig");
 /// Compiler-owned RocOps environment for compile-time evaluation
 pub const CompilerHost = @import("compiler_host.zig");

@@ -231,6 +231,7 @@ fn evaluateEntrypointInState(
         state.static_strings.view(),
         ops,
         shimIo(),
+        .fall_back,
     ) catch {
         ops.crash("LIR shim could not initialize the LIR interpreter");
     };

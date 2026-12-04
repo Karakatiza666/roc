@@ -116,7 +116,13 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// Version 68 records unchanged imported-file ranges in stored images.
 /// Version 69 stores a recursive tag union's payload that is a record or
 /// tuple through nominal wrappers inline, with its own recursive slots boxed.
-const checked_envelope_version: u32 = 69;
+/// Version 70 stores the function type a stored function's entry of a
+/// method bound to a computed callable restores the binding at.
+/// Version 71 records an implicit literal edge for each closed type
+/// occurrence of a descriptor method's owner whose method is bound to a
+/// polymorphic callable binding, with the instance root at that type and
+/// the edge's Code instance table.
+const checked_envelope_version: u32 = 71;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
@@ -218,8 +224,8 @@ test "module_env_layout golden value" {
     // an *intentional* layout change, bump `Constants.CACHE_VERSION` and replace the
     // golden bytes below with the ones this assertion prints.
     const golden: [32]u8 = .{
-        0x61, 0xAC, 0x5E, 0x2F, 0x95, 0x9D, 0xA5, 0x04, 0x32, 0x85, 0x7A, 0xF1, 0x55, 0x62, 0x16, 0x16,
-        0xFE, 0xBD, 0xE9, 0x74, 0xCF, 0x41, 0xC7, 0x2D, 0xA9, 0x7F, 0x2D, 0x96, 0xA7, 0x01, 0x4C, 0x14,
+        0x8D, 0xAE, 0x6A, 0x54, 0xE9, 0xE9, 0x78, 0x2E, 0xB8, 0xE1, 0xD5, 0xCB, 0xB6, 0x1C, 0x74, 0x0D,
+        0x52, 0xCE, 0xA1, 0xE2, 0x20, 0x7D, 0x6C, 0x7B, 0x30, 0xDE, 0xBA, 0xD2, 0xB7, 0x9A, 0x1E, 0x6F,
     };
     try std.testing.expectEqualSlices(u8, &golden, &module_env_layout);
 }

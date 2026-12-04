@@ -177,6 +177,7 @@ pub fn main(init: std.process.Init) SmokeError!void {
         &view.layouts,
         static_strings.view(),
         &roc_ops,
+        .fall_back,
     );
     defer interp.deinit();
 

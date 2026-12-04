@@ -1,0 +1,71 @@
+# Recall row order for S2 k=6, most costly first (written 2026-11-28).
+# Source: Measured minutes (S2 k=6): rows 56-60 from the 3-slot queue run of 2026-11-28
+# (.tmp/fu-shards/s2-q), rows 97-100 from .tmp/z3-design/recall-s2-100-132 and
+# impl/v2-row99.log (97 and 98 taken as row 99), row 24 from p2c r24-s2-i18, row 15 from
+# p2c notes (more than 75), row 13 as S1 row 13 step 1 (not measured in S2). Other rows:
+# estimate 4.7 + 0.08 * witnesses (witnesses from .tmp/p2c/s2-final2.txt). Rows with 0
+# witnesses are not listed: they run last, in row order.
+# Times of different tool versions differ; only the order is used (recall-shards.sh --order).
+15
+13
+58
+25
+56
+59
+24
+79
+80
+57
+100
+16
+29
+20
+21
+17
+18
+97
+98
+99
+60
+8
+9
+26
+10
+32
+33
+34
+35
+52
+53
+11
+27
+82
+63
+64
+65
+66
+67
+70
+71
+72
+87
+88
+90
+91
+93
+12
+28
+78
+81
+85
+89
+92
+50
+51
+73
+14
+40
+42
+74
+75
+83

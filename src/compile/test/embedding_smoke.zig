@@ -206,6 +206,7 @@ fn runEmbeddingSequence(
         &view.layouts,
         static_strings.view(),
         &roc_ops,
+        .fall_back,
     );
     defer interp.deinit();
 

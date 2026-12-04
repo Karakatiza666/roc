@@ -43,7 +43,7 @@ pub fn handler(comptime ServerType: type) type {
             defer if (checked_module) |module| module.deinit();
 
             const tokens = if (checked_module) |module|
-                try semantic_tokens.extractSemanticTokensFromChecked(self.allocator, module.module_env)
+                try module.view().semanticTokens(self.allocator)
             else blk: {
                 const info = try position.LineOffsets.init(self.allocator, doc.text);
                 defer info.deinit();

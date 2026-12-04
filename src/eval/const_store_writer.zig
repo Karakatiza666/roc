@@ -847,6 +847,7 @@ pub const Writer = struct {
                     .evidence = template.evidence,
                     .evidence_frames = template.evidence_frames,
                     .evidence_frame_head = template.evidence_frame_head.get(),
+                    .instances = template.instances,
                 });
                 if (fn_value.node) |node| {
                     self.store.fill(node, .{ .fn_value = fn_id });
@@ -1138,7 +1139,7 @@ pub const Writer = struct {
         const value_expr = checked.valueFormValueExpr(&values.bodies, expr);
         switch (values.bodies.exprDataKind(value_expr)) {
             .lookup_local, .lookup_external => {},
-            .numeral, .str, .str_segment, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return part,
+            .numeral, .str, .str_segment, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return part,
         }
         const const_ref = values.bodies.constLookupRef(value_expr) orelse writerInvariant("a value-form root reads a lookup that names no constant");
         return .{ .stored = self.storedConst(const_ref) };
@@ -1411,11 +1412,12 @@ const ValueFormImage = struct {
         const plan = writer.constPlan(job.plan);
         // A recursive type's back edge is a box the committed layout
         // inserted, which holds the part's own bytes.
-        const physical = layouts_.getLayout(job.layout_idx);
+        var physical = layouts_.getLayout(job.layout_idx);
         if (physical.tag == .box and plan.* != .box) {
             const payload_layout = physical.getIdx();
             job.dest = try self.allocation(job.dest, job.plan, payload_layout, self.graph.size(payload_layout), self.graph.alignment(payload_layout), layouts_.layoutContainsRefcounted(layouts_.getLayout(payload_layout)), null);
             job.layout_idx = payload_layout;
+            physical = layouts_.getLayout(payload_layout);
         }
         const size = self.graph.size(job.layout_idx);
         if (size == 0) return;

@@ -48,6 +48,7 @@ fn runNavigate(lowered: *const lir.CheckedPipeline.LoweredProgram) HostRunError!
         &program.layouts,
         static_strings.view(),
         host_ops,
+        .fall_back,
     );
     defer interpreter.deinit();
     if (static_data) |*data| {

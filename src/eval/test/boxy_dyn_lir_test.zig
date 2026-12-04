@@ -557,7 +557,7 @@ const Run = struct {
         self.builder = b;
         self.env = RuntimeHostEnv.init(allocator);
         self.static_strings = try Interpreter.buildStaticStrings(allocator, &b.store);
-        self.interpreter = try Interpreter.init(allocator, &b.store, &b.layouts, self.static_strings.view(), self.env.get_ops());
+        self.interpreter = try Interpreter.init(allocator, &b.store, &b.layouts, self.static_strings.view(), self.env.get_ops(), .fall_back);
         self.interpreter.setStaticData(b.statics.items);
     }
 
