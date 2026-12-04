@@ -11,6 +11,7 @@ const can = @import("can");
 const scope_map = @import("scope_map.zig");
 const source_symbols = @import("source_symbols.zig");
 const TypeNames = @import("type_names.zig").TypeNames;
+const StagedDocument = @import("staged_document.zig").StagedDocument;
 
 const Allocator = std.mem.Allocator;
 const BuildEnv = compile.BuildEnv;
@@ -36,6 +37,10 @@ pub const BuildEnvHandle = struct {
     symbol_indexes: std.ArrayList(source_symbols.Index) = .empty,
     /// How this env's documents name types, built on first request.
     type_names: std.ArrayList(*TypeNames) = .empty,
+    /// The staged document this env compiled in place of the checked
+    /// document, when that document runs on the default platform. The env
+    /// borrows its source mapping, so it is freed after the env.
+    staged_document: ?*StagedDocument = null,
 
     const ScopeMapEntry = struct {
         module_env: *const ModuleEnv,
@@ -62,6 +67,13 @@ pub const BuildEnvHandle = struct {
     /// Get a stable pointer to the underlying BuildEnv.
     pub fn envPtr(self: *BuildEnvHandle) *BuildEnv {
         return &self.env;
+    }
+
+    /// The path this env knows the module at `path` by. A staged document's
+    /// module has the staged app's path.
+    pub fn modulePath(self: *const BuildEnvHandle, path: []const u8) []const u8 {
+        const staged = self.staged_document orelse return path;
+        return staged.modulePath(path);
     }
 
     /// Record the source document used for this build environment.
@@ -160,6 +172,7 @@ pub const BuildEnvHandle = struct {
             for (self.type_names.items) |names| names.destroy(self.allocator);
             self.type_names.deinit(self.allocator);
             self.env.deinit();
+            if (self.staged_document) |staged| staged.destroy();
             self.allocator.free(self.cwd);
             self.allocator.destroy(self);
         }

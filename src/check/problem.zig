@@ -111,6 +111,8 @@ pub const PolymorphicProvidedFunction = types.PolymorphicProvidedFunction;
 pub const AnnotationOnlyValue = types.AnnotationOnlyValue;
 /// Public `AnnotationOnlyValueUse` re-export.
 pub const AnnotationOnlyValueUse = types.AnnotationOnlyValueUse;
+/// Public `ExistsOnlyInReifiedCode` re-export.
+pub const ExistsOnlyInReifiedCode = types.ExistsOnlyInReifiedCode;
 pub const HostedWhereRequirement = types.HostedWhereRequirement;
 pub const DerivedMethodValueUse = types.DerivedMethodValueUse;
 pub const CapturingMethod = types.CapturingMethod;
@@ -130,9 +132,14 @@ pub const EffectfulBody = types.EffectfulBody;
 pub const ComptimeOrigin = types.ComptimeOrigin;
 pub const ComptimeCrash = types.ComptimeCrash;
 pub const ComptimeInvalidNumeral = types.ComptimeInvalidNumeral;
+pub const StagedCode = types.StagedCode;
 pub const ComptimeInvalidQuote = types.ComptimeInvalidQuote;
 pub const ComptimeInvalidInterpolation = types.ComptimeInvalidInterpolation;
 pub const ComptimeExpectFailed = types.ComptimeExpectFailed;
+pub const TranslationRefused = types.TranslationRefused;
+pub const RefusalCall = types.RefusalCall;
+pub const RefusalCallsRange = types.RefusalCallsRange;
+pub const SourcePlace = types.SourcePlace;
 pub const ComptimeEvalError = types.ComptimeEvalError;
 
 // Generic errors

@@ -727,6 +727,7 @@ fn runLoweredWithHostEvents(
         &lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
     static_data.install(&interpreter);
@@ -3662,6 +3663,73 @@ test "issue 13627 a function called with a different closure at each site stays 
     try std.testing.expectEqual(show_procs, countProcsNamed(&inlined.lowered.lir_result.store, "show"));
 }
 
+// repro for https://github.com/roc-lang/roc/issues/13627
+// `go` gets one instance for each closure it receives, so each of its three
+// instances has one call. The program calls `go` at three sites, and the
+// single-use rule counts the calls to all instances of one source function:
+// no instance is copied into `main`, and each stays a procedure. `go` reads
+// its step from a list, so SpecConstr does not specialize it for the
+// constructor at each call.
+const go_with_three_closures =
+    \\Step := [Step((U64 -> U64))]
+    \\go : Step -> U64
+    \\go = |start| {
+    \\    Step.Step(call) = [start].get(0) ?? crash "step"
+    \\    y = call(1)
+    \\    call(y) + 1
+    \\}
+    \\main : U64 -> U64
+    \\main = |n| go(Step.Step(|a| a + n)) + go(Step.Step(|a| a * n)) + go(Step.Step(|a| a + 7))
+;
+
+test "issue 13627 a function called with a different closure at each site keeps one procedure per instance" {
+    const allocator = std.testing.allocator;
+    var lowered = try lowerModuleWithProcDebugNames(allocator, go_with_three_closures, .wrappers);
+    defer lowered.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), countProcsNamed(&lowered.lowered.lir_result.store, "go"));
+    try expectInlinePlanDecision(go_with_three_closures, "go", false);
+
+    var runtime_env = eval.RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+    {
+        const result = &lowered.lowered.lir_result;
+        var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
+        defer static_strings.deinit();
+        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
+        defer interpreter.deinit();
+        var n: u64 = 5;
+        const evaluated = try interpreter.eval(.{
+            .proc_id = try rootProc(&lowered.lowered),
+            .arg_layouts = &.{.u64},
+            .arg_ptr = @ptrCast(&n),
+        });
+        // (1 + 5 + 5 + 1) + (1 * 5 * 5 + 1) + (1 + 7 + 7 + 1)
+        try std.testing.expectEqual(@as(u64, 54), evaluated.value.read(u64));
+    }
+    try runtime_env.checkForLeaks();
+}
+
+test "issue 13627 a function called with a closure at one site is still inlined" {
+    // One call in the program gives `go` one instance with one call, so its
+    // body is a single-use body.
+    const source =
+        \\Step := [Step((U64 -> U64))]
+        \\go : Step -> U64
+        \\go = |start| {
+        \\    Step.Step(call) = [start].get(0) ?? crash "step"
+        \\    y = call(1)
+        \\    call(y) + 1
+        \\}
+        \\main : U64 -> U64
+        \\main = |n| go(Step.Step(|a| a + n))
+    ;
+    const allocator = std.testing.allocator;
+    var lowered = try lowerModuleWithProcDebugNames(allocator, source, .wrappers);
+    defer lowered.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), countProcsNamed(&lowered.lowered.lir_result.store, "go"));
+    try expectInlinePlanDecision(source, "go", true);
+}
+
 test "multi-use block helper with statements is not inlined" {
     try expectInlinePlanDecision(
         \\helper : List(U64), U64 -> List(U64)
@@ -4216,6 +4284,7 @@ test "interpreter captures the virtual source frame of an inlined crash" {
         &lowered_source.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -4268,6 +4337,7 @@ test "boxy lowering preserves a runtime-built crash message" {
         &result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -5437,7 +5507,7 @@ test "a capture slot of a lifted closure reads as a slot only of the closure's b
             const result = &lowered.lowered.lir_result;
             var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
             defer static_strings.deinit();
-            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
             defer interpreter.deinit();
             var n: u64 = 5;
             const evaluated = try interpreter.eval(.{
@@ -5480,7 +5550,7 @@ test "issue 12976 a function returning a parameter its closure also captures low
             const result = &lowered.lowered.lir_result;
             var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
             defer static_strings.deinit();
-            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
             defer interpreter.deinit();
             var n: u64 = 5;
             const evaluated = try interpreter.eval(.{
@@ -5494,12 +5564,12 @@ test "issue 12976 a function returning a parameter its closure also captures low
     }
 }
 
-test "a body inlined at two instances of its group in one procedure binds its locals afresh each time" {
+test "a function called with each of two closures stays one procedure per instance and binds its locals in each" {
     // `go` is called once with each of two closures, so it has one instance
-    // per lambda set and each instance is a single-use body that `main`
-    // inlines. Both inlined copies read the same lifted body, so `call` in
-    // the second copy is a different value with a different callable layout
-    // from `call` in the first.
+    // per lambda set. The program calls `go` at two sites, so neither
+    // instance is a single-use body: each is its own procedure. Both read the
+    // same lifted binder at different callable representations, so each
+    // binds `call` at its own callable layout.
     const allocator = std.testing.allocator;
     const source =
         \\Step := [Step((U64 -> Step))]
@@ -5532,15 +5602,16 @@ test "a body inlined at two instances of its group in one procedure binds its lo
         \\    go(nested(cols)) + go(flat(cols)) + n
         \\}
     ;
-    var lowered = try lowerModule(allocator, source, .wrappers);
+    var lowered = try lowerModuleWithProcDebugNames(allocator, source, .wrappers);
     defer lowered.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), countProcsNamed(&lowered.lowered.lir_result.store, "go"));
     var runtime_env = eval.RuntimeHostEnv.init(allocator);
     defer runtime_env.deinit();
     {
         const result = &lowered.lowered.lir_result;
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
-        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
         defer interpreter.deinit();
         var n: u64 = 5;
         const evaluated = try interpreter.eval(.{
@@ -5593,7 +5664,7 @@ test "issue 13208 a record update keeps an iterator field passed through an anno
             const result = &lowered.lowered.lir_result;
             var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
             defer static_strings.deinit();
-            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
             defer interpreter.deinit();
             const evaluated = try interpreter.eval(.{ .proc_id = try rootProc(&lowered.lowered) });
             try std.testing.expectEqual(@as(u64, 6), evaluated.value.read(u64));
@@ -5627,7 +5698,7 @@ test "issue 11317 or-pattern captures reuse one closure with and without special
             const result = &lowered.lowered.lir_result;
             var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
             defer static_strings.deinit();
-            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
             defer interpreter.deinit();
             var n: u64 = 5;
             const evaluated = try interpreter.eval(.{
@@ -8138,7 +8209,7 @@ test "issue 12903 shared arms preserve guards captures state and producer values
                 const result = &lowered.lowered.lir_result;
                 var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
                 defer static_strings.deinit();
-                var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+                var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
                 defer interpreter.deinit();
                 for ([_]u64{ 0, 5 }, case.expected) |input, expected| {
                     var n = input;
@@ -8761,7 +8832,7 @@ test "static record list iter append loop avoids direct-list append allocation" 
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source, 9);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source, 10);
 }
 
 test "static primitive list iter append loop avoids direct-list append allocation" {
@@ -8804,7 +8875,7 @@ test "static primitive list iter append loop avoids direct-list append allocatio
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source, 9);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source, 10);
 }
 
 /// One fused pipeline for an iterator operation on one public iterator type.
@@ -10368,6 +10439,7 @@ test "literal conversion ownership includes nested codec evidence" {
                 .expect,
                 .ellipsis,
                 .anno_only,
+                .code_site,
                 .break_,
                 .continue_,
                 .return_,
@@ -11657,6 +11729,7 @@ test "issue 10340 fold over effect-produced list scalarizes in root" {
         &optimized.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
     const result = try interpreter.eval(.{ .proc_id = try rootProc(&optimized.lowered) });
@@ -13098,6 +13171,7 @@ test "owned variants take a helper parameter's fields at the call" {
         &optimized.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -13222,6 +13296,7 @@ test "issue 10435 SpecConstr preserves frozen types for partially used while sta
         &optimized.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -13322,6 +13397,7 @@ test "issue 10461 ScalarizeJoins keeps neighboring join parameter initialization
         &optimized.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -13379,6 +13455,7 @@ test "issue 10461 SpecConstr keeps outer loop back edge out of inner loop body" 
         &optimized.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -13637,6 +13714,7 @@ test "issue 10797 SpecConstr keeps the threaded var parameter bound in a special
         &optimized.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -13930,6 +14008,7 @@ test "tail calls behind an inlined loop still become jumps" {
             &result.layouts,
             static_strings.view(),
             runtime_env.get_ops(),
+            .fall_back,
         );
         defer interpreter.deinit();
         const evaluated = try interpreter.eval(.{ .proc_id = try rootProc(&lowered_source.lowered) });
@@ -13976,6 +14055,7 @@ test "tail-call lowering handles a source loop in both inline modes" {
             &result.layouts,
             static_strings.view(),
             runtime_env.get_ops(),
+            .fall_back,
         );
         defer interpreter.deinit();
         const evaluated = try interpreter.eval(.{ .proc_id = try rootProc(&lowered.lowered) });
@@ -14014,7 +14094,7 @@ test "tail-call lowering preserves a failure after a recursive call" {
         defer runtime_env.deinit();
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
-        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
         defer interpreter.deinit();
         try std.testing.expectError(error.Crash, interpreter.eval(.{ .proc_id = try rootProc(&lowered.lowered) }));
     }
@@ -14189,6 +14269,7 @@ fn expectKeyedContainersEvaluate(source: []const u8, expected: u64) (TestError |
                 &result.layouts,
                 static_strings.view(),
                 runtime_env.get_ops(),
+                .fall_back,
             );
             defer interpreter.deinit();
             static_data.install(&interpreter);
@@ -14227,6 +14308,7 @@ test "tail-call lowering loops a boxy self-call whose resolved ABI needs no retu
         &result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
     const evaluated = try interpreter.eval(.{ .proc_id = try rootProc(&lowered.lowered) });
@@ -14370,7 +14452,7 @@ test "tail-call lowering preserves owning argument permutations" {
             const result = &lowered.lowered.lir_result;
             var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
             defer static_strings.deinit();
-            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
             defer interpreter.deinit();
             var count: u64 = 5;
             const evaluated = try interpreter.eval(.{
@@ -14429,7 +14511,7 @@ test "tail-call transfers preserve owning cycles and duplicated sources" {
                 const result = &lowered.lowered.lir_result;
                 var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
                 defer static_strings.deinit();
-                var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+                var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
                 defer interpreter.deinit();
                 var count: u64 = 5;
                 const evaluated = try interpreter.eval(.{
@@ -14560,6 +14642,7 @@ test "issue 11376: mixed-width products survive Boxy boundaries and copy-on-writ
                 &result.layouts,
                 static_strings.view(),
                 runtime_env.get_ops(),
+                .fall_back,
             );
             defer interpreter.deinit();
             static_data.install(&interpreter);
@@ -14832,6 +14915,7 @@ test "issue 11470: tagged shared error composition executes in both strategies" 
                 &result.layouts,
                 static_strings.view(),
                 runtime_env.get_ops(),
+                .fall_back,
             );
             defer interpreter.deinit();
             static_data.install(&interpreter);
@@ -14880,6 +14964,7 @@ fn expectRowCoercionResults(source: []const u8, expectations: []const [2]u64) (T
                 &result.layouts,
                 static_strings.view(),
                 runtime_env.get_ops(),
+                .fall_back,
             );
             defer interpreter.deinit();
             static_data.install(&interpreter);
@@ -14956,6 +15041,7 @@ fn expectRowCoercionCrash(source: []const u8, expected_message: []const u8) (Tes
                 &result.layouts,
                 static_strings.view(),
                 runtime_env.get_ops(),
+                .fall_back,
             );
             defer interpreter.deinit();
             static_data.install(&interpreter);
@@ -15297,6 +15383,7 @@ test "provenance: an overflow inside a TCE loop reports the overflowing line" {
         &lowered_source.lowered.lir_result.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
 
@@ -15325,7 +15412,7 @@ fn dictInsertLoopInterpreterPeakBytes(lowered: *const lir.CheckedPipeline.Lowere
         defer static_data.deinit();
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
-        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
         defer interpreter.deinit();
         static_data.install(&interpreter);
         var n = iterations;
@@ -15545,6 +15632,7 @@ test "sealed result rows: an annotated result row is a static worker and widenin
             &result.layouts,
             static_strings.view(),
             runtime_env.get_ops(),
+            .fall_back,
         );
         defer interpreter.deinit();
         static_data.install(&interpreter);

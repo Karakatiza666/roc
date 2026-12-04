@@ -111,7 +111,7 @@ fn runHostReturnRoundtrip(lowered: *const lir.CheckedPipeline.LoweredProgram) Ho
     defer if (static_data) |*data| data.deinit();
     var static_strings = try eval.LirInterpreter.buildStaticStrings(std.testing.allocator, &program.store);
     defer static_strings.deinit();
-    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &program.store, &program.layouts, static_strings.view(), ops);
+    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &program.store, &program.layouts, static_strings.view(), ops, .fall_back);
     defer interpreter.deinit();
     if (static_data) |*data| {
         data.install(&interpreter);
@@ -174,7 +174,7 @@ fn runHostArgument(lowered: *const lir.CheckedPipeline.LoweredProgram) HostAbiTe
     defer if (static_data) |*data| data.deinit();
     var static_strings = try eval.LirInterpreter.buildStaticStrings(std.testing.allocator, &program.store);
     defer static_strings.deinit();
-    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &program.store, &program.layouts, static_strings.view(), test_host_ops);
+    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &program.store, &program.layouts, static_strings.view(), test_host_ops, .fall_back);
     defer interpreter.deinit();
     if (static_data) |*data| {
         data.install(&interpreter);

@@ -171,6 +171,8 @@ pub const FnTemplate = struct {
     evidence: const_store.ConstFnEvidenceVector = .{},
     evidence_frames: []const const_store.ConstFnEvidenceFrame = &.{},
     evidence_frame_head: collections.OptionalU32 = .none,
+    /// The Code instance table of the specialization (D1), or null.
+    instances: const_store.OptionalConstFnInstances = .none,
 };
 
 comptime {
@@ -519,6 +521,12 @@ pub const BoxyScopeTemplate = struct {
     identity: LIR.ProcIdentity,
     /// The template's position in its module's checked table.
     template: u32,
+/// A Code instance table of another module that a `.boxy` unit read: the
+/// module's link name, the table, and the digest of the table's content.
+pub const ImportedTableRead = struct {
+    module: [32]u8,
+    table: u32,
+    digest: [32]u8,
 };
 
 /// Everything one lowering produced: the procedure store, its layouts, the
@@ -546,6 +554,12 @@ pub const Result = struct {
     /// The templates a `.boxy` unit names without emitting their workers,
     /// in identity order (`BoxyScopeTemplate`).
     boxy_scope_templates: std.ArrayList(BoxyScopeTemplate) = .empty,
+    /// The Code instance tables of other modules whose entries a `.boxy`
+    /// unit read while filling its type tables, each with the digest of
+    /// what it read (`postcheck.Boxy.instanceTableDigest`). The unit's
+    /// object cache entry records them, and a restore checks them against
+    /// the tables now (design.md "Code Instance Tables").
+    boxy_imported_tables: std.ArrayList(ImportedTableRead) = .empty,
     root_metadata: std.ArrayList(root.RootMetadata) = .empty,
     requested_layouts: std.ArrayList(RequestedLayout) = .empty,
     const_types: const_store.ConstTypeStore,
@@ -616,6 +630,7 @@ pub const Result = struct {
         self.boxy_slot_fills.deinit(allocator);
         self.boxy_exports.deinit(allocator);
         self.boxy_scope_templates.deinit(allocator);
+        self.boxy_imported_tables.deinit(allocator);
         self.layouts.deinit();
         self.store.deinit();
     }

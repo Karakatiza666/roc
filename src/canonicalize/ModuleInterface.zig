@@ -122,7 +122,7 @@ pub const Definition = extern struct {
     derived_kind: u32,
     derived_owner: u32,
 
-    pub const Use = enum(u32) { value, derived_method, valueless, unsupported_generated_method, non_effectful_hosted, erroneous_annotation };
+    pub const Use = enum(u32) { value, derived_method, valueless, unsupported_generated_method, non_effectful_hosted, erroneous_annotation, intrinsic };
 
     pub const SafeList = collections.SafeList(@This());
 

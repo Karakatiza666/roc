@@ -381,7 +381,7 @@ pub const SealedTypeView = struct {
             } },
             .flex => {
                 const flex = type_store.flexAt(desc_idx);
-                const variable_facts = checked_artifact.flexVariableFacts(env, flex, flags.bounded_row_ext);
+                const variable_facts = checked_artifact.flexVariableFacts(env, flex, flags.bounded_row_ext, flags.requires_record_row);
                 const row_default = self.rowDefault(var_, .{ .flex = flex });
                 return .{ .flex = .{
                     .name = if (flex.name) |name| checked_artifact.checkedVariableNameText(env, name) else null,
@@ -395,11 +395,12 @@ pub const SealedTypeView = struct {
                         .uncommitted_record
                     else
                         self.heldRowTail(var_, row_default),
+                    .record_row = variable_facts.record_row,
                 } };
             },
             .rigid => {
                 const rigid = type_store.rigidAt(desc_idx);
-                const variable_facts = checked_artifact.rigidVariableFacts(env, rigid);
+                const variable_facts = checked_artifact.rigidVariableFacts(env, rigid, flags.requires_record_row);
                 const row_default = self.rowDefault(var_, .{ .rigid = rigid });
                 return .{ .rigid = .{
                     .name = checked_artifact.checkedVariableNameText(env, rigid.name),
@@ -408,6 +409,7 @@ pub const SealedTypeView = struct {
                     .row_default = row_default,
                     .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
                     .row_tail = if (variable_facts.bounded_row_ext) .bounded else self.heldRowTail(var_, row_default),
+                    .record_row = variable_facts.record_row,
                 } };
             },
             .alias => {

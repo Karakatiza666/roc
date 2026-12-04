@@ -1601,6 +1601,8 @@ pub fn parseCheckModule(
     }
     if (hosted_transform) {
         try can.HostedCompiler.replaceAnnoOnlyWithHosted(module_env);
+    } else {
+        can.HostedCompiler.markAnnoOnlyAsIntrinsic(module_env);
     }
     const can_elapsed = can_timer.read();
 
@@ -3411,6 +3413,7 @@ pub fn lirInterpreterTranscript(allocator: Allocator, lowered: *const LoweredPro
         &lowered.view.layouts,
         static_strings.view(),
         runtime_env.get_ops(),
+        .fall_back,
     );
     defer interp.deinit();
     static_data.install(&interp);

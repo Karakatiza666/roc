@@ -116,10 +116,14 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// Version 68 records unchanged imported-file ranges in stored images.
 /// Version 69 stores a recursive tag union's payload that is a record or
 /// tuple through nominal wrappers inline, with its own recursive slots boxed.
-/// Version 71 stores a separate base lookup per pattern root and preserves
+/// Version 70 stores the function type a stored function's entry of a
+/// method bound to a computed callable restores the binding at.
+/// Version 71 records an implicit literal edge for each closed type
+/// occurrence of a descriptor method's owner whose method is bound to a
+/// polymorphic callable binding, with the instance root at that type and
+/// the edge's Code instance table.
+/// Version 72 stores a separate base lookup per pattern root and preserves
 /// the payload scheme of a destructuring alias across field-kind judgment.
-/// Version 72 marks the own root of a top-level binding that always crashes as
-/// `valueless`, and resolves its body against no evidence chain.
 /// Version 73 stores each capture of a stored function at the capture's own
 /// Monotype type, never at a row its program joined it to.
 /// Version 74 lists the named row nodes of generalized local scopes as of
@@ -131,7 +135,9 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// Version 75 publishes a top-level constant whose type holds an uncommitted
 /// tag tail as a polymorphic constant, with an instance for each type its
 /// uses lift the tail's tag union into.
-const checked_envelope_version: u32 = 75;
+/// Version 76 marks the own root of a top-level binding that always crashes as
+/// `valueless`, and resolves its body against no evidence chain (reify fork).
+const checked_envelope_version: u32 = 76;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import

@@ -611,7 +611,14 @@ const Publication = struct {
                     dependencies.hashU32(&self.hasher, std.math.cast(u32, fields.len) orelse return error.OutOfMemory);
                     for (fields) |field_id| {
                         const field = self.env.store.getAnnoRecordField(field_id);
-                        try self.value(field);
+                        // The label's source region serves only the
+                        // module's own editor queries, and a body edit
+                        // above the annotation moves it.
+                        try self.value(field.name);
+                        try self.node(field.ty);
+                        try self.value(field.is_optional);
+                        try self.value(field.is_unnamed);
+                        try self.value(field.default_value);
                         try self.anno(field.ty);
                         if (field.default_value) |default| try self.published.defaults.append(self.env.gpa, default);
                     }

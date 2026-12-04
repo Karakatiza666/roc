@@ -20,7 +20,6 @@ const lower = @import("lower.zig");
 const Allocator = std.mem.Allocator;
 const checked = check.CheckedModule;
 const const_store = check.ConstStore;
-const static_dispatch = check.StaticDispatchRegistry;
 const LirProgram = lir_core.Program;
 const TypeId = types.TypeId;
 const Program = lower.Program;
@@ -396,7 +395,7 @@ const TypeWalk = struct {
                         .source_decl = .some(declaration.nominal.source_decl),
                     },
                     .kind = if (nominal.is_opaque) .@"opaque" else .nominal,
-                    .builtin_owner = .of(builtinOwner(nominal.builtin)),
+                    .builtin_owner = .of(if (nominal.builtin) |builtin_nominal| checked.builtinNominalOwner(builtin_nominal) else null),
                     .args = try self.takeIds(frame),
                     .backing = .some(.{ .ty = backing, .use = if (nominal.is_opaque) .runtime_layout_only else .inspectable, .authority = .checked_public }),
                     .declared_order = declared_order,
@@ -448,50 +447,6 @@ const TypeWalk = struct {
 fn namedType(program: *Program, nominal: types.Nominal) const_store.NamedType {
     const view = program.module(nominal.decl.module);
     return .{ .module = view.key };
-}
-
-/// The builtin owner a stored builtin nominal dispatches through; `Try` has
-/// none, as every strategy's stored types agree.
-fn builtinOwner(builtin: ?checked.CheckedBuiltinNominal) ?static_dispatch.BuiltinOwner {
-    return switch (builtin orelse return null) {
-        .bool => .bool,
-        .str => .str,
-        .u8 => .u8,
-        .i8 => .i8,
-        .u16 => .u16,
-        .i16 => .i16,
-        .u32 => .u32,
-        .i32 => .i32,
-        .u64 => .u64,
-        .i64 => .i64,
-        .u128 => .u128,
-        .i128 => .i128,
-        .f32 => .f32,
-        .f64 => .f64,
-        .dec => .dec,
-        .u8x16 => .u8x16,
-        .i8x16 => .i8x16,
-        .u16x8 => .u16x8,
-        .i16x8 => .i16x8,
-        .u32x4 => .u32x4,
-        .i32x4 => .i32x4,
-        .u64x2 => .u64x2,
-        .i64x2 => .i64x2,
-        .list => .list,
-        .box => .box,
-        .dict => .dict,
-        .set => .set,
-        .parse_tag_union_spec => .parse_tag_union_spec,
-        .fields => .fields,
-        .field => .field,
-        .try_ => null,
-        .iter => .iter,
-        .stream => .stream,
-        .crypto_sha256_digest => .crypto_sha256_digest,
-        .crypto_sha256_hasher => .crypto_sha256_hasher,
-        .crypto_blake3_digest => .crypto_blake3_digest,
-        .crypto_blake3_hasher => .crypto_blake3_hasher,
-    };
 }
 
 /// Whether a value of `ty` holds a function value anywhere: in a component,
