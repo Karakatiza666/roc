@@ -31,7 +31,7 @@ fn inspect(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLi
     defer if (static_data) |*data| data.deinit();
     var strings = try eval.LirInterpreter.buildStaticStrings(std.testing.allocator, &result.store);
     defer strings.deinit();
-    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &result.store, &result.layouts, strings.view(), host.get_ops());
+    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &result.store, &result.layouts, strings.view(), host.get_ops(), .fall_back);
     defer interpreter.deinit();
     if (static_data) |*data| {
         data.install(&interpreter);

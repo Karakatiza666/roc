@@ -60,11 +60,11 @@ NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-call (constraint-fn-var 263)
-	(e-call (constraint-fn-var 262)
-		(e-call (constraint-fn-var 261)
-			(e-call (constraint-fn-var 260)
-				(e-call (constraint-fn-var 259)
+(e-call (constraint-fn-var 417)
+	(e-call (constraint-fn-var 416)
+		(e-call (constraint-fn-var 415)
+			(e-call (constraint-fn-var 414)
+				(e-call (constraint-fn-var 413)
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
@@ -98,13 +98,13 @@ NO CHANGE
 													(e-lambda
 														(args
 															(p-assign (ident "e")))
-														(e-dispatch-call (method "plus") (constraint-fn-var 257)
+														(e-dispatch-call (method "plus") (constraint-fn-var 411)
 															(receiver
-																(e-dispatch-call (method "plus") (constraint-fn-var 255)
+																(e-dispatch-call (method "plus") (constraint-fn-var 409)
 																	(receiver
-																		(e-dispatch-call (method "plus") (constraint-fn-var 253)
+																		(e-dispatch-call (method "plus") (constraint-fn-var 407)
 																			(receiver
-																				(e-dispatch-call (method "plus") (constraint-fn-var 251)
+																				(e-dispatch-call (method "plus") (constraint-fn-var 405)
 																					(receiver
 																						(e-lookup-local
 																							(p-assign (ident "a"))))

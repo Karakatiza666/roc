@@ -15,6 +15,7 @@
 //! runs before the dynamic frame region is allocated and before the body.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const collections = @import("collections");
 const OptionalLocal = collections.OptionalId(LocalId);
 const base = @import("base");
@@ -81,8 +82,14 @@ const CallableEvalRead = union(enum) {
     use: ExprId,
     /// A dispatch to a method bound to the binding: the evidence node
     /// checking resolved the dispatch to, whose nested evidence and literal
-    /// edge instantiate the binding's scheme.
-    dispatch: static_dispatch.EvidenceNodeId,
+    /// edge instantiate the binding's scheme. `loop_body` is the body of a
+    /// `for` loop whose `iter` call this is: it keys the call's Code
+    /// instance table (design.md "Code Instance Tables").
+    dispatch: struct { node: static_dispatch.EvidenceNodeId, loop_body: ?ExprId = null },
+    /// A generated codec's call at a contract call edge. The requirements
+    /// are derived from the read's types, as for `types`. The Code instance
+    /// table is the edge's own.
+    contract: check.CodeOutput.CodeEdge,
     /// The binding's dictionary entry (`WorkerKey.callable_eval_entry`),
     /// whose type table holds the inputs of the binding's entry wrapper at
     /// the instance the dictionary names.
@@ -223,6 +230,14 @@ pub const Task = union(enum) {
     finish_tuple_access: ExprId,
     /// Pop a value of this type, report it through `dbg`, and push it back.
     finish_dbg: TypeId,
+    /// Pop the `Code.Bound` value of the call `expr`, which binds input
+    /// slots, and push it with `inputs` set to the slots' values
+    /// (`bindCodeInputs`).
+    bind_code_inputs: ExprId,
+    /// Pop the `Code.Bound` value of the generic bound call that `module`'s
+    /// root `root` binds, of type `ty`, and push it with `inputs` set to the
+    /// values of the slots its closing use recorded (`bindRootInputs`).
+    bind_root_inputs: struct { module: ModuleIndex, root: checked.ComptimeRootId, ty: TypeId },
     /// Restore stored constant `node` at `ty`. `root` is the compile-time
     /// root whose own value the node is, when the restore reads one: a read
     /// of a failed root's value then fails as that root did, reported once
@@ -401,6 +416,15 @@ const AliasScope = struct {
     /// in: its dictionaries are the context's (`frameDictionary`).
     declaration: ?*Declaration = null,
     saved_env: types.Env,
+    /// A literal chain frame's Code instance table, where its scheme has an
+    /// inventory (design.md "Bound Instance Roots").
+    instances: ?Builder.InstanceTable = null,
+    /// Set on a literal chain's frame of an exact procedure alias: the
+    /// instance table word of the use that entered the alias, which the
+    /// alias's forwarded lookup passes on where checking keyed no table of
+    /// its own there (design.md "Code Instance Tables"). The word is null
+    /// where the alias's target has no inventory.
+    alias_instances: ?struct { word: ?Word } = null,
 };
 
 /// The scheme alias scopes a body has entered (`Builder.alias_scopes`). An
@@ -559,8 +583,13 @@ const DeferredLiterals = union(enum) {
         view: *const types.ModuleView,
         env: types.Env,
     },
-    /// The thunks of `owner`'s literal requirements at the types `bound`.
-    thunks: struct { owner: WorkerId, bound: []const TypeId },
+    /// The thunks of `owner`'s literal requirements at the types `bound`,
+    /// whose innermost frames read the closing table `instances`. `edge` is
+    /// the edge of `owner`'s module that entered the frame, or null for the
+    /// frames of a literal thunk: a generic bound call's requirement reads
+    /// the root that edge holds for it, never a thunk (design.md "Bound
+    /// Instance Roots").
+    thunks: struct { owner: WorkerId, bound: []const TypeId, instances: ?lower.ClosingTable, edge: ?checked.LiteralEdge },
 };
 
 /// The declaration context of a call instance of template worker `worker`
@@ -633,7 +662,9 @@ const Declaration = struct {
         forwarded,
     };
 
-    const Words = struct { descs: []const Word, literals: []const Word };
+    /// The descriptors, the literal arguments, and the Code instance table
+    /// (empty or one word).
+    const Words = struct { descs: []const Word, literals: []const Word, instances: []const Word };
 };
 
 /// A generated codec constructor being composed: its family at the types
@@ -690,6 +721,9 @@ const AliasStep = struct {
     /// The alias's function type over `vars`, which relates them to a use
     /// checking recorded no instantiation for.
     fn_ty: ?checked.CheckedTypeId = null,
+    /// A local alias's forwarded lookup is a use in the body that holds
+    /// it, read under that body's instance table.
+    local: bool = false,
 };
 
 /// Where the literal arguments of the procedure an alias chain reaches come
@@ -722,6 +756,14 @@ const AliasChain = struct {
     /// the chain reaches is used at, which fills its row nodes
     /// (`Program.fillRowNodes`).
     call_fn: TypeId,
+    /// The Code instance table the use the chain serves passes the
+    /// procedure the chain reaches: checking resolves a use through exact
+    /// procedure aliases to that procedure (design.md "Code Instance
+    /// Tables").
+    instances: ?Word = null,
+    /// The identity of `instances` where it is a static closing table, which
+    /// the literal thunks of a `.derived` chain carry.
+    closing: ?lower.ClosingTable = null,
 };
 
 const StaticWordContext = struct {
@@ -768,6 +810,9 @@ pub const Builder = struct {
     /// callable producing a literal's converted value (design.md "Literal
     /// Arguments"). Each is read on first use (`materialize`).
     layout: Tables.InputLayout = .{},
+    /// The generic bound call a literal chain lowers as an ordinary call:
+    /// the root's own evaluation, not a read of its requirement.
+    bound_call_lowering: ?ExprId = null,
     /// The thunk composed for each `literal_argument` root this body reads.
     root_thunks: std.AutoHashMapUnmanaged(RootThunkKey, Word) = .empty,
     /// While lowering a destructuring scheme alias's declaration at a use
@@ -895,6 +940,9 @@ pub const Builder = struct {
     branch_count: u32 = 0,
     entry_hole: CFStmtId = undefined,
     hole: ?CFStmtId = null,
+    /// The value site this builder reads as the expression written there
+    /// while it evaluates the site for the input slot it is (`valueSiteNow`).
+    open_value_site: ?ExprId = null,
     join_points: std.ArrayList(LIR.JoinPoint) = .empty,
     /// What each join of this body carries, by join id.
     join_infos: std.ArrayList(JoinInfo) = .empty,
@@ -1071,7 +1119,7 @@ pub const Builder = struct {
                 .tuple => try pending.appendSlice(self.allocator, self.bodies().exprDataOf(expr, .tuple)),
                 .record => for (self.bodies().exprDataOf(expr, .record).fields) |field| try pending.append(self.allocator, self.bodies().recordField(field).value),
                 .nominal => try pending.append(self.allocator, self.bodies().exprDataOf(expr, .nominal).backing_expr),
-                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .call, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
+                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .call, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
             }
         }
     }
@@ -1168,8 +1216,10 @@ pub const Builder = struct {
         return self.program.worker(self.worker_id);
     }
 
-    pub fn bodies(self: *const Builder) *const checked.CheckedBodies {
-        return self.view.bodies();
+    pub fn bodies(self: *const Builder) checked.CheckedBodies {
+        const own = self.view.bodies();
+        if (self.open_value_site) |site| return own.openingValueSite(site);
+        return own.*;
     }
 
     /// The inline-expect mode the program's divergence data is read in.
@@ -1436,7 +1486,7 @@ pub const Builder = struct {
             .match_ => for (self.bodies().exprDataOf(construct, .match_).branches) |branch| {
                 if (!self.constructsTag(self.bodies().matchBranch(branch).value)) return false;
             },
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only an `if` or a `match` asks how its branches return
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only an `if` or a `match` asks how its branches return
         }
         const ty = try self.exprType(construct);
         if (!try self.closed(ty)) return false;
@@ -1452,9 +1502,9 @@ pub const Builder = struct {
             .block => current = self.bodies().exprDataOf(current, .block).final_expr,
             .nominal => return switch (self.bodies().exprDataKind(self.bodies().exprDataOf(current, .nominal).backing_expr)) {
                 .tag, .zero_argument_tag => true,
-                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => false,
+                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => false,
             },
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
         };
     }
 
@@ -1469,7 +1519,7 @@ pub const Builder = struct {
         if (destination == own) return null;
         switch (self.bodies().exprDataKind(expr)) {
             .block, .if_, .match_, .nominal, .dbg, .tag, .zero_argument_tag, .record, .empty_record, .tuple, .list, .empty_list, .numeral, .str_segment, .str, .interpolation, .lambda, .closure, .runtime_error, .crash, .return_ => return null,
-            .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .call, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .expect_err, .expect, .ellipsis, .anno_only, .break_, .for_, .hosted_lambda, .run_low_level => {},
+            .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .call, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .for_, .hosted_lambda, .run_low_level => {},
         }
         return try self.retagInto(own, destination);
     }
@@ -1990,8 +2040,9 @@ pub const Builder = struct {
     }
 
     /// Scope input `index` of this worker: in scope order, the descriptors
-    /// of its variables, its dictionaries, then its literal arguments. One
-    /// its creator's scope holds is read through its creator's table.
+    /// of its variables, its dictionaries, its literal arguments, then its
+    /// Code instance table. One its creator's scope holds is read through
+    /// its creator's table.
     pub fn inputWord(self: *Builder, index: usize) Allocator.Error!Word {
         return .{ .recipe = switch (self.layout.locate(@intCast(index))) {
             .input => |input| try self.recipes.intern(.{ .input = input }),
@@ -2027,6 +2078,14 @@ pub const Builder = struct {
         return words;
     }
 
+    /// The input word of this worker's Code instance table, or null where
+    /// it takes none.
+    pub fn instanceInputWord(self: *Builder) Allocator.Error!?Word {
+        const counts = self.scopeCounts();
+        if (counts.instances == 0) return null;
+        return try self.inputWord(counts.descs + counts.dicts + counts.literals);
+    }
+
     /// The input words of this worker's dictionaries from `start` on, then
     /// of its literal arguments from `literal_start` on.
     pub fn dictLiteralInputWords(self: *Builder, start: usize, literal_start: usize) Allocator.Error![]Word {
@@ -2047,7 +2106,7 @@ pub const Builder = struct {
         while (current != scope) : (levels += 1) {
             switch (self.program.worker(current).key) {
                 .lambda => |key| current = key.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a scope's table is read outside its chain of lambdas"),
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_instances, .code_description => invariant("a scope's table is read outside its chain of lambdas"),
             }
         }
         if (self.table_local == null) invariant("a worker without a type table read a scope's table");
@@ -2093,13 +2152,14 @@ pub const Builder = struct {
             const worker = chain.items[index];
             const worker_layout = self.program.inputLayout(worker);
             // A creator's scope is a part of each scope extending it: its
-            // variables lead, and its dictionaries and literal arguments
-            // trail.
+            // variables lead, and its dictionaries, literal arguments and
+            // Code instance table trail.
             const part = worker_layout.scopeCounts();
             const descs = scope[0..part.descs];
             const dicts = scope[counts.descs + counts.dicts - part.dicts ..][0..part.dicts];
-            const literals = scope[counts.descs + counts.dicts + counts.literals - part.literals ..];
-            const own = try std.mem.concat(arena, Word, &.{ descs[worker_layout.inherited.descs..], dicts[0..worker_layout.own.dicts], literals[0..worker_layout.own.literals] });
+            const literals = scope[counts.descs + counts.dicts + counts.literals - part.literals ..][0..part.literals];
+            const instances = scope[counts.total() - part.instances ..];
+            const own = try std.mem.concat(arena, Word, &.{ descs[worker_layout.inherited.descs..], dicts[0..worker_layout.own.dicts], literals[0..worker_layout.own.literals], instances[0..worker_layout.own.instances] });
             const inputs: []const Word = if (worker_layout.scope_table)
                 try self.lambdaInputs(worker, creator_table, own)
             else if (worker_layout.inherited.total() == 0)
@@ -2187,15 +2247,28 @@ pub const Builder = struct {
             word.* = .{ .recipe = id.*.? };
         };
         try self.override_words.put(self.allocator, ty, words);
-        for (overrides, reserved) |maybe, id| {
+        const methods_in_order = [_]lower.DescriptorMethod{ .is_eq, .to_hash, .to_inspect };
+        for (overrides, reserved, methods_in_order) |maybe, id, method| {
             const override = maybe orelse continue;
             switch (override) {
                 .procedure => |procedure| {
-                    const literal_count = self.program.worker(procedure.target).literal_params;
-                    const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count);
+                    // A slot that takes a Code instance table takes the
+                    // method's table at this type (Q17). A refused table
+                    // makes the slot crash where the method is called.
+                    const instances: ?Word = if (self.program.overrideTakesTable(procedure)) switch (try self.implicitInstanceWord(method, ty)) {
+                        .word => |word| word,
+                        .refused => {
+                            try self.recipes.set(id.?, try self.dictionaryRecipe(try self.program.crashDictionaryWorker(self.module, .refused_description), &.{}));
+                            continue;
+                        },
+                    } else null;
+                    const target_worker = self.program.worker(procedure.target).*;
+                    const literal_count = target_worker.literal_params;
+                    const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count + target_worker.instanceWords());
                     for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descWord(bound_ty);
                     for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfGraph(.{ .requirement = requirement }, .checked_error);
-                    for (hidden[procedure.bound.len + procedure.dicts.len ..], 0..) |*literal, index| literal.* = try self.derivedLiteralArg(procedure.target, procedure.bound, @intCast(index));
+                    for (hidden[procedure.bound.len + procedure.dicts.len ..][0..literal_count], 0..) |*literal, index| literal.* = try self.derivedLiteralArg(procedure.target, procedure.bound, @intCast(index));
+                    if (target_worker.instances != null) hidden[hidden.len - 1] = instances orelse invariant("a descriptor slot's target with an inventory takes no table");
                     try self.recipes.set(id.?, try self.dictionaryRecipe(procedure.entry, hidden));
                 },
                 // The local procedure's immortal callable is the override.
@@ -2259,7 +2332,7 @@ pub const Builder = struct {
             .static => return false,
             .recipe => |id| switch (self.recipes.get(self.recipes.resolve(id))) {
                 .input => |input| if (input != index) return false,
-                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return false,
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => return false,
             },
         };
         return true;
@@ -2295,7 +2368,7 @@ pub const Builder = struct {
             // This worker's own table is the hidden argument it holds.
             .scope_table => |levels| if (levels == 0) self.table_local orelse invariant("a worker without a type table read its own table") else try self.slotLocal(id),
             .inherited => try self.slotLocal(id),
-            .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => if (try self.readsInputs(id))
+            .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => if (try self.readsInputs(id))
                 try self.slotLocal(id)
             else
                 try self.staticWordLocal(try self.foldWord(id)),
@@ -2338,7 +2411,7 @@ pub const Builder = struct {
                 // its type is never instantiated at this worker's inputs, even
                 // where it mentions a variable its representation never stores.
                 .desc => |desc| if (desc.substitute_inputs and !self.program.store.isClosed(desc.ty)) break :walk true,
-                .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
+                .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => {},
             }
             operands.clearRetainingCapacity();
             try Tables.appendOperands(self.allocator, &operands, recipe);
@@ -2369,7 +2442,7 @@ pub const Builder = struct {
         const slot: u32 = @intCast(self.program.inputCount(self.worker_id) + self.slots.items.len);
         try self.slots.append(self.allocator, id);
         const local = try self.closedLocal(switch (self.recipes.get(id)) {
-            .callable => try self.erasedLayout(),
+            .callable, .instance_entry => try self.erasedLayout(),
             .desc, .args_desc, .table, .scope_table, .update_plan, .rest_desc, .adapt_plan, .names_block => .opaque_ptr,
             // A descriptor, or a dictionary's or literal argument's callable.
             .inherited => |index| if (index < self.layout.inherited.descs) .opaque_ptr else try self.erasedLayout(),
@@ -2477,7 +2550,7 @@ pub const Builder = struct {
         const table_word: u32 = switch (self.recipes.get(id)) {
             .input => |index| index,
             .scope_table => invariant("a descriptor demand named a scope table"),
-            .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => if (try self.readsInputs(id)) blk: {
+            .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => if (try self.readsInputs(id)) blk: {
                 const position = std.mem.findScalar(Tables.RecipeId, self.slots.items, id) orelse invariant("a demanded descriptor recipe has no slot of its worker's table");
                 break :blk self.program.inputCount(self.worker_id) + @as(u32, @intCast(position));
             } else return try self.program.static_descs.demandWord(try self.foldWord(id), op),
@@ -2506,9 +2579,14 @@ pub const Builder = struct {
             .crash_dictionary => |kind| return try self.lowerCrashDictionary(kind),
             .callable_eval_entry => |binding| return try self.lowerCallableEvalEntry(binding),
             .convert => |key| return try self.lowerConvertBody(key.from, key.to),
+            .code_value => |key| return try self.lowerCodeValueBody(key.ty, key.value),
             .literal_thunk => |key| return try self.lowerLiteralThunkBody(key),
             .root_slot => |key| return try self.lowerRootSlotThunkBody(key),
             .root_restore => |key| return try self.lowerRootRestoreBody(key),
+            .code_bound => |key| return try self.lowerCodeBoundBody(key),
+            .bound_call => |key| return try self.lowerBoundCallBody(key.call),
+            .code_instances => |key| return try self.lowerCodeInstancesBody(key),
+            .code_description => |key| return try self.lowerCodeDescriptionBody(key),
         };
         // Signature: explicit parameters, then the type table, which holds
         // the descriptors, dictionaries, and literal arguments.
@@ -2579,7 +2657,7 @@ pub const Builder = struct {
                             try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = message }, .checked_error = true } });
                         }
                     },
-                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .run_low_level => {
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .run_low_level => {
                         if (params.len != 0) invariant("a non-lambda template body has parameters");
                         self.locateProc(root_expr);
                         try self.tasks.append(self.allocator, .ret);
@@ -2588,6 +2666,9 @@ pub const Builder = struct {
                 }
             },
             .unimplemented => |unimplemented| {
+                // Invariant 1: lowering never reaches an intrinsic
+                // (`Program.templateWorker` asserts it at every use).
+                if (unimplemented.intrinsic) invariant("lowering reached an intrinsic's declaration");
                 self.region = unimplemented.region;
                 const message = try self.store.insertString(@import("../common.zig").unimplemented_declaration_crash);
                 try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = message } } });
@@ -2806,7 +2887,7 @@ pub const Builder = struct {
         const worker = self.currentWorker().*;
         const lambda = switch (self.bodies().exprDataKind(lambda_expr)) {
             .lambda => self.bodies().exprDataOf(lambda_expr, .lambda),
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a lambda worker's expression is not a lambda"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a lambda worker's expression is not a lambda"),
         };
         self.locateProc(lambda_expr);
         if (worker.direct) return try self.lowerDirectLambdaBody(lambda);
@@ -3456,10 +3537,12 @@ pub const Builder = struct {
                 const formal = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
                 const bound = try self.relateWorkerVariables(target, formal, fn_ty);
                 defer self.allocator.free(bound);
+                // A root's use is no closing use: its target has no inventory.
+                if (target_worker.instances != null) invariant("a root's target has a Code inventory");
                 const hidden = try self.allocator.alloc(Word, bound.len + target_worker.dictionary_params.len + target_worker.literal_params);
                 defer self.allocator.free(hidden);
                 for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
-                try self.derivedLiteralArgs(target, bound, hidden[bound.len + target_worker.dictionary_params.len ..]);
+                try self.derivedLiteralArgs(target, bound, hidden[bound.len + target_worker.dictionary_params.len ..], null);
                 if (target_worker.dictionary_params.len != 0) {
                     const span = request.root_evidence orelse invariant("a root whose target takes dictionaries has no root evidence");
                     const owner = self.program.moduleByKey(span.checked_module);
@@ -3480,7 +3563,7 @@ pub const Builder = struct {
                     if (owner.index != self.module) invariant("a root's evidence was recorded by another module");
                     break :blk owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
                 } else &.{};
-                const instance = try self.aliasUseInstance(alias, &.{}, evidence, fn_ty, .literal);
+                const instance = try self.aliasUseInstance(alias, &.{}, evidence, fn_ty, .literal, null);
                 defer self.allocator.free(instance.hidden);
                 for (params) |param| try self.pushValue(param);
                 try self.finishCall(alias.target, instance.hidden, instance.bound, worker.params, instance.ret, worker.ret);
@@ -3523,6 +3606,37 @@ pub const Builder = struct {
         self.hole = body_start;
         try self.tasks.append(self.allocator, .ret);
         try self.tasks.append(self.allocator, .{ .own_expr = expr });
+        try self.run();
+        try self.finishProc(entry, body_start, if (has_table) &table_arg else &.{}, ret_layout);
+    }
+
+    /// A generic bound call's worker (`WorkerKey.bound_call`): the call,
+    /// lowered as an ordinary call in the scope of its template and the
+    /// local scopes around it, whose inputs are the worker's flat table.
+    /// Its value is the translator's `Code.Bound` with no inputs.
+    pub fn lowerBoundCallBody(self: *Builder, call: ExprId) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        self.locateProc(call);
+        self.entry_hole = try self.newHole();
+        const entry = self.entry_hole;
+        const has_table = self.program.inputCount(self.worker_id) != 0;
+        var table_arg: [1]LocalId = undefined;
+        if (has_table) {
+            table_arg[0] = try self.closedLocal(.opaque_ptr);
+            try self.beginTable(table_arg[0]);
+        }
+        var ret_layout: layout.Idx = undefined;
+        if (try self.closed(worker.ret)) {
+            ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        } else {
+            ret_layout = try self.program.result.layouts.dynamicLayout();
+            self.result_local = try self.localOf(worker.ret, .result);
+        }
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        try self.tasks.append(self.allocator, .ret);
+        self.bound_call_lowering = call;
+        try self.tasks.append(self.allocator, .{ .own_expr = call });
         try self.run();
         try self.finishProc(entry, body_start, if (has_table) &table_arg else &.{}, ret_layout);
     }
@@ -3674,6 +3788,15 @@ pub const Builder = struct {
                 const literal = try self.store.insertString("dispatch on a value that can never exist");
                 try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal } } });
             },
+            .description_only_target => {
+                const literal = try self.store.insertString("a definition that exists only inside a function a translator describes was called at run time");
+                try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal } } });
+            },
+            // The crash a refused Code use is (`refusedUseWord`).
+            .refused_description => {
+                const literal = try self.store.insertString("runtime error");
+                try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal }, .checked_error = true } });
+            },
         }
     }
 
@@ -3688,7 +3811,8 @@ pub const Builder = struct {
     /// The erased entry of a method bound to a computed callable: it
     /// restores the binding's function value and calls it with its
     /// arguments (`WorkerKey.callable_eval_entry`). It captures its type
-    /// table, whose inputs are the binding's entry wrapper's.
+    /// table, whose inputs are the binding's entry wrapper's, the wrapper's
+    /// Code instance table last where it has an inventory.
     pub fn lowerCallableEvalEntry(self: *Builder, binding: lower.CallableEvalBinding) Allocator.Error!void {
         const worker = self.currentWorker().*;
         const has_table = self.program.inputCount(self.worker_id) != 0;
@@ -3913,6 +4037,8 @@ pub const Builder = struct {
                 try self.pushValue(if (crash.result) |result_ty| try self.localOf(result_ty, .frame) else try self.closedLocal(.zst));
             },
             .push_value => |local| try self.pushValue(local),
+            .bind_code_inputs => |expr| try self.bindCodeInputs(expr),
+            .bind_root_inputs => |key| try self.bindRootInputs(key.module, key.root, key.ty),
             .unreachable_value => |ty| try self.pushValue(try self.localOf(ty, .frame)),
             .unreachable_or_unit => try self.pushValue(try self.unitValue()),
             .segments_arg => |arg| {
@@ -3922,7 +4048,7 @@ pub const Builder = struct {
                 for (elems, 0..) |*elem, index| {
                     elem.* = switch (self.bodies().exprData(interpolation.segment(index))) {
                         .str_segment => |literal| try self.strLiteral(self.bodies().text(literal)),
-                        .numeral, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
+                        .numeral, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
                     };
                 }
                 const list = try self.localOf(arg.ty, .frame);
@@ -3942,7 +4068,7 @@ pub const Builder = struct {
                 const plan = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(call.plan)];
                 const iterator_ty = try self.convert(plan.iterator_ty);
                 const list = try self.buildList(try self.convert(plan.interpolationSite().seed_list_ty), values);
-                const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{list}, iterator_ty, false);
+                const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{list}, iterator_ty, false, null);
                 try self.pushValue(try self.emitErasedCall(call.assembler, call.assembler_ty, &.{iterator}, call.result));
             },
             .finish_str_from_parts => |call| {
@@ -3956,7 +4082,7 @@ pub const Builder = struct {
                     if (!self.bodies().isEmptyStrSegment(segment)) {
                         const text = switch (self.bodies().exprDataKind(segment)) {
                             .str_segment => self.bodies().text(self.bodies().exprDataOf(segment, .str_segment)),
-                            .numeral, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
+                            .numeral, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
                         };
                         try parts.append(self.allocator, try self.strLiteral(text));
                     }
@@ -4107,11 +4233,11 @@ pub const Builder = struct {
                         if (self.constantInstanceRequirement(callee)) |own| {
                             switch (eval.read) {
                                 .use => |use| return try self.readConstantInstance(callee, self.useEdge(use), eval.ty),
-                                .dispatch => |node| return try self.readConstantInstance(callee, .{ .node = node }, eval.ty),
+                                .dispatch => |dispatch| return try self.readConstantInstance(callee, .{ .node = dispatch.node }, eval.ty),
                                 // The instance is the wrapper's own literal
                                 // argument, which this entry's table holds.
                                 .entry => return try self.callInstanceThunk(try self.literalInputWord(own), eval.ty),
-                                .types => {},
+                                .types, .contract => {},
                             }
                             const site = self.program.worker(callee).literal_scopes[0][own].site;
                             const instance = try self.program.constantInstance(site, eval.ty) orelse
@@ -4124,11 +4250,16 @@ pub const Builder = struct {
                         defer self.allocator.free(bound);
                         if (eval.read == .entry) {
                             // The wrapper computes the value at the
-                            // instance this entry's table holds.
+                            // instance this entry's table holds, its Code
+                            // instance table included.
                             const arena_bound = try self.program.arena.allocator().dupe(TypeId, bound);
                             try self.finishCall(callee, try self.allInputWords(), arena_bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, arena_bound), eval.ty);
                             return;
                         }
+                        // A binding that computes a function at its own
+                        // variables: its wrapper takes the read's table
+                        // (design.md "Code Instance Tables").
+                        const instances = try self.callableEvalInstanceWord(callee, eval.read);
                         if (callee_worker.dictionary_params.len != 0) {
                             // The binding's type keeps a variable a
                             // requirement is on: the read supplies it, as it
@@ -4136,30 +4267,31 @@ pub const Builder = struct {
                             const table = self.view.view.static_dispatch_plans;
                             const arena_bound = try self.program.arena.allocator().dupe(TypeId, bound);
                             const instance = switch (eval.read) {
-                                .use => |use| try self.callInstanceBound(callee, arena_bound, table.siteEvidence(use) orelse
-                                    invariant("a read of a callable-eval binding whose entry wrapper takes requirements has no evidence"), .literal),
-                                .dispatch => |node_id| blk: {
-                                    const node = table.evidenceNode(node_id);
+                                .use => |use| try self.callInstanceFrom(callee, arena_bound, table.siteEvidence(use) orelse
+                                    invariant("a read of a callable-eval binding whose entry wrapper takes requirements has no evidence"), null, .literal, null, instances, null, null),
+                                .dispatch => |dispatch| blk: {
+                                    const node = table.evidenceNode(dispatch.node);
                                     break :blk switch (node.nested) {
-                                        .resolved => try self.callInstanceBound(callee, arena_bound, table.nestedEvidence(node), .{ .node = node_id }),
-                                        .from_callable => try self.typesDerivedInstance(callee, arena_bound),
+                                        .resolved => try self.callInstanceFrom(callee, arena_bound, table.nestedEvidence(node), null, .{ .node = dispatch.node }, null, instances, null, null),
+                                        .from_callable => try self.typesDerivedInstance(callee, arena_bound, instances),
                                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                                     };
                                 },
-                                .types => try self.typesDerivedInstance(callee, arena_bound),
+                                .types, .contract => try self.typesDerivedInstance(callee, arena_bound, instances),
                                 .entry => invariant("an entry's read of its binding returned before its requirements are derived"),
                             };
                             defer self.allocator.free(instance.hidden);
                             try self.finishCall(callee, instance.hidden, instance.bound, &.{}, instance.ret, eval.ty);
                             return;
                         }
-                        const hidden = try self.allocator.alloc(Word, bound.len + callee_worker.literal_params);
+                        const hidden = try self.allocator.alloc(Word, callee_worker.hiddenCount());
                         defer self.allocator.free(hidden);
                         for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
                         // A read of the binding's value has no edge of its
                         // own, so the wrapper's literal arguments derive
                         // from this use's types.
-                        try self.derivedLiteralArgs(callee, bound, hidden[bound.len..]);
+                        try self.derivedLiteralArgs(callee, bound, hidden[bound.len..][0..callee_worker.literal_params], null);
+                        try self.fillInstanceWord(callee, null, instances, hidden);
                         try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), eval.ty);
                     },
                     .discarded, .expect => invariant("a callable-eval binding's root holds a value, which no expect or discarded root does"),
@@ -4323,6 +4455,13 @@ pub const Builder = struct {
 
     // -- Expressions --
 
+    /// Whether `expr_id` is the expression of the root this body evaluates.
+    fn evaluatesOwnRoot(self: *Builder, expr_id: ExprId) bool {
+        const own = self.own_root orelse return false;
+        const entry = self.view.view.hoisted_constants.lookupByExpr(expr_id) orelse return false;
+        return entry.root == own;
+    }
+
     /// The stored value of the hoisted root `expr_id` is, when this body
     /// reads it instead of computing it: not the root this body computes,
     /// not a root whose evaluation failed (it runs in place), and not a
@@ -4358,7 +4497,7 @@ pub const Builder = struct {
         if (!self.view.view.compile_time_roots.isInlineLiteral(expr_id)) return null;
         switch (self.currentWorker().key) {
             .inline_literal => |key| if (key.expr == expr_id and key.module == self.module) return null,
-            .template, .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
+            .template, .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_instances, .code_description => {},
         }
         const ty = try self.exprType(expr_id);
         const layouts = &self.program.result.layouts;
@@ -4471,7 +4610,7 @@ pub const Builder = struct {
     fn lowerDivergentOperands(self: *Builder, expr_id: ExprId, expr: bodies_mod.Expr) Allocator.Error!bool {
         switch (expr.data) {
             .call, .structural_eq, .structural_hash, .run_low_level, .dispatch_call, .method_eq, .type_dispatch_call, .list, .tuple, .tag, .record => {},
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda => return false,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda => return false,
         }
         const mode = self.inlineExpectMode();
         if (!try self.bodies().exprDiverges(expr_id, mode)) return false;
@@ -4507,11 +4646,11 @@ pub const Builder = struct {
                         try operands.append(self.allocator, interpolation.first);
                         try operands.appendSlice(self.allocator, interpolation.parts);
                     },
-                    .generated_numeral, .generated_quote => {},
+                    .generated_numeral, .generated_quote, .bound_capture_default => {},
                     .literal_pattern_value, .literal_pattern_conversion => invariant("an expression's dispatch has a custom literal pattern operand"),
                 };
             },
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda => unreachable, // only a strict kind reaches here
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda => unreachable, // only a strict kind reaches here
         }
         const result: ?TypeId = if (try self.program.hasError(self.module, expr.ty)) null else try self.exprType(expr_id);
         if (for (operands.items, 0..) |operand, index| {
@@ -4553,6 +4692,26 @@ pub const Builder = struct {
                 _ = self.value_destinations.remove(expr_id);
                 try self.push(.{ .retag = .{ .from = own, .to = destination } });
             }
+        }
+        // A call that binds input slots is read, from its stored value or
+        // where it runs in place, with the slots' values as its `inputs`
+        // (design.md, the section on `Code` descriptions). The body that
+        // evaluates the call's own root gives the translator's result: the
+        // program adds the inputs where it reads that result.
+        // A refused binding is read as a crash, as a refused site is.
+        if (self.bodies().isCodeBoundCall(expr_id)) if (self.code().binding(expr_id)) |binding| switch (binding) {
+            .slots => if (!self.evaluatesOwnRoot(expr_id)) try self.push(.{ .bind_code_inputs = expr_id }),
+            .refused => return try self.pushRefused(expr_id),
+        };
+        // A refused closing use crashes in place, and its operands are not
+        // evaluated (design.md "Code Instance Tables").
+        if (try self.refusedUse(expr_id)) return try self.pushRefused(expr_id);
+        // A generic bound call reads its bound requirement, unless a literal
+        // chain lowers it as its root's own evaluation.
+        if ((try self.program.modules.codeInventories(self.view.index)).boundCallIndex(expr_id)) |call_index| {
+            if (self.bound_call_lowering != null and self.bound_call_lowering.? == expr_id) {
+                self.bound_call_lowering = null;
+            } else return try self.lowerInstanceBound(expr_id, call_index);
         }
         // An expression compile-time evaluation hoisted and stored is read
         // (design.md "Runtime Programs Read Stored Values").
@@ -4665,7 +4824,7 @@ pub const Builder = struct {
                         if (self.value_destinations.get(expr_id)) |into| try self.value_destinations.put(self.allocator, nominal.backing_expr, into);
                         try self.push(.{ .finish_tag_at = .{ .expr = nominal.backing_expr, .ty = try self.exprType(expr_id) } });
                     },
-                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {
                         // The operand is the nominal's own backing, which a
                         // padded declaration lays out differently from the
                         // operand's record row.
@@ -4781,6 +4940,7 @@ pub const Builder = struct {
                 try self.push(.{ .finish_expect_err = .{ .expr = expr_id, .value = try self.valueType(expect_err.expr) } });
                 try self.push(.{ .expr = expect_err.expr });
             },
+            .code_site => try self.lowerCodeSite(expr_id),
             .return_ => |ret| {
                 // The expression itself never produces a value; its successor
                 // is unreachable.
@@ -4845,7 +5005,7 @@ pub const Builder = struct {
                     return;
                 }
             },
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
         }
     }
 
@@ -4923,7 +5083,7 @@ pub const Builder = struct {
         };
         for (items) |item| switch (self.bodies().exprDataKind(item)) {
             .numeral => if (self.bodies().numeralPlan(@backingInt(item)) != null or self.bodies().literalConversionRoot(@backingInt(item)) != null) return null,
-            .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+            .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
         const exact_numeral = checked.exact_numeral;
         const target: exact_numeral.Target = switch (primitive) {
@@ -5242,7 +5402,21 @@ pub const Builder = struct {
         };
         if (index >= scope.literal_requirements.len) invariant("an edge named a literal argument its scope does not have");
         switch (deferred) {
-            .thunks => |thunks| return try self.composeDictionary(try self.program.literalThunkWorker(thunks.owner, thunks.bound, index), &.{}),
+            .thunks => |thunks| {
+                // A generic bound call binds its inputs at the root its
+                // edge holds; a thunk would evaluate the call again.
+                if (scope.literal_requirements[index].site.kind == .bound_call) {
+                    const edge = thunks.edge orelse invariant("a literal thunk's frame holds a generic bound call's requirement");
+                    return try self.edgeRootThunk(self.program.worker(thunks.owner).module, edge, index);
+                }
+                // A thunk keys only a static table. A table that reads this
+                // worker's inputs would be lost in the thunk.
+                if (std.debug.runtime_safety) if (scope.instances) |table| switch (table.word) {
+                    .static => {},
+                    .recipe => |recipe| if (try self.readsInputs(recipe)) invariant("a frame whose instance table reads runtime inputs made a literal thunk"),
+                };
+                return try self.composeDictionary(try self.program.literalThunkWorker(thunks.owner, thunks.bound, index, thunks.instances), &.{});
+            },
             .edge => |edge| {
                 const saved_module = self.module;
                 const saved_view = self.view;
@@ -5291,6 +5465,28 @@ pub const Builder = struct {
         for (args, out) |source, *word| word.* = try self.literalArg(source);
     }
 
+    /// The literal arguments that the app's edge for a platform requirement
+    /// whose solution was sealed (`ref`) gives: the app's roots, read in the
+    /// app (design.md "Literal Arguments").
+    fn fillRequirementLiteralArgs(self: *Builder, ref: checked.CheckedLiteralRequirementEdgeRef, out: []Word) Allocator.Error!void {
+        if (out.len == 0) return;
+        const app = self.program.moduleByKey(ref.checked_module);
+        const saved_module = self.module;
+        const saved_view = self.view;
+        defer {
+            self.module = saved_module;
+            self.view = saved_view;
+        }
+        self.module = app.index;
+        self.view = app;
+        const templates = app.view.checked_procedure_templates;
+        const found = templates.literalRequirementEdge(ref.requires_idx) orelse
+            invariant("a sealed platform requirement has no literal edge in its app");
+        const args = templates.literal_edge_args_pool.items()[found.args.start..][0..found.args.len];
+        if (args.len != out.len) invariant("a requirement's literal edge does not cover its binding's literal requirements");
+        for (args, out) |source, *word| word.* = try self.literalArg(source);
+    }
+
     /// The source name of a template worker's procedure, for diagnostics.
     pub fn workerName(self: *Builder, id: WorkerId) []const u8 {
         return switch (self.program.worker(id).key) {
@@ -5300,7 +5496,7 @@ pub const Builder = struct {
                 const export_name = view.nameStore().procBase(template.proc_base).export_name.get() orelse break :blk "a template";
                 break :blk view.nameStore().exportNameText(export_name);
             },
-            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| @tagName(kind),
+            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .code_value, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_bound, .bound_call, .code_instances, .code_description => |_, kind| @tagName(kind),
         };
     }
 
@@ -5331,19 +5527,43 @@ pub const Builder = struct {
         return thunk;
     }
 
+    /// The root thunk of the `literal_argument` root of module `module` that
+    /// the derived frame's edge `edge` holds for literal requirement `index`
+    /// of the frame's scheme.
+    fn edgeRootThunk(self: *Builder, module: ModuleIndex, edge: checked.LiteralEdge, index: u32) Allocator.Error!Word {
+        const saved_module = self.module;
+        const saved_view = self.view;
+        defer {
+            self.module = saved_module;
+            self.view = saved_view;
+        }
+        self.module = module;
+        self.view = self.program.module(module);
+        for (self.view.view.compile_time_roots.roots.items()) |root| {
+            const argument = root.literal_argument orelse continue;
+            if (argument.callee_requirement != index or !std.meta.eql(argument.edge, edge)) continue;
+            return try self.rootThunk(root.id);
+        }
+        invariant("a derived frame's edge holds no root for its generic bound call's requirement");
+    }
+
     /// `rootThunk`'s callable.
     fn composeRootThunk(self: *Builder, root: checked.ComptimeRootId) Allocator.Error!Word {
         const argument = self.view.view.compile_time_roots.root(root).literal_argument orelse invariant("a literal argument root records no literal argument");
+        // A bound requirement's argument takes the call's leaves.
+        if (argument.site.kind == .bound_call) return try self.composeDictionary(try self.program.codeBoundWorker(self.module, root), &.{});
         return try self.composeDictionary(try self.program.rootThunkEntry(self.module, root, try self.convert(argument.ty)), &.{});
     }
 
     /// The literal arguments of `worker` whose scheme takes `bound`, for an
     /// instantiation checking recorded no edge for: a thunk per literal requirement
     /// of each of its scopes, converting the literal at those types
-    /// (`WorkerKey.literal_thunk`), captured scopes' after its own.
-    pub fn derivedLiteralArgs(self: *Builder, worker_id: WorkerId, bound: []const TypeId, out: []Word) Allocator.Error!void {
+    /// (`WorkerKey.literal_thunk`), captured scopes' after its own. The
+    /// thunks of its own scope carry `instances`, the closing table the
+    /// call passes `worker_id`.
+    pub fn derivedLiteralArgs(self: *Builder, worker_id: WorkerId, bound: []const TypeId, out: []Word, instances: ?lower.ClosingTable) Allocator.Error!void {
         if (out.len == 0) return;
-        const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
+        const entries = try self.program.literalThunks(self.allocator, worker_id, bound, instances);
         defer self.allocator.free(entries);
         if (entries.len != out.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
         for (entries, out) |entry, *literal| literal.* = try self.composeDictionary(entry, &.{});
@@ -5352,7 +5572,7 @@ pub const Builder = struct {
     /// Literal argument `index` of `worker_id` whose scheme takes `bound`,
     /// derived as `derivedLiteralArgs` derives every one.
     fn derivedLiteralArg(self: *Builder, worker_id: WorkerId, bound: []const TypeId, index: u32) Allocator.Error!Word {
-        const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
+        const entries = try self.program.literalThunks(self.allocator, worker_id, bound, null);
         defer self.allocator.free(entries);
         if (index >= entries.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
         return try self.composeDictionary(entries[index], &.{});
@@ -5389,7 +5609,7 @@ pub const Builder = struct {
                 .input => |index| index,
                 // A literal argument of the creator's scope is read through
                 // its table, like any other word of it.
-                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return try self.materialize(word),
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => return try self.materialize(word),
             },
         };
         const table = self.table_local orelse invariant("a worker without a type table read a literal argument");
@@ -5430,7 +5650,12 @@ pub const Builder = struct {
             return try self.lowerLiteralConversion(node, .interpolation, plan, self.currentWorker().ret);
         }
         if (root.literalNode()) |literal| return switch (literal) {
-            .expr => |expr| try self.push(.{ .own_expr = expr }),
+            // A literal written as a whole value site converts at the
+            // value's type. Its node holds the `Code`.
+            .expr => |expr| if (self.view.bodies().isValueSite(expr))
+                try self.pushValue((try self.valueSiteNow(expr)).value)
+            else
+                try self.push(.{ .own_expr = expr }),
             .pattern => |pattern| try self.push(.{ .literal_pattern_conversion = pattern }),
         };
         if (root.evaluatedExpr()) |evaluated| return try self.push(.{ .own_expr = evaluated });
@@ -5498,6 +5723,12 @@ pub const Builder = struct {
             .pending, .unevaluated, .discarded => {},
             inline .fn_value, .expect, .runtime => |_, tag| invariantFmt("a literal argument root holding {s} reached lowering", .{@tagName(tag)}),
         }
+        // The root of a generic bound call at a closing use the description
+        // step refused has no table to bind its inputs: it crashes, as the
+        // use does (design.md "Bound Instance Roots").
+        if (argument.site.kind == .bound_call) if (try self.refusedEdge(check.CodeOutput.CodeEdge.ofLiteralEdge(self.codeUseEdge(self.view.view.compile_time_roots.root(root_id).source.literal_argument)))) {
+            return try self.push(.{ .runtime_error = worker.ret });
+        };
         try self.beginLiteralChain();
         const literal_requirements = try self.enterEdge(argument.edge);
         try self.lowerLiteralChain(literal_requirements, argument.callee_requirement, worker.ret);
@@ -5526,16 +5757,18 @@ pub const Builder = struct {
         };
         if (bound.len != target.scheme_vars.len) invariant("a literal thunk's types differ from its target's scheme");
         // The thunk runs in the frames of every scope of the target, the
-        // outermost entered first.
+        // outermost entered first. The innermost frame, the target's own,
+        // reads the table of the frame that made the thunk.
         try self.tasks.append(self.allocator, .ret);
         try self.beginLiteralChain();
         const owners = try self.scopeOwners(key.target);
         defer self.allocator.free(owners);
+        if (owners.len == 0 or owners[0] != key.target) invariant("a literal thunk's target is not the innermost owner of its scopes");
         var index = owners.len;
         while (index > 0) {
             index -= 1;
             const scope_owner = self.program.worker(owners[index]).*;
-            try self.enterDerivedFrame(owners[index], bound[0..scope_owner.scheme_vars.len]);
+            try self.enterDerivedFrame(owners[index], bound[0..scope_owner.scheme_vars.len], if (index == 0) key.instances else null, null);
         }
         if (target.literal_scopes.len == 0) invariant("a literal thunk's target has no scope");
         try self.lowerLiteralChain(target.literal_scopes[0], key.literal_requirement, worker.ret);
@@ -5614,6 +5847,10 @@ pub const Builder = struct {
                     // wrapper's at the instance (design.md "Polymorphic
                     // Constants").
                     if (literal_requirement.site.kind == .constant_instance) return try self.callConstantWrapper(literal_requirement.site.constantRoot(), index, result_ty);
+                    // A generic bound call's root is a call of the call's
+                    // worker at the holder's frame (design.md "Bound
+                    // Instance Roots").
+                    if (literal_requirement.site.kind == .bound_call) return try self.callBoundCallWorker(@fromBackingInt(node), index, result_ty);
                     // A custom literal pattern's literal converts at the
                     // pattern's type.
                     if (self.bodies().index().nodeKind(node) == .pattern) {
@@ -5624,14 +5861,16 @@ pub const Builder = struct {
                         };
                         return try self.lowerLiteralConversion(node, kind, conversion.plan orelse invariant("a literal literal_requirement's pattern literal has no conversion plan"), result_ty);
                     }
-                    return switch (self.bodies().exprDataKind(@fromBackingInt(node))) {
+                    // A literal written as a whole value site is still a
+                    // literal.
+                    return switch (self.bodies().exprDataKindOpeningValueSite(@fromBackingInt(node))) {
                         .numeral => try self.lowerLiteralConversion(node, .numeral, self.bodies().numeralPlan(node) orelse invariant("a literal literal_requirement's numeral has no conversion plan"), result_ty),
                         .str => try self.lowerLiteralConversion(node, .quote, self.bodies().quotePlan(node) orelse invariant("a literal literal_requirement's quote has no conversion plan"), result_ty),
                         .interpolation => try self.lowerLiteralConversion(node, .interpolation, self.bodies().dispatchPlan(node) orelse invariant("a literal literal_requirement's interpolation has no conversion plan"), result_ty),
-                        .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
+                        .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
                     };
                 },
-                .node, .use, .pattern_base, .requirement, .canonical => {
+                .node, .use, .pattern_base, .requirement, .canonical, .derivation_call, .implicit => {
                     literal_requirements = try self.enterEdge(literal_requirement.edge);
                     index = literal_requirement.callee_requirement;
                 },
@@ -5669,15 +5908,70 @@ pub const Builder = struct {
         }
         try self.program.fillRowNodes(callee, bound, captured);
         const dictionaries = callee_worker.dictionary_params.len;
-        const hidden = try self.allocator.alloc(Word, bound.len + dictionaries + callee_worker.literal_params);
+        // A constant whose value holds Code sites takes the Code instance
+        // table of its frame last (design.md "Code Instance Tables").
+        const tables: usize = @intFromBool(callee_worker.instances != null);
+        const hidden = try self.allocator.alloc(Word, bound.len + dictionaries + callee_worker.literal_params + tables);
         defer self.allocator.free(hidden);
         for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
         const frame: usize = self.alias_scopes.innermost.?;
         for (callee_worker.dictionary_params, hidden[bound.len..][0..dictionaries]) |param, *dictionary| dictionary.* = try self.frameDictionary(frame, param);
-        for (hidden[bound.len + dictionaries ..], 0..) |*literal, index| {
+        for (hidden[bound.len + dictionaries ..][0..callee_worker.literal_params], 0..) |*literal, index| {
             literal.* = if (index == own) try self.unreadLiteralArg() else try self.frameLiteral(frame, @intCast(index));
         }
+        if (tables != 0) hidden[hidden.len - 1] = (self.alias_scopes.items[frame].instances orelse invariant("a polymorphic constant with a Code inventory was entered with no instance table")).word;
         try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), result_ty);
+    }
+
+    /// Call the worker of generic bound call `call` of the innermost frame's
+    /// module (`WorkerKey.bound_call`), whose own literal requirement is
+    /// `own` of the innermost scope, for a value of `result_ty`. The
+    /// frames of the call's scopes, innermost last, give its table: each
+    /// variable's descriptor at the frame's type for it, each row node its
+    /// position in `result_ty` (else the plain node), each dictionary and
+    /// literal argument of each scope, and the innermost frame's Code
+    /// instance table. The call's own literal argument is never read.
+    fn callBoundCallWorker(self: *Builder, call: ExprId, own: u32, result_ty: TypeId) Allocator.Error!void {
+        const callee = try self.program.boundCallWorker(self.module, call);
+        const callee_worker = self.program.worker(callee).*;
+        const scopes = callee_worker.dict_scopes.len;
+        if (std.debug.runtime_safety) {
+            if (self.alias_scopes.items.len < scopes) invariant("a generic bound call's chain entered fewer frames than the call has scopes");
+            // The root's type can mark a closed row node of the wrapper's
+            // scope, which the holder's frame reads as the plain record or
+            // tag union. The two store their values the same way.
+            if (try self.program.withPlainRowNodes(self.worker_id, try self.exprType(call)) != try self.program.withPlainRowNodes(self.worker_id, result_ty)) invariant("a bound root's call has another type in its holder's frame than the root");
+        }
+        const bound = try self.program.arena.allocator().alloc(TypeId, callee_worker.scheme_vars.len);
+        for (callee_worker.scheme_vars, bound, 0..) |variable, *slot, position| {
+            const row_node = for (callee_worker.row_nodes) |node| {
+                if (node.index == position) break true;
+            } else false;
+            if (!row_node) slot.* = try self.convert(variable);
+        }
+        const captured = try self.allocator.alloc(lower.Related, callee_worker.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        if (callee_worker.row_nodes.len != 0) {
+            const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ callee_worker.ret, result_ty }}, callee_worker.scheme_vars.len, null, callee_worker.row_nodes, captured);
+            self.allocator.free(related);
+        }
+        try self.program.fillRowNodes(callee, bound, captured);
+        var hidden: std.ArrayList(Word) = .empty;
+        defer hidden.deinit(self.allocator);
+        for (bound) |ty| try hidden.append(self.allocator, try self.descWord(ty));
+        for (callee_worker.dict_scopes, 0..) |params, depth| {
+            for (params) |param| try hidden.append(self.allocator, try self.scopeDictionary(.{ .depth = @intCast(depth), .index = param }));
+        }
+        for (callee_worker.literal_scopes, 0..) |requirements, depth| {
+            for (0..requirements.len) |index| {
+                try hidden.append(self.allocator, if (depth == 0 and index == own) try self.unreadLiteralArg() else try self.scopeLiteral(.{ .depth = @intCast(depth), .index = @intCast(index) }));
+            }
+        }
+        const table = (try self.ownInstanceTable()) orelse invariant("a generic bound call's frame holds no Code instance table");
+        try hidden.append(self.allocator, table.word);
+        const words = try self.program.arena.allocator().dupe(Word, hidden.items);
+        try self.finishCall(callee, words, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), result_ty);
     }
 
     /// Enter the frame of the scheme the edge `edge` of this body's module
@@ -5703,20 +5997,34 @@ pub const Builder = struct {
                             .monomorphic, .alias, .derived_from_callable => invariant("a literal argument's edge to a callable binding has no callable"),
                         };
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                        return try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .value = callable });
+                        // The wrapper reads the table of the node's edge
+                        // (design.md "Code Instance Tables").
+                        const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, callee)) {
+                            .none => null,
+                            .word => |word| word,
+                            .refused => try self.refusedUseWord(),
+                        };
+                        return try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .value = callable }, instances);
                     },
                     .local_proc, .structural => invariant("a literal argument's edge instantiates no procedure template"),
                 };
                 const callee = try self.program.templateRefScope(procedure.template);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                // The target reads the table of the node's edge (design.md
+                // "Code Instance Tables").
+                const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, callee)) {
+                    .none => null,
+                    .word => |word| word,
+                    .refused => try self.refusedUseWord(),
+                };
                 return switch (node.instantiation) {
-                    .alias => try self.enterLiteralAliasTarget(node, callee),
+                    .alias => try self.enterLiteralAliasTarget(node, subst, callee, instances),
                     .monomorphic, .callable, .derived_from_callable => switch (node.nested) {
                         .resolved => try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, switch (node.instantiation) {
                             .callable, .derived_from_callable => |callable| .{ .function = callable },
                             .monomorphic => .none,
                             .alias => unreachable, // the enclosing switch entered the alias-chain branch
-                        }),
+                        }, instances),
                         .from_callable => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                     },
@@ -5734,8 +6042,39 @@ pub const Builder = struct {
                 const owned = try self.boundTypesAt(callee, &.{}, sealed_fn);
                 defer self.allocator.free(owned);
                 const bound = try self.program.arena.allocator().dupe(TypeId, owned);
-                try self.enterDerivedFrame(callee, bound);
                 const worker = self.program.worker(callee).*;
+                // The canonical instantiation's own table: the description
+                // step closed it at the canonical root's type (design.md
+                // "Polymorphic Constants").
+                const instances: ?lower.ClosingTable = if (worker.instances != null) .{
+                    .module = self.module,
+                    .use = self.code().edgeTable(.{ .canonical = template }) orelse invariant("a canonical instantiation of a constant with an inventory has no instance table"),
+                } else null;
+                try self.enterDerivedFrame(callee, bound, instances, edge);
+                return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
+            },
+            // The call the compiler makes of a descriptor method bound to a
+            // polymorphic callable binding at a closed owner type: the
+            // binding's entry wrapper returning the method's function at
+            // that type, with the edge's table (design.md "Code Instance
+            // Tables"). The frame derives its dictionaries and literal
+            // arguments from those types, as a canonical instantiation's
+            // frame does.
+            .implicit => |index| {
+                const implicit = self.view.view.checked_procedure_templates.literalImplicitEdge(index);
+                const binding = self.program.callableEvalBinding(implicit.binding);
+                const callee = try self.callableEvalWrapper(binding.module, binding.template);
+                const callable = try self.program.converter().convert(self.module, implicit.callable, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
+                const wrapper_fn = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = callable, .effectful = false } });
+                const owned = try self.boundTypesAt(callee, &.{}, wrapper_fn);
+                defer self.allocator.free(owned);
+                const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+                const worker = self.program.worker(callee).*;
+                const instances: ?lower.ClosingTable = if (worker.instances != null) .{
+                    .module = self.module,
+                    .use = self.code().edgeTable(.{ .implicit = index }) orelse invariant("an implicit edge to a binding with an inventory has no instance table"),
+                } else null;
+                try self.enterDerivedFrame(callee, bound, instances, edge);
                 return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
             },
             // The platform's invocation of the app procedure: its frame
@@ -5754,9 +6093,40 @@ pub const Builder = struct {
                 const owned = try self.boundTypesAt(callee, subst, call_fn);
                 defer self.allocator.free(owned);
                 const bound = try self.program.arena.allocator().dupe(TypeId, owned);
-                try self.enterDerivedFrame(callee, bound);
                 const worker = self.program.worker(callee).*;
+                // The requirement's closing use of the app binding passes its
+                // table (design.md "Code Instance Tables").
+                const instances: ?lower.ClosingTable = if (worker.instances != null) .{
+                    .module = self.module,
+                    .use = self.code().edgeTable(.{ .requirement = requirement.requires_idx }) orelse invariant("a requirement edge of a template with an inventory has no instance table"),
+                } else null;
+                try self.enterDerivedFrame(callee, bound, instances, edge);
                 return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
+            },
+            .derivation_call => |call| {
+                // A contract call at the types of the relation its contract
+                // derives (design.md "Literal Arguments").
+                const table = self.view.view.static_dispatch_plans;
+                const node = table.evidenceNode(call.node);
+                const procedure = switch (node.target.kind) {
+                    .procedure => |procedure| procedure,
+                    .local_proc, .structural, .callable_binding => invariant("a literal argument's edge instantiates no procedure template"),
+                };
+                const templates = self.view.view.checked_procedure_templates;
+                const at_relation = templates.literalDerivationEdge(call) orelse
+                    invariant("a literal argument's contract call edge is not recorded");
+                const subst = templates.literalDerivationSubst(at_relation);
+                const callee = try self.program.templateRefScope(procedure.template);
+                // The call's target takes the table of the same edge.
+                const instances = try self.contractCallInstanceWord(check.CodeOutput.CodeEdge.ofLiteralEdge(edge), callee);
+                return switch (node.instantiation) {
+                    .alias => try self.enterLiteralAliasTarget(node, subst, callee, instances),
+                    .monomorphic, .callable, .derived_from_callable => switch (node.nested) {
+                        .resolved => try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .function = at_relation.callable }, instances),
+                        .from_callable => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
+                        .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+                    },
+                };
             },
             .use, .pattern_base => {
                 const expr = edge.useExpr(self.view.view.compile_time_roots);
@@ -5786,10 +6156,15 @@ pub const Builder = struct {
                                 // A use of a callable binding instantiates
                                 // its entry wrapper's scheme, as a read of a
                                 // constant does.
-                                .callable_eval => |eval| return try self.enterSubstitutedWorkerFrame(try self.callableEvalWrapper(eval.module, eval.template), self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) }),
+                                .callable_eval => |eval| {
+                                    const wrapper = try self.callableEvalWrapper(eval.module, eval.template);
+                                    const instances = if (self.program.worker(wrapper).instances != null) try self.chainUseInstanceWord(expr) else null;
+                                    return try self.enterSubstitutedWorkerFrame(wrapper, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) }, instances);
+                                },
                             };
                             if (tag == .platform_required_proc) invariant("a platform requirement's use is no literal argument edge");
-                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .function = self.bodies().exprType(expr) });
+                            const instances = if (self.program.worker(callee).instances != null) try self.chainUseInstanceWord(expr) else null;
+                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .function = self.bodies().exprType(expr) }, instances);
                         },
                         // A use of a constant instantiates its entry
                         // procedure's scheme, as a read of its value does.
@@ -5801,7 +6176,8 @@ pub const Builder = struct {
                                 .reserved, .stored_const, .unimplemented => invariant("a literal argument's edge uses a constant with no entry procedure"),
                             };
                             const callee = try self.program.templateRefScope(eval.entry_template);
-                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) });
+                            const instances = if (self.program.worker(callee).instances != null) try self.chainUseInstanceWord(expr) else null;
+                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) }, instances);
                         },
                         .local_param, .local_value, .local_mutable_version, .pattern_binder, .platform_required_const, .platform_required_declaration, .platform_required_checked_error => invariant("a literal argument's edge uses no procedure"),
                     }
@@ -5818,7 +6194,10 @@ pub const Builder = struct {
 
     /// A literal frame borrows the checked substitution. It has no runtime
     /// arguments, result representation, or hidden descriptor table to build.
-    fn enterSubstitutedWorkerFrame(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge, callable: DeferredDictionaries.Callable) Allocator.Error![]const checked.LiteralRequirement {
+    /// A target with an inventory reads `instances`, the table the edge
+    /// passes it: the frame's Code sites read the use's table (design.md
+    /// "Bound Instance Roots").
+    fn enterSubstitutedWorkerFrame(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge, callable: DeferredDictionaries.Callable, instances: ?Word) Allocator.Error![]const checked.LiteralRequirement {
         const target = self.program.worker(callee).*;
         const arena = self.program.arena.allocator();
         const variables = target.scheme_vars[0 .. target.scheme_vars.len - target.row_nodes.len];
@@ -5844,17 +6223,25 @@ pub const Builder = struct {
             .deferred = deferred,
             .deferred_dicts = dictionaries,
             .saved_env = self.env,
+            .instances = if (target.instances) |inventory| .{
+                .word = instances orelse invariant("a literal chain frame of a template with an inventory has no instance table"),
+                .entries = try self.program.instanceEntryCount(inventory),
+            } else null,
         });
         return literal_requirements;
     }
 
     /// A dispatch through an exact alias retains every lexical evidence frame,
-    /// but substitutes none of the aliases' unrelated type arguments.
-    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId) Allocator.Error![]const checked.LiteralRequirement {
+    /// but substitutes none of the aliases' unrelated type arguments. The
+    /// edge instantiates the first alias's scope at `node_subst` and passes
+    /// `instances` (design.md "Code Instance Tables").
+    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, node_subst: []const checked.CheckedTypeId, callee: WorkerId, instances: ?Word) Allocator.Error![]const checked.LiteralRequirement {
         const table = self.view.view.static_dispatch_plans;
         var alias_step = self.aliasTargetFirstStep(node);
-        var subst: []const checked.CheckedTypeId = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+        var subst = node_subst;
         var evidence = table.aliasScopeEvidence(node);
+        const own_instances = try self.ownInstanceTable();
+        var carried = instances;
         while (true) {
             const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
             const context: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
@@ -5873,6 +6260,9 @@ pub const Builder = struct {
             const lookup = alias_step.lookup;
             subst = self.siteSubstitution(lookup);
             evidence = self.view.view.static_dispatch_plans.siteEvidence(lookup) orelse &.{};
+            // The table the forwarded lookup passes what it names, read in
+            // this alias's scope, as `aliasChainInstance` reads it.
+            carried = (try self.instanceWordForUse(lookup, if (alias_step.local) own_instances else null)) orelse carried;
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(lookup) orelse invariant("an alias's forwarded lookup has no resolved reference");
             const ref = self.view.view.resolved_value_refs.ref(ref_id);
             switch (ref) {
@@ -5884,7 +6274,7 @@ pub const Builder = struct {
                     .alias => |alias| alias_step = self.callableEvalAliasStep(alias.module, alias.template),
                     .worker => |target| {
                         if (target != callee) invariant("an alias's forwarded lookup reaches another target");
-                        return try self.enterSubstitutedWorkerFrame(callee, subst, evidence, .{ .use = lookup }, .{ .function = self.bodies().exprType(lookup) });
+                        return try self.enterSubstitutedWorkerFrame(callee, subst, evidence, .{ .use = lookup }, .{ .function = self.bodies().exprType(lookup) }, carried);
                     },
                     .callable_eval => invariant("an exact procedure alias reaches a computed callable"),
                 },
@@ -5897,12 +6287,33 @@ pub const Builder = struct {
     /// of this body's module instantiates it. Its literal requirements are
     /// those its forwarded lookup's scheme gives it.
     fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
+        const word = if (self.program.worker(alias.target).instances != null) try self.chainUseInstanceWord(site) else null;
+        return try self.enterAliasFrameAt(alias, self.siteSubstitution(site), self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{}, self.useEdge(site), word);
+    }
+
+    /// The instance table word a use `use` in the innermost frame of a
+    /// literal chain passes a template with an inventory: the use's own
+    /// (a closing use, or a forward use of the frame's table), else, in the
+    /// frame of an exact procedure alias, the word of the use that entered
+    /// the alias. This is the rule `aliasChainInstance` applies to a
+    /// forwarded lookup outside a chain.
+    fn chainUseInstanceWord(self: *Builder, use: ExprId) Allocator.Error!?Word {
+        if (try self.instanceWordForUse(use, try self.ownInstanceTable())) |word| return word;
+        const first = self.thunk_frames orelse return null;
+        if (self.alias_scopes.items.len <= first) return null;
+        const frame = self.alias_scopes.items[self.alias_scopes.items.len - 1].alias_instances orelse return null;
+        return frame.word;
+    }
+
+    /// `enterAliasFrame` for the edge `edge`, which fixes the alias scope's
+    /// variables to `subst`, fills its requirements from `evidence`, and
+    /// passes `instances` to the procedure the alias reaches.
+    fn enterAliasFrameAt(self: *Builder, alias: AliasCallee, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge, instances: ?Word) Allocator.Error![]const checked.LiteralRequirement {
         const alias_step = self.callableEvalAliasStep(alias.module, alias.template);
-        const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
+        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
         const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
         const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(edge);
         if (args.len != alias_step.literal_requirements.len) invariant("an alias's use has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.module = alias_step.module;
@@ -5916,6 +6327,7 @@ pub const Builder = struct {
             .deferred = deferred,
             .deferred_dicts = deferred_dicts,
             .saved_env = self.env,
+            .alias_instances = .{ .word = instances },
         });
         return alias_step.literal_requirements;
     }
@@ -5936,6 +6348,9 @@ pub const Builder = struct {
         const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
+        // A generalized local function is in the table of the template
+        // whose body holds it.
+        const instances = try self.ownInstanceTable();
         self.env = context.env;
         try self.alias_scopes.enter(self.allocator, .{
             .params = scheme.dictionaries,
@@ -5945,15 +6360,21 @@ pub const Builder = struct {
             .deferred = deferred,
             .deferred_dicts = deferred_dicts,
             .saved_env = self.env,
+            .instances = instances,
         });
         return scheme.literal_requirements;
     }
 
     /// Enter the own scope of `owner` (a worker of a literal thunk's target
     /// chain) at the types `bound`, its dictionaries and literal arguments
-    /// derived from those types.
-    fn enterDerivedFrame(self: *Builder, owner: WorkerId, bound: []const TypeId) Allocator.Error!void {
+    /// derived from those types, its Code sites reading the closing table
+    /// `instances`. The table is static, so the frame's thunks carry it.
+    fn enterDerivedFrame(self: *Builder, owner: WorkerId, bound: []const TypeId, closing: ?lower.ClosingTable, edge: ?checked.LiteralEdge) Allocator.Error!void {
         const worker = self.program.worker(owner).*;
+        const instances: ?InstanceTable = if (closing) |table| .{
+            .word = try self.closingUseWord(table.module, table.use),
+            .entries = try self.program.instanceEntryCount(worker.instances orelse invariant("a derived frame reads an instance table its owner has no inventory for")),
+        } else null;
         const requirements = self.ownScopeRequirements(owner, bound);
         self.module = worker.module;
         self.view = self.program.module(worker.module);
@@ -5965,9 +6386,10 @@ pub const Builder = struct {
             .requirements = requirements,
             .dicts = &.{},
             .literal_requirements = literal_requirements,
-            .deferred = .{ .thunks = .{ .owner = owner, .bound = bound } },
+            .deferred = .{ .thunks = .{ .owner = owner, .bound = bound, .instances = closing, .edge = edge } },
             .deferred_dicts = try self.deferredDictionaries(&.{}, requirements, params.len),
             .saved_env = self.env,
+            .instances = instances,
         });
     }
 
@@ -5996,6 +6418,1003 @@ pub const Builder = struct {
                 try self.pendingValueRead(self.module, root_id, try self.literalType(at)),
             inline .fn_value, .discarded, .expect, .runtime => |_, tag| invariantFmt("a literal conversion root holding {s} reached runtime lowering", .{@tagName(tag)}),
         }
+    }
+
+    /// Restore a `Code` site's description, which the description step of
+    /// compile-time evaluation wrote into this module's evaluation output
+    /// (`CodeOutput`), or crash where that step refused it. An instance
+    /// site (D1) has no description of its own: the closing use that
+    /// reached this body described it, and its entry of the instance table
+    /// in scope is the thunk restoring that description (design.md "Code
+    /// Instance Tables").
+    pub fn lowerCodeSite(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        const site_ty = try self.exprType(expr_id);
+        if ((try self.program.modules.codeInventories(self.view.index)).siteIndex(expr_id)) |index| {
+            const table = (try self.ownInstanceTable()) orelse invariant("an instance site was lowered with no instance table in scope");
+            const thunk = try self.materialize(try self.instanceTableEntry(table, index));
+            const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = site_ty, .effectful = false } });
+            return try self.pushValue(try self.emitErasedCall(thunk, fn_ty, &.{}, site_ty));
+        }
+        // The checker's site list says whether the node is a site or a
+        // `Code.prim`, `Code.type_id` or `Code.ty_of` call.
+        const site = self.bodies().env.codeReificationSiteForNode(can.ModuleEnv.nodeIdxFrom(expr_id));
+        // The lambda a template returns has no description: each call of
+        // the template is described instead. A template returning `Code`
+        // is description-only, so no lowering reaches its body (invariant
+        // 1, `Program.templateWorker`).
+        if (site) |record| if (record.kind == .template) invariant("lowering reached the lambda a template returning Code returns");
+        const is_site = site != null;
+        const value: ?checked.ConstNodeId = if (is_site) switch (self.code().site(expr_id)) {
+            .described => |described| described.value,
+            .refused => null,
+        } else switch (self.code().identity(expr_id)) {
+            .value => |node| node,
+            .refused => null,
+        };
+        const node = value orelse return try self.pushRefused(expr_id);
+        try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = site_ty } });
+    }
+
+    /// This body's module's code descriptions.
+    fn code(self: *Builder) *const check.CodeOutput.CodeOutput {
+        return self.view.code();
+    }
+
+    /// Push the value of `expr_id` that the description step refused: a
+    /// crash that carries `checked_error`, since that step reported the
+    /// refusal (design.md "The Description Step").
+    fn pushRefused(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        const checked_ty = self.bodies().exprType(expr_id);
+        try self.push(.{ .runtime_error = if (try self.program.hasError(self.module, checked_ty)) null else try self.exprType(expr_id) });
+    }
+
+    /// Whether `expr_id` is a closing use the description step refused, or
+    /// a call whose callee is one. Such a use crashes in place of the
+    /// expression, and its operands are not evaluated.
+    ///
+    /// Only an edge the module scan recorded can have a closing table
+    /// (`CodeInventories.mayClose`), so only such an edge reads the code
+    /// output: a module whose code needs nothing from the description step
+    /// lowers with that step pending.
+    fn refusedUse(self: *Builder, expr_id: ExprId) Allocator.Error!bool {
+        if (try self.refusedEdge(check.CodeOutput.CodeEdge.ofLiteralEdge(self.codeUseEdge(expr_id)))) return true;
+        const data = self.bodies().exprData(expr_id);
+        if (data != .call) return false;
+        return try self.refusedEdge(.{ .use = data.call.func });
+    }
+
+    /// Whether the description step refused the closing table of `edge`.
+    fn refusedEdge(self: *Builder, edge: check.CodeOutput.CodeEdge) Allocator.Error!bool {
+        if (!(try self.program.modules.codeInventories(self.view.index)).mayClose(edge)) {
+            self.assertNoClosingTable(edge);
+            return false;
+        }
+        const closing = self.code().edgeTable(edge) orelse return false;
+        return closing == .refused;
+    }
+
+    /// In a debug build, with the code output complete: the description
+    /// step gave no table to `edge`, which the module scan did not record.
+    fn assertNoClosingTable(self: *Builder, edge: check.CodeOutput.CodeEdge) void {
+        if (builtin.mode != .debug) return;
+        const output = self.code();
+        if (output.state != .complete) return;
+        std.debug.assert(output.edgeTable(edge) == null); // the description step closes only edges the scan records
+    }
+
+    /// The edge that keys the Code instance table of the use `use`
+    /// (design.md "Code Instance Tables"): the node a static dispatch
+    /// targets directly, or the use itself.
+    fn codeUseEdge(self: *Builder, use: ExprId) checked.LiteralEdge {
+        return if (self.bodies().directDispatchNode(use)) |node| .{ .node = node } else .{ .use = use };
+    }
+
+    /// The crash in place of a refused closing use that is no expression
+    /// this body lowers (an alias's forwarded lookup, a loop's `iter`), and
+    /// the refused table's word, which no execution reads: the refused
+    /// crash word (`Program.instanceEntryWord`).
+    fn refusedUseWord(self: *Builder) Allocator.Error!Word {
+        const literal = try self.store.insertString("runtime error");
+        try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal }, .checked_error = true } });
+        return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{});
+    }
+
+    /// A Code instance table in scope: its word, and the entry count of the
+    /// inventory it serves.
+    pub const InstanceTable = struct { word: Word, entries: u32 };
+
+    /// The instance table this body's worker takes, or null.
+    pub fn ownInstanceTable(self: *Builder) Allocator.Error!?InstanceTable {
+        // In a literal chain, the table is the innermost entered frame's.
+        if (self.thunk_frames) |first| if (self.alias_scopes.items.len > first) return self.alias_scopes.items[self.alias_scopes.items.len - 1].instances;
+        const word = (try self.instanceInputWord()) orelse return null;
+        const inventory = self.servedInventory() orelse invariant("a body holds an instance table its worker has no inventory for");
+        return .{ .word = word, .entries = try self.program.instanceEntryCount(inventory) };
+    }
+
+    /// The inventory the table this body holds serves: its worker's, or a
+    /// method entry's target's (Q17).
+    fn servedInventory(self: *Builder) ?lower.InstanceInventory {
+        const worker = self.currentWorker();
+        if (worker.key == .method_entry) return self.program.worker(worker.key.method_entry).instances;
+        return worker.instances;
+    }
+
+    /// The scope the variables of the inventory this body's table serves
+    /// are read in: this body's, or a method entry's target's, whose
+    /// descriptors the entry holds in its target's order.
+    fn servedScope(self: *Builder) Allocator.Error!types.Env {
+        const worker = self.currentWorker();
+        if (worker.key != .method_entry) return self.env;
+        const target = self.program.worker(worker.key.method_entry).*;
+        const bound = try self.program.arena.allocator().alloc(TypeId, target.scheme_vars.len);
+        for (bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
+        return .{ .module = target.module, .vars = target.scheme_vars, .bound = bound };
+    }
+
+    /// The word of entry `index` of `table`: a description thunk or a
+    /// nested table, which the type table holds at each instantiation
+    /// (`Tables.Recipe.instance_entry`).
+    fn instanceTableEntry(self: *Builder, table: InstanceTable, index: u32) Allocator.Error!Word {
+        if (index >= table.entries) invariant("an instance table entry index is outside its inventory");
+        return .{ .recipe = try self.recipes.intern(.{ .instance_entry = .{ .table = table.word, .index = index } }) };
+    }
+
+    /// The instance table a use of a template in this body's module passes
+    /// the template: the table of a closing use, or, for a forward use, the
+    /// entry of `in_force` its index in the holder's inventory names. A
+    /// refused closing use crashes where it is reached. Null for any other
+    /// use.
+    fn instanceWordForUse(self: *Builder, use: ExprId, in_force: ?InstanceTable) Allocator.Error!?Word {
+        if (self.code().edgeTable(.{ .use = use })) |closing| return try self.closingUseWord(self.module, closing);
+        const index = (try self.program.modules.codeInventories(self.view.index)).forwardIndex(.{ .use = use }) orelse return null;
+        const table = in_force orelse invariant("a forward use was lowered with no instance table in force");
+        return try self.instanceTableEntry(table, index);
+    }
+
+    /// The table word of a closing use of `module_index`, or the crash in
+    /// place of a refused one.
+    fn closingUseWord(self: *Builder, module_index: ModuleIndex, closing: check.CodeOutput.Use) Allocator.Error!Word {
+        return switch (closing) {
+            .table => |table| try self.composeDictionary(try self.program.codeInstancesWorker(module_index, @backingInt(table)), &.{}),
+            .refused => try self.refusedUseWord(),
+        };
+    }
+
+    /// What a call the compiler makes of a descriptor method at `owner`
+    /// passes for its target's Code instance table (Q17), or the table's
+    /// refusal.
+    const ImplicitWord = union(enum) { word: Word, refused };
+
+    /// The table of descriptor method `method` at `owner` (Q17, design.md
+    /// "Code Instance Tables"). A closed owner takes the table this body's
+    /// module recorded for it. An owner at this body's variables takes the
+    /// `implicit` entry of the body's own table whose owner type, read in
+    /// the body's scope, is `owner`.
+    fn implicitInstanceWord(self: *Builder, method: lower.DescriptorMethod, owner: TypeId) Allocator.Error!ImplicitWord {
+        if (self.program.store.isClosed(owner)) {
+            const table = try self.program.implicitTable(self.module, method, owner);
+            if (table == check.CodeOutput.refused_table) return .refused;
+            return .{ .word = try self.closingUseWord(self.module, .{ .table = table }) };
+        }
+        const in_force = (try self.ownInstanceTable()) orelse
+            invariant("a body composes a descriptor method with an inventory at its variables with no instance table in force");
+        const served = self.servedInventory() orelse
+            invariant("a body holds an instance table its worker has no inventory for");
+        const scope = try self.servedScope();
+        if (served.module != scope.module) invariant("a body's inventory is another module's than its scope's");
+        const inventories = (try self.program.modules.codeInventories(served.module));
+        const inventory = inventories.inventoryOf(served.template) orelse
+            invariant("a worker's inventory names a template with no inventory");
+        for (inventories.inventoryEntries(inventory), 0..) |entry, index| {
+            if (entry.kind != .implicit) continue;
+            const implicit = inventories.implicits[entry.recipe];
+            if (implicit.method != method) continue;
+            if (try self.implicitTermType(scope, &inventories.terms, implicit.owner) != owner) continue;
+            return .{ .word = try self.instanceTableEntry(in_force, @intCast(index)) };
+        }
+        invariant("a body composes a descriptor method with an inventory at its variables at an owner type its inventory has no implicit entry for");
+    }
+
+    /// The table a dictionary of method worker `target` for a requirement
+    /// on `dispatcher` captures where no evidence edge selects the target, a
+    /// dictionary composed from a type alone (Q17): the table of the
+    /// descriptor method `target` is at the dispatcher, as the dispatcher's
+    /// descriptor slot takes it. Null where `target` takes no table.
+    fn dictionaryInstanceWord(self: *Builder, dispatcher: TypeId, target: WorkerId) Allocator.Error!?ImplicitWord {
+        if (!self.program.workerTakesTable(target)) return null;
+        // A type selects a method with an inventory only as a descriptor
+        // method: the description step refuses each other method a
+        // requirement reaches with no edge (Q14).
+        const method = (try self.program.descriptorMethodOf(dispatcher, target)) orelse
+            invariant("a dictionary selects a method with a Code inventory that is no descriptor method of its dispatcher");
+        return try self.implicitInstanceWord(method, dispatcher);
+    }
+
+    /// What a dictionary of method worker `target`, which evidence node
+    /// `node_id` of this body's module selects, captures for its Code
+    /// instance table (design.md "Code Instance Tables").
+    const EvidenceWord = union(enum) { none, word: Word, refused };
+
+    /// The table of the edge `node_id`: a closed edge's own table, or, for
+    /// an edge at this body's variables, the entry of the body's own table
+    /// its index in the holder's inventory names.
+    fn evidenceInstanceWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, target: WorkerId) Allocator.Error!EvidenceWord {
+        if (!self.program.workerTakesTable(target)) return .none;
+        if (self.code().edgeTable(.{ .node = node_id })) |closing| return switch (closing) {
+            .table => .{ .word = try self.closingUseWord(self.module, closing) },
+            .refused => .refused,
+        };
+        const index = (try self.program.modules.codeInventories(self.view.index)).forwardIndex(.{ .node = node_id }) orelse
+            invariant("evidence selects a method with a Code inventory at an edge the description step gave no table");
+        const table = (try self.ownInstanceTable()) orelse invariant("a forward evidence edge was lowered with no instance table in force");
+        return .{ .word = try self.instanceTableEntry(table, index) };
+    }
+
+    /// The table word a direct dispatch of `callee` at evidence node
+    /// `node_id` passes, or null where `callee` takes none: the table of
+    /// the node's edge (design.md "Code Instance Tables"), or, for a `for`
+    /// loop's `iter` call, the table of `use`, the loop's body.
+    fn dispatchInstanceWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, callee: WorkerId, use: ?ExprId) Allocator.Error!?Word {
+        if (use) |at| return try self.instanceWordForUse(at, try self.ownInstanceTable());
+        return switch (try self.evidenceInstanceWord(node_id, callee)) {
+            .none => null,
+            .word => |word| word,
+            .refused => try self.refusedUseWord(),
+        };
+    }
+
+    /// The Code instance table word that `read` passes the entry wrapper
+    /// `callee` of a computed callable, or null where the wrapper has no
+    /// inventory (design.md "Code Instance Tables").
+    fn callableEvalInstanceWord(self: *Builder, callee: WorkerId, read: CallableEvalRead) Allocator.Error!?Word {
+        if (self.program.worker(callee).instances == null) return null;
+        return switch (read) {
+            .use => |use| (try self.requirementWordOfUse(use)) orelse
+                (try self.instanceWordForUse(use, try self.ownInstanceTable())) orelse
+                invariant("a use of a computed callable with a Code inventory has no instance table"),
+            .dispatch => |dispatch| (try self.dispatchInstanceWord(dispatch.node, callee, dispatch.loop_body)) orelse
+                invariant("a dispatch to a computed callable with a Code inventory has no table"),
+            .contract => |edge| (try self.contractCallInstanceWord(edge, callee)) orelse
+                invariant("a contract call of a computed callable with a Code inventory has no table"),
+            .types => invariant("a read that no edge names reached a computed callable with a Code inventory"),
+            .entry => invariant("an entry's read passes its whole table"),
+        };
+    }
+
+    /// The type of term `term_index` of `terms`, read in `scope` with each
+    /// variable the term binds read as its binding.
+    fn implicitTermType(self: *Builder, scope: types.Env, terms: *const check.CodeAnalyses.TypeTerms, term_index: u32) Allocator.Error!TypeId {
+        const term = terms.terms[term_index];
+        const bindings = terms.termBindings(term);
+        if (bindings.len == 0) return try self.program.converter().convert(scope.module, term.ty, scope);
+        const vars = try self.allocator.alloc(checked.CheckedTypeId, scope.vars.len + bindings.len);
+        defer self.allocator.free(vars);
+        const bound = try self.allocator.alloc(TypeId, scope.vars.len + bindings.len);
+        defer self.allocator.free(bound);
+        @memcpy(vars[0..scope.vars.len], scope.vars);
+        @memcpy(bound[0..scope.vars.len], scope.bound);
+        for (bindings, vars[scope.vars.len..], bound[scope.vars.len..]) |binding, *variable, *ty| {
+            variable.* = binding.variable;
+            ty.* = try self.implicitTermType(scope, terms, binding.term);
+        }
+        return try self.program.converter().convert(scope.module, term.ty, .{ .module = scope.module, .vars = vars, .bound = bound });
+    }
+
+    /// Set the instance table word of a call of `callee` (the last word of
+    /// `hidden`) from the use `use` of this body, which a template with an
+    /// inventory always has.
+    fn fillInstanceWord(self: *Builder, callee: WorkerId, use: ?ExprId, given: ?Word, hidden: []Word) Allocator.Error!void {
+        if (self.program.worker(callee).instances == null) return;
+        if (given) |word| {
+            hidden[hidden.len - 1] = word;
+            return;
+        }
+        const at = use orelse invariant("a template with an inventory was reached by no use that passes an instance table");
+        hidden[hidden.len - 1] = (try self.instanceWordForUse(at, try self.ownInstanceTable())) orelse
+            invariant("a use of a template with an inventory has no instance table");
+    }
+
+    /// The body of a Code instance table's worker
+    /// (`WorkerKey.code_instances`): the tuple of its entries' callables.
+    pub fn lowerCodeInstancesBody(self: *Builder, key: @FieldType(lower.WorkerKey, "code_instances")) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        const start = try self.beginErasedWorker(&.{}, .none);
+        defer self.allocator.free(start.captures);
+        const ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        try self.tasks.append(self.allocator, .ret);
+        const output = self.program.module(key.module).code();
+        const table: check.CodeOutput.TableId = @fromBackingInt(key.table);
+        const count = (try self.program.servedInventory(key.module, key.table)).entries.len;
+        const callables = try self.allocator.alloc(LocalId, count);
+        defer self.allocator.free(callables);
+        // The tuple is the table's static identity's body; every Code site
+        // reads its entry from its type table instead (`instance_entry`).
+        for (callables, 0..) |*callable, index| {
+            const entry_worker = switch (output.entry(table, @intCast(index))) {
+                .node => try self.program.codeDescriptionWorker(key.module, key.table, @intCast(index)),
+                .forward => |forward| try self.program.codeInstancesWorker(key.module, @backingInt(forward)),
+                // A table with a refused entry refuses each use that would
+                // pass it, so no execution reads the entry.
+                .refused => try self.program.crashDictionaryWorker(key.module, .checked_error),
+            };
+            callable.* = try self.materialize(try self.composeDictionary(entry_worker, &.{}));
+        }
+        try self.pushValue(try self.buildStruct(worker.ret, callables));
+        try self.run();
+        try self.finishErasedProc(start.entry, body_start, &.{}, ret_layout, start.capture_ptr);
+    }
+
+    /// The body of a description thunk (`WorkerKey.code_description`): the
+    /// entry's node restored at the worker's result type.
+    pub fn lowerCodeDescriptionBody(self: *Builder, key: @FieldType(lower.WorkerKey, "code_description")) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        const start = try self.beginErasedWorker(&.{}, .none);
+        defer self.allocator.free(start.captures);
+        const ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        const node = switch (self.program.module(key.module).code().entry(@fromBackingInt(key.table), key.entry)) {
+            .node => |described| described.value,
+            .refused, .forward => invariant("a description thunk names a table entry that is no description"),
+        };
+        try self.tasks.append(self.allocator, .ret);
+        try self.push(.{ .restore = .{ .source = .{ .module = key.module }, .node = node, .ty = worker.ret } });
+        try self.run();
+        try self.finishErasedProc(start.entry, body_start, &.{}, ret_layout, start.capture_ptr);
+    }
+
+    // -- Captured run-time inputs (design.md, the section on `Code` descriptions) --
+    //
+    // A call whose result is a `Code.Bound` and that binds input slots is a
+    // compile-time root of its own. The program reads its value, and builds
+    // the `Code.Bound` again around its `value` with `inputs` set to one
+    // `Code.Value` per slot, in slot order. A slot is a binder of the body
+    // read through the path steps the description step recorded, and its
+    // `Code.Value` is built by the worker of its closed type
+    // (`WorkerKey.code_value`), which calls the worker of each component's
+    // type, so a recursive type reaches its own worker again.
+
+    /// A generic bound call read in its body: the call's bound requirement
+    /// in scope, called with the tuple of the call's leaf values (design.md
+    /// "Bound Instance Roots").
+    fn lowerInstanceBound(self: *Builder, expr: ExprId, call_index: u32) Allocator.Error!void {
+        const index = self.ownLiteralRequirementIndex(@backingInt(expr)) orelse invariant("a generic bound call has no bound requirement in its scope");
+        const callable = try self.scopeLiteral(.{ .depth = 0, .index = index });
+        const leaves = (try self.program.modules.codeInventories(self.view.index)).boundCallLeaves(call_index);
+        const values = try self.allocator.alloc(LocalId, leaves.len);
+        defer self.allocator.free(values);
+        const leaf_types = try self.allocator.alloc(TypeId, leaves.len);
+        defer self.allocator.free(leaf_types);
+        for (leaves, values, leaf_types) |leaf, *value, *leaf_ty| {
+            value.* = self.binders.get(leaf) orelse invariant("a generic bound call's leaf is not bound in its body");
+            leaf_ty.* = try self.patternType(leaf);
+        }
+        const store = &self.program.store;
+        const tuple_ty = try store.intern(.{ .tuple = leaf_types });
+        const tuple = try self.buildStruct(tuple_ty, values);
+        const call_ty = try self.exprType(expr);
+        const fn_ty = try store.intern(.{ .function = .{ .args = &.{tuple_ty}, .ret = call_ty, .effectful = false } });
+        try self.pushValue(try self.emitErasedCall(try self.materialize(callable), fn_ty, &.{tuple}, call_ty));
+    }
+
+    /// The body of a bound requirement's argument (`WorkerKey.code_bound`):
+    /// the root's edge chain entered as its wrapper enters it, the call's
+    /// leaves bound from the argument, the root's value (restored, read from
+    /// its slot while it is pending, or the call lowered there), and the
+    /// inputs of the root's closing use (design.md "Bound Instance Roots").
+    pub fn lowerCodeBoundBody(self: *Builder, key: @FieldType(lower.WorkerKey, "code_bound")) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        const start = try self.beginErasedWorker(&.{}, .none);
+        defer self.allocator.free(start.captures);
+        const record = try self.erasedParamLocal(worker.params);
+        const ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        const tuple = try self.erasedParamValue(record, worker.params, 0);
+        const leaf_types = switch (self.program.store.get(worker.params[0])) {
+            .tuple => |items| try self.allocator.dupe(TypeId, self.program.store.span(items)),
+            .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a bound requirement's argument is not a tuple"),
+        };
+        defer self.allocator.free(leaf_types);
+        const root = self.view.view.compile_time_roots.root(key.root);
+        const argument = root.literal_argument orelse invariant("a bound root records no literal argument");
+        try self.tasks.append(self.allocator, .ret);
+        try self.beginLiteralChain();
+        var requirements = try self.enterEdge(argument.edge);
+        var index = argument.callee_requirement;
+        while (true) {
+            if (index >= requirements.len) invariant("a bound root names a requirement its scheme does not have");
+            switch (requirements[index].edge) {
+                .literal => break,
+                .node, .use, .requirement, .canonical, .derivation_call, .implicit => {
+                    const edge = requirements[index].edge;
+                    index = requirements[index].callee_requirement;
+                    requirements = try self.enterEdge(edge);
+                },
+            }
+        }
+        const site = requirements[index].site;
+        if (site.kind != .bound_call or !site.module.eql(self.view.key)) invariant("a bound root's chain does not end at its call");
+        const call: ExprId = @fromBackingInt(site.node);
+        const inventories = (try self.program.modules.codeInventories(self.view.index));
+        const call_index = inventories.boundCallIndex(call) orelse invariant("a bound root's call is no generic bound call of its holder");
+        const leaves = inventories.boundCallLeaves(call_index);
+        if (leaves.len != leaf_types.len) invariant("a bound requirement's argument differs from its call's leaves");
+        for (leaves, leaf_types, 0..) |leaf, leaf_ty, position| {
+            try self.binders.put(self.allocator, leaf, try self.readField(worker.params[0], tuple, @intCast(position), leaf_ty));
+        }
+        try self.push(.{ .bind_root_inputs = .{ .module = key.module, .root = key.root, .ty = worker.ret } });
+        switch (root.payload) {
+            .const_node => |node| try self.push(.{ .restore = .{ .source = .{ .module = key.module }, .node = node, .ty = worker.ret, .root = key.root } }),
+            .pending, .unevaluated, .discarded => if (root.payload == .pending and !argument.validate_only and self.program.evaluatesRoot(key.module, key.root)) {
+                try self.pendingValueRead(key.module, key.root, worker.ret);
+            } else {
+                try self.callBoundCallWorker(call, index, worker.ret);
+            },
+            inline .fn_value, .expect, .runtime => |_, tag| invariantFmt("a bound root holding {s} reached lowering", .{@tagName(tag)}),
+        }
+        try self.run();
+        try self.finishErasedProc(start.entry, body_start, &.{record}, ret_layout, start.capture_ptr);
+    }
+
+    /// The `Code.Bound` value of `expr` rebuilt with the values of the
+    /// input slots it binds (`Task.bind_code_inputs`).
+    pub fn bindCodeInputs(self: *Builder, expr: ExprId) Allocator.Error!void {
+        const output = self.code();
+        const slots = switch (output.binding(expr) orelse invariant("a code binding task names a call that binds no input slots")) {
+            .slots => |slots| slots,
+            .refused => invariant("a code binding task names a refused binding, which lowers as a crash"),
+        };
+        try self.bindInputSlots(try self.exprType(expr), slots, output);
+    }
+
+    /// The `Code.Bound` value of the generic bound call that root `root` of
+    /// `module_index` binds, rebuilt with the values of the input slots its
+    /// closing use recorded (`Task.bind_root_inputs`, design.md "Bound
+    /// Instance Roots").
+    fn bindRootInputs(self: *Builder, module_index: ModuleIndex, root: checked.ComptimeRootId, bound_ty: TypeId) Allocator.Error!void {
+        const output = self.program.module(module_index).code();
+        const entry = output.rootBound(root) orelse invariant("a generic bound call's root has no bound entry");
+        try self.bindInputSlots(bound_ty, entry.slots, output);
+    }
+
+    /// Pop a `Code.Bound` value of `bound_ty` and push it with `inputs` set
+    /// to the values of `slots`, whose steps and shapes are in `output`'s
+    /// pools. `bound_ty` is `Code.Bound` or a nominal type whose backing,
+    /// through further nominals, is `Code.Bound` (R5): each layer has the
+    /// record's layout, so the value is read and built at the record.
+    fn bindInputSlots(self: *Builder, bound_ty: TypeId, slots: []const checked.CheckedCodeSlot, output: *const check.CodeOutput.CodeOutput) Allocator.Error!void {
+        const raw = self.popValue();
+        // A value no execution produces is not rebuilt.
+        if (self.hole == null) return try self.pushValue(raw);
+        const store = &self.program.store;
+        if (!store.isClosed(bound_ty)) invariant("a call that binds input slots has an open type");
+        const bound_nominal = switch (store.get(bound_ty)) {
+            .nominal => |nominal| nominal,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => invariant("a call that binds input slots did not return a type built on Code.Bound"),
+        };
+        if (!bound_nominal.has_backing) invariant("Code.Bound has no backing");
+        const backing = try self.structuralType(bound_ty);
+        const fields = switch (store.get(backing)) {
+            .record => |record| try self.allocator.dupe(types.Field, store.fieldSpan(record.fields)),
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("Code.Bound's backing is not a record"),
+        };
+        defer self.allocator.free(fields);
+        var inputs_index: ?usize = null;
+        var value_index: ?usize = null;
+        for (fields, 0..) |field, index| {
+            if (field.kind != .inline_slot) invariant("Code.Bound has a field that is not an inline slot");
+            const text = store.nameText(field.name);
+            if (std.mem.eql(u8, text, "inputs")) {
+                inputs_index = index;
+            } else if (std.mem.eql(u8, text, "value")) {
+                value_index = index;
+            } else invariant("Code.Bound has a field other than value and inputs");
+        }
+        const inputs_field = fields[inputs_index orelse invariant("Code.Bound has no field inputs")];
+        const value_field = fields[value_index orelse invariant("Code.Bound has no field value")];
+        const code_value_ty = switch (store.get(inputs_field.ty)) {
+            .list => |elem| elem,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("Code.Bound inputs is not a list"),
+        };
+        const value = try self.readField(backing, raw, @intCast(value_index.?), value_field.ty);
+        const values = try self.allocator.alloc(LocalId, slots.len);
+        defer self.allocator.free(values);
+        for (slots, values) |slot, *out| out.* = try self.boundSlotValue(slot, output, code_value_ty);
+        const inputs = try self.buildList(inputs_field.ty, values);
+        const components = try self.allocator.alloc(LocalId, fields.len);
+        defer self.allocator.free(components);
+        components[inputs_index.?] = inputs;
+        components[value_index.?] = value;
+        try self.pushValue(try self.buildStruct(backing, components));
+    }
+
+    /// The `Code.Value` of one input slot: its binder's value read through
+    /// its path steps, or a value site's value evaluated here, then built by
+    /// the worker of its type, or, for a slot whose type holds an opaque
+    /// type, the bytes its recorded encoder writes.
+    fn boundSlotValue(self: *Builder, slot: checked.CheckedCodeSlot, output: *const check.CodeOutput.CodeOutput, code_value_ty: TypeId) Allocator.Error!LocalId {
+        const store = &self.program.store;
+        if (slot.valueSite()) |site| {
+            const evaluated = try self.valueSiteNow(site);
+            if (!store.isClosed(evaluated.ty)) invariant("a value slot has an open type");
+            return try self.slotCodeValue(slot, output, evaluated.value, evaluated.ty, code_value_ty);
+        }
+        const leaf = slot.binder().?;
+        var ty = try self.patternType(leaf);
+        if (!store.isClosed(ty)) invariant("an input slot's binder has an open type");
+        var value = self.binders.get(leaf) orelse invariant("an input slot reads a binder the body has not bound");
+        const slot_steps = output.slotSteps(slot);
+        for (slot_steps) |path_step| switch (path_step.kind) {
+            .field => {
+                const text = self.view.nameStore().recordFieldLabelText(@fromBackingInt(path_step.value));
+                const record = switch (store.get(ty)) {
+                    .record => |record| record,
+                    .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("an input slot's field step read a value that is not a record"),
+                };
+                const record_fields = store.fieldSpan(record.fields);
+                const index = for (record_fields, 0..) |field, index| {
+                    if (std.mem.eql(u8, store.nameText(field.name), text)) break index;
+                } else invariant("an input slot read a field its record type does not have");
+                const field = record_fields[index];
+                // A path with an optional segment ends before it.
+                if (field.kind != .inline_slot) invariant("an input slot's path reads a field that is not an inline slot");
+                value = try self.readField(ty, value, @intCast(index), field.ty);
+                ty = field.ty;
+            },
+            .index => {
+                const items = switch (store.get(ty)) {
+                    .tuple => |items| try self.allocator.dupe(TypeId, store.span(items)),
+                    .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("an input slot's item step read a value that is not a tuple"),
+                };
+                defer self.allocator.free(items);
+                if (path_step.value >= items.len) invariant("an input slot read an item its tuple type does not have");
+                value = try self.readField(ty, value, path_step.value, items[path_step.value]);
+                ty = items[path_step.value];
+            },
+            // A nominal value shares its backing's representation.
+            .unwrap => switch (store.get(ty)) {
+                .nominal => |nominal| {
+                    if (!nominal.has_backing) invariant("an input slot unwrapped a nominal value with no backing");
+                    ty = try self.program.converter().backing(ty);
+                },
+                .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => invariant("an input slot unwrapped a value that is not nominal"),
+            },
+        };
+        return try self.slotCodeValue(slot, output, value, ty, code_value_ty);
+    }
+
+    /// The value of the value site `site` (R12), evaluated where the call
+    /// that binds it stands, with its type.
+    fn valueSiteNow(self: *Builder, site: ExprId) Allocator.Error!struct { value: LocalId, ty: TypeId } {
+        std.debug.assert(self.open_value_site == null);
+        self.open_value_site = site;
+        defer self.open_value_site = null;
+        const ty = try self.exprType(site);
+        const base_tasks = self.tasks.items.len;
+        try self.push(.{ .own_expr = site });
+        while (self.tasks.items.len > base_tasks) try self.step(self.tasks.pop().?);
+        return .{ .value = self.popValue(), .ty = ty };
+    }
+
+    /// The `Code.Value` of a slot's value `value` of type `ty`: built by
+    /// the worker of its type, or, for a slot whose type holds an opaque
+    /// type, the bytes its recorded encoder writes.
+    fn slotCodeValue(self: *Builder, slot: checked.CheckedCodeSlot, output: *const check.CodeOutput.CodeOutput, value: LocalId, ty: TypeId, code_value_ty: TypeId) Allocator.Error!LocalId {
+        const slot_shape = output.slotShape(slot);
+        if (slot.encoder.get()) |encoder| {
+            if (std.debug.runtime_safety) {
+                const shape = slot_shape;
+                if (shape.len != 1 or shape[0] != @backingInt(checked.CodeValueShape.encoded)) invariant("an input slot with an encoder was not recorded as encoded");
+            }
+            return try self.encodedSlotValue(encoder, value, ty, code_value_ty);
+        }
+        if (std.debug.runtime_safety) {
+            if (!try self.codeValueShapeMatches(ty, slot_shape)) invariant("an input slot's type differs from the shape of its slot type");
+        }
+        return try self.codeValueCall(value, ty, code_value_ty);
+    }
+
+    /// The value of dispatch `plan_id` at `result_ty`, lowered where the
+    /// caller stands rather than through the task stack.
+    fn lowerDispatchNow(self: *Builder, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId) Allocator.Error!LocalId {
+        const base_tasks = self.tasks.items.len;
+        try self.lowerDispatchAt(plan_id, result_ty);
+        while (self.tasks.items.len > base_tasks) try self.step(self.tasks.pop().?);
+        return self.popValue();
+    }
+
+    /// The `Code.Value` `Encoded(bytes)` of a slot value of type `ty` whose
+    /// type holds an opaque type: `T.encoder_for(fmt.default())`, built from
+    /// the encoder plan the checker keyed by the capture read `read` the
+    /// slot is, applied to the value and `[]`. Its error type is `[]`, which
+    /// no value has, so the result holds `Ok` of the bytes.
+    fn encodedSlotValue(self: *Builder, read: ExprId, value: LocalId, ty: TypeId, code_value_ty: TypeId) Allocator.Error!LocalId {
+        const store = &self.program.store;
+        const plan_id = self.view.view.static_dispatch_plans.boundCaptureEncoderPlan(read) orelse invariant("a bound capture read has no encoder plan");
+        const plan = self.dispatchPlan(plan_id);
+        const encoder_ty = switch (store.get(try self.dispatchCallable(plan.resolution, plan.callable_ty))) {
+            .function => |function| function.ret,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a bound capture's encoder_for is not a function"),
+        };
+        const function = switch (store.get(encoder_ty)) {
+            .function => |function| function,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a bound capture's encoder is not a function"),
+        };
+        const params = store.span(function.args);
+        if (params.len != 2) invariant("a bound capture's encoder does not take a value and its bytes");
+        if (params[0] != ty) invariant("a bound capture's encoder takes a type other than its slot's");
+        const bytes_ty = params[1];
+        const result_ty = function.ret;
+        const encode = try self.lowerDispatchNow(plan_id, encoder_ty);
+        const no_bytes = try self.buildList(bytes_ty, &.{});
+        const result = try self.emitErasedCall(encode, encoder_ty, &.{ value, no_bytes }, result_ty);
+        const bytes = try self.tagPayloadValue(result, result_ty, try store.internName("Ok"), 0);
+        return try self.buildTag(code_value_ty, try store.internName("Encoded"), &.{bytes.value});
+    }
+
+    /// A call of the worker that builds the `Code.Value` of `value`, of the
+    /// closed type `ty`.
+    fn codeValueCall(self: *Builder, value: LocalId, ty: TypeId, code_value_ty: TypeId) Allocator.Error!LocalId {
+        const worker = try self.program.codeValueWorker(self.module, ty, code_value_ty);
+        const target = try self.localOf(code_value_ty, .frame);
+        try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(worker).proc, .args = try self.store.addLocalSpan(&.{value}), .next = undefined } });
+        return target;
+    }
+
+    /// The `Code.Value` variant `text` of `code_value_ty` holding `payloads`.
+    fn codeValueVariant(self: *Builder, code_value_ty: TypeId, comptime text: []const u8, payloads: []const LocalId) Allocator.Error!LocalId {
+        return try self.buildTag(code_value_ty, try self.program.store.internName(text), payloads);
+    }
+
+    /// The type of payload `index` of the `Code.Value` variant `text`.
+    fn codeValuePayloadType(self: *Builder, code_value_ty: TypeId, comptime text: []const u8, index: usize) Allocator.Error!TypeId {
+        const value_union = try self.structuralType(code_value_ty);
+        const variant = try self.closedVariant(value_union, try self.program.store.internName(text));
+        return variant.payloads[index];
+    }
+
+    /// A `Code.Value` builder's body (`WorkerKey.code_value`): one layer of
+    /// the `Code.Value` of its parameter, each component's built by a call
+    /// of its type's worker.
+    pub fn lowerCodeValueBody(self: *Builder, ty: TypeId, code_value_ty: TypeId) Allocator.Error!void {
+        self.entry_hole = try self.newHole();
+        const entry = self.entry_hole;
+        const param = try self.localOf(ty, .param);
+        const ret_layout = try self.program.layouts.layoutOf(code_value_ty);
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        try self.codeValueLayer(param, ty, code_value_ty);
+        try self.finishProc(entry, body_start, &.{param}, ret_layout);
+    }
+
+    /// Return the `Code.Value` of `value`, of the closed type `ty`, built one
+    /// layer deep.
+    fn codeValueLayer(self: *Builder, value: LocalId, ty: TypeId, code_value_ty: TypeId) Allocator.Error!void {
+        const store = &self.program.store;
+        switch (store.get(ty)) {
+            .primitive => |primitive| {
+                const widened: ?struct { op: LIR.LowLevel, prim: types.Primitive } = switch (primitive) {
+                    .u8 => .{ .op = .u8_to_i128, .prim = .i128 },
+                    .i8 => .{ .op = .i8_to_i128, .prim = .i128 },
+                    .u16 => .{ .op = .u16_to_i128, .prim = .i128 },
+                    .i16 => .{ .op = .i16_to_i128, .prim = .i128 },
+                    .u32 => .{ .op = .u32_to_i128, .prim = .i128 },
+                    .i32 => .{ .op = .i32_to_i128, .prim = .i128 },
+                    .u64 => .{ .op = .u64_to_i128, .prim = .i128 },
+                    .i64 => .{ .op = .i64_to_i128, .prim = .i128 },
+                    .f32 => .{ .op = .f32_to_f64, .prim = .f64 },
+                    .bool, .str, .u128, .i128, .f64, .dec => null,
+                    .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => invariant("a slot type holds a vector, which the walk refuses"),
+                };
+                const payload = if (widened) |widen| blk: {
+                    const wide = try self.localOf(try store.primitive(widen.prim), .frame);
+                    try self.emitLowLevel(wide, widen.op, &.{value});
+                    break :blk wide;
+                } else value;
+                const built = switch (primitive) {
+                    .bool => try self.codeValueVariant(code_value_ty, "Bool", &.{payload}),
+                    .str => try self.codeValueVariant(code_value_ty, "Str", &.{payload}),
+                    .u128 => try self.codeValueVariant(code_value_ty, "U128", &.{payload}),
+                    .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .i128 => try self.codeValueVariant(code_value_ty, "Int", &.{payload}),
+                    .f32, .f64 => try self.codeValueVariant(code_value_ty, "Frac", &.{payload}),
+                    .dec => try self.codeValueVariant(code_value_ty, "Dec", &.{payload}),
+                    .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // `widened` refuses a vector
+                };
+                try self.emitTerminal(.{ .ret = .{ .value = built } });
+            },
+            .nominal => |nominal| {
+                // `Bool` is a nominal tag union, and its `Code.Value` is
+                // `Bool`, not `Wrap`.
+                if (nominal.builtin == .bool) {
+                    try self.emitTerminal(.{ .ret = .{ .value = try self.codeValueVariant(code_value_ty, "Bool", &.{value}) } });
+                    return;
+                }
+                if (nominal.is_opaque or !nominal.has_backing) invariant("a slot type holds an opaque type, which only an encoded slot holds");
+                // A nominal value shares its backing's representation.
+                const inner = try self.codeValueCall(value, try self.program.converter().backing(ty), code_value_ty);
+                try self.emitTerminal(.{ .ret = .{ .value = try self.codeValueVariant(code_value_ty, "Wrap", &.{inner}) } });
+            },
+            .empty_record => {
+                const list = try self.buildList(try self.codeValuePayloadType(code_value_ty, "Record", 0), &.{});
+                try self.emitTerminal(.{ .ret = .{ .value = try self.codeValueVariant(code_value_ty, "Record", &.{list}) } });
+            },
+            .record => |record| {
+                if (record.ext.get() != null) invariant("a slot type holds an open record, which the walk seals");
+                const fields = try self.allocator.dupe(types.Field, store.fieldSpan(record.fields));
+                defer self.allocator.free(fields);
+                const items = try self.allocator.alloc(LocalId, fields.len);
+                defer self.allocator.free(items);
+                for (fields, items, 0..) |field, *item, index| {
+                    const storage = try self.program.layouts.fieldStorage(field);
+                    const read = try self.readField(ty, value, @intCast(index), storage);
+                    item.* = switch (field.kind) {
+                        .inline_slot => try self.codeValueCall(read, field.ty, code_value_ty),
+                        .presence_slot => try self.optionalFieldCodeValue(read, storage, field.ty, code_value_ty),
+                        .variable_slot => invariant("a slot type holds a field whose kind is a variable"),
+                    };
+                }
+                const list = try self.buildList(try self.codeValuePayloadType(code_value_ty, "Record", 0), items);
+                try self.emitTerminal(.{ .ret = .{ .value = try self.codeValueVariant(code_value_ty, "Record", &.{list}) } });
+            },
+            .tuple => |span| {
+                const item_types = try self.allocator.dupe(TypeId, store.span(span));
+                defer self.allocator.free(item_types);
+                const items = try self.allocator.alloc(LocalId, item_types.len);
+                defer self.allocator.free(items);
+                for (item_types, items, 0..) |item_ty, *item, index| {
+                    item.* = try self.codeValueCall(try self.readField(ty, value, @intCast(index), item_ty), item_ty, code_value_ty);
+                }
+                const list = try self.buildList(try self.codeValuePayloadType(code_value_ty, "Tuple", 0), items);
+                try self.emitTerminal(.{ .ret = .{ .value = try self.codeValueVariant(code_value_ty, "Tuple", &.{list}) } });
+            },
+            .tag_union => |union_ty| {
+                if (union_ty.ext != null) invariant("a slot type holds an open tag union, which the walk seals");
+                const tags = try self.allocator.dupe(types.Tag, store.tagSpan(union_ty.tags));
+                defer self.allocator.free(tags);
+                // No value has the empty union.
+                if (tags.len == 0) return try self.emitTerminal(.runtime_error);
+                const committed = self.program.result.layouts.getLayout(try self.program.layouts.layoutOf(ty));
+                const arms = try self.allocator.alloc(CFStmtId, tags.len);
+                defer self.allocator.free(arms);
+                if (tags.len > 1) {
+                    if (committed.tag != .tag_union) invariant("a tag union of several variants has no discriminant storage");
+                    const discriminant = try self.closedLocal(.u32);
+                    try self.emitLinear(.{ .assign_ref = .{ .target = discriminant, .op = LIR.RefOp.discriminant(value), .next = undefined } });
+                    for (arms) |*arm| arm.* = try self.newHole();
+                    const branches = try self.allocator.alloc(LIR.CFSwitchBranch, tags.len - 1);
+                    defer self.allocator.free(branches);
+                    for (branches, 0..) |*branch, index| branch.* = .{ .value = @intCast(index), .body = arms[index] };
+                    try self.emitTerminal(.{ .switch_stmt = .{ .cond = discriminant, .branches = try self.store.addCFSwitchBranches(branches), .default_branch = arms[tags.len - 1] } });
+                } else {
+                    arms[0] = try self.currentHole();
+                }
+                const payload_list_ty = try self.codeValuePayloadType(code_value_ty, "Tag", 1);
+                for (tags, arms, 0..) |tag, arm, variant| {
+                    self.hole = arm;
+                    const payload_types = try self.allocator.dupe(TypeId, store.span(tag.payloads));
+                    defer self.allocator.free(payload_types);
+                    const payloads = try self.allocator.alloc(LocalId, payload_types.len);
+                    defer self.allocator.free(payloads);
+                    for (payloads, payload_types, 0..) |*slot, payload_ty, index| {
+                        const payload = if (committed.tag != .tag_union) blk: {
+                            // A union without storage has only zero-sized payloads.
+                            const payload_local = try self.localOf(payload_ty, .frame);
+                            if (self.store.getLocal(payload_local).layout_idx != .zst) invariant("a storage-free union has a payload with storage");
+                            try self.emitLinear(.{ .assign_struct = .{ .target = payload_local, .fields = LIR.LocalSpan.empty(), .next = undefined } });
+                            break :blk payload_local;
+                        } else try self.readTagPayload(value, ty, variant, payload_types, index);
+                        slot.* = try self.codeValueCall(payload, payload_ty, code_value_ty);
+                    }
+                    const name = try self.strLiteral(store.nameText(tag.name));
+                    const list = try self.buildList(payload_list_ty, payloads);
+                    try self.emitTerminal(.{ .ret = .{ .value = try self.codeValueVariant(code_value_ty, "Tag", &.{ name, list }) } });
+                }
+            },
+            .list => |elem_ty| {
+                // loop (index = 0, out = with_capacity(len))
+                //   if index == len then List(out)
+                //   else continue (index + 1, append_unsafe(out, value_of(get_unsafe(value, index))))
+                const out_ty = try self.codeValuePayloadType(code_value_ty, "List", 0);
+                const u64_ty = try store.primitive(.u64);
+                const len = try self.closedLocal(.u64);
+                try self.emitListLowLevel(len, .list_len, &.{value}, elem_ty, ty);
+                const initial = try self.localOf(out_ty, .frame);
+                try self.emitListLowLevel(initial, .list_with_capacity, &.{len}, code_value_ty, out_ty);
+                const zero = try self.intValue(0, u64_ty);
+                const head = self.freshJoin();
+                const index = try self.closedLocal(.u64);
+                const out = try self.localOf(out_ty, .frame);
+                const head_body = try self.declareJoin(head, &.{ index, out });
+                try self.emitLinear(.{ .set_local = .{ .target = index, .value = zero, .mode = .initialize_join_param, .next = undefined } });
+                try self.emitLinear(.{ .set_local = .{ .target = out, .value = initial, .mode = .initialize_join_param, .next = undefined } });
+                try self.emitTerminal(.{ .jump = .{ .target = head } });
+                self.store.shapes.loop = true;
+                self.hole = head_body;
+                const done = try self.closedLocal(.bool);
+                try self.emitLowLevel(done, .num_is_eq, &.{ index, len });
+                const branches = try self.emitBoolSwitch(done);
+                self.hole = branches.then;
+                try self.emitTerminal(.{ .ret = .{ .value = try self.codeValueVariant(code_value_ty, "List", &.{out}) } });
+                self.hole = branches.otherwise;
+                const item = try self.localOf(elem_ty, .frame);
+                try self.emitListLowLevel(item, .list_get_unsafe, &.{ value, index }, elem_ty, ty);
+                const item_value = try self.codeValueCall(item, elem_ty, code_value_ty);
+                const next_out = try self.localOf(out_ty, .frame);
+                try self.emitListLowLevel(next_out, .list_append_unsafe, &.{ out, item_value }, code_value_ty, out_ty);
+                const next_index = try self.closedLocal(.u64);
+                try self.emitLowLevel(next_index, .num_int_add_wrap, &.{ index, try self.intValue(1, u64_ty) });
+                try self.emitLinear(.{ .set_local = .{ .target = index, .value = next_index, .mode = .initialize_join_param, .next = undefined } });
+                try self.emitLinear(.{ .set_local = .{ .target = out, .value = next_out, .mode = .initialize_join_param, .next = undefined } });
+                try self.emitTerminal(.{ .jump = .{ .target = head } });
+            },
+            .box, .function, .variable => invariant("a slot type holds a shape no Code.Value expresses, which the walk refuses"),
+        }
+    }
+
+    /// The `Code.Value` of an optional field read as `slot`, its presence
+    /// slot of type `slot_ty`: `Absent` when the record does not hold the
+    /// field, and the value of `payload_ty` the slot holds when it does.
+    /// The field's presence is the slot's explicit tag, never its shape.
+    fn optionalFieldCodeValue(self: *Builder, slot: LocalId, slot_ty: TypeId, payload_ty: TypeId, code_value_ty: TypeId) Allocator.Error!LocalId {
+        const store = &self.program.store;
+        if (store.presence_payloads.get(slot_ty)) |held| {
+            if (held != payload_ty) invariant("an optional field's presence slot holds a type other than the field's value type");
+        } else invariant("an optional field's storage is no presence slot");
+        const present = try store.internName(types.present_label);
+        const result = try self.localOf(code_value_ty, .frame);
+        const join = self.freshJoin();
+        const after = try self.declareMergeJoin(join, result, null);
+        const missing_hole = try self.newHole();
+        try self.branchOnTag(slot, slot_ty, present, missing_hole);
+        const payload = try self.tagPayloadValue(slot, slot_ty, present, 0);
+        try self.emitJump(join, try self.codeValueCall(payload.value, payload_ty, code_value_ty));
+        self.hole = missing_hole;
+        try self.emitJump(join, try self.codeValueVariant(code_value_ty, "Absent", &.{}));
+        self.hole = after;
+        return result;
+    }
+
+    /// Whether `ty` has the shape `words` (`checked.CodeValueShape`) say,
+    /// which the walk wrote from the slot's type. Debug builds only.
+    fn codeValueShapeMatches(self: *Builder, ty: TypeId, words: []const u32) Allocator.Error!bool {
+        const store = &self.program.store;
+        const S = checked.CodeValueShape;
+        const names = self.view.nameStore();
+        // `opt_field` holds the value type of an optional field.
+        const Item = union(enum) { ty: TypeId, opt_field: TypeId, field: types.NameId, tag: types.Tag };
+        var pending: std.ArrayList(Item) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .ty = ty });
+        var at: usize = 0;
+        while (pending.pop()) |item| {
+            if (at >= words.len) return false;
+            const word = words[at];
+            at += 1;
+            const current = switch (item) {
+                .field => |name| {
+                    if (!std.mem.eql(u8, names.recordFieldLabelText(@fromBackingInt(word)), store.nameText(name))) return false;
+                    continue;
+                },
+                .tag => |tag| {
+                    if (!std.mem.eql(u8, names.tagLabelText(@fromBackingInt(word)), store.nameText(tag.name))) return false;
+                    if (at >= words.len or words[at] != tag.payloads.len) return false;
+                    at += 1;
+                    continue;
+                },
+                .opt_field => |payload_ty| {
+                    if (word != @backingInt(S.opt_field)) return false;
+                    try pending.append(self.allocator, .{ .ty = payload_ty });
+                    continue;
+                },
+                .ty => |current| current,
+            };
+            const shape = std.enums.fromInt(S, word) orelse return false;
+            const node = store.get(current);
+            switch (shape) {
+                .int => {
+                    if (at >= words.len) return false;
+                    const want = words[at];
+                    at += 1;
+                    const primitive = switch (node) {
+                        .primitive => |primitive| primitive,
+                        .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return false,
+                    };
+                    switch (primitive) {
+                        .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128 => {},
+                        .bool, .str, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+                    }
+                    if (@backingInt(primitive) - @backingInt(types.Primitive.u8) != want) return false;
+                },
+                .frac => {
+                    if (at >= words.len) return false;
+                    const want: types.Primitive = if (words[at] == 1) .f64 else .f32;
+                    at += 1;
+                    if (node != .primitive or node.primitive != want) return false;
+                },
+                .dec => if (node != .primitive or node.primitive != .dec) return false,
+                .bool_ => switch (node) {
+                    .primitive => |primitive| if (primitive != .bool) return false,
+                    .nominal => |nominal| if (nominal.builtin != .bool) return false,
+                    .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => return false,
+                },
+                .str => if (node != .primitive or node.primitive != .str) return false,
+                .list => switch (node) {
+                    .list => |elem| try pending.append(self.allocator, .{ .ty = elem }),
+                    .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => return false,
+                },
+                .wrap => switch (node) {
+                    .nominal => |nominal| {
+                        if (!nominal.has_backing) return false;
+                        try pending.append(self.allocator, .{ .ty = try self.program.converter().backing(current) });
+                    },
+                    .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => return false,
+                },
+                .recursive => if (node != .nominal) return false,
+                // An encoded slot's whole shape; its value comes from its encoder.
+                .encoded => return false,
+                // Only the field of a record that is optional has this shape.
+                .opt_field => return false,
+                .tuple => {
+                    const items = switch (node) {
+                        .tuple => |items| store.span(items),
+                        .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => return false,
+                    };
+                    if (at >= words.len or items.len != words[at]) return false;
+                    at += 1;
+                    var index = items.len;
+                    while (index > 0) {
+                        index -= 1;
+                        try pending.append(self.allocator, .{ .ty = items[index] });
+                    }
+                },
+                .record => {
+                    if (at >= words.len) return false;
+                    const fields: []const types.Field = switch (node) {
+                        .record => |record| store.fieldSpan(record.fields),
+                        .empty_record => &.{},
+                        .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return false,
+                    };
+                    if (fields.len != words[at]) return false;
+                    at += 1;
+                    var index = fields.len;
+                    while (index > 0) {
+                        index -= 1;
+                        const field = fields[index];
+                        try pending.append(self.allocator, switch (field.kind) {
+                            .inline_slot => .{ .ty = field.ty },
+                            .presence_slot => .{ .opt_field = field.ty },
+                            .variable_slot => return false,
+                        });
+                        try pending.append(self.allocator, .{ .field = field.name });
+                    }
+                },
+                .tag_union => {
+                    const tags = switch (node) {
+                        .tag_union => |union_ty| store.tagSpan(union_ty.tags),
+                        .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => return false,
+                    };
+                    if (at >= words.len or tags.len != words[at]) return false;
+                    at += 1;
+                    var index = tags.len;
+                    while (index > 0) {
+                        index -= 1;
+                        const tag = tags[index];
+                        const payloads = store.span(tag.payloads);
+                        var payload = payloads.len;
+                        while (payload > 0) {
+                            payload -= 1;
+                            try pending.append(self.allocator, .{ .ty = payloads[payload] });
+                        }
+                        try pending.append(self.allocator, .{ .tag = tag });
+                    }
+                },
+            }
+        }
+        return at == words.len;
     }
 
     pub fn lowerInterpolation(self: *Builder, expr_id: ExprId) Allocator.Error!void {
@@ -6268,15 +7687,17 @@ pub const Builder = struct {
         const related = try self.relateVariablesPartial(&.{.{ generic_fn, use_ty }}, outer_count + scheme.scheme_vars.len);
         defer self.allocator.free(related);
         const bound = try self.program.arena.allocator().alloc(TypeId, vars.len);
-        // A variable the use's type does not relate takes the use's checked
-        // instantiation of it, or, the checker having fixed none, seals as a
-        // variable no use relates.
+        // A variable takes the use's checked instantiation of it. Where the
+        // checker fixed none, it takes what the use's type relates it to, or
+        // seals as a variable no use relates. The relation can give a row
+        // variable only the residual of a row, which is wrong where the
+        // variable also stands alone in the scheme (design.md "Row Union
+        // Normalization").
         const subst = self.siteSubstitution(expr_id);
-        for (bound[0..scheme.scheme_vars.len], related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
-            if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
-                try self.convert(subst[index])
-            else
-                try self.program.converter().sealedScheme(self.module, variable);
+        for (bound[0..scheme.scheme_vars.len], related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
+            try self.convert(subst[index])
+        else
+            ty.get() orelse try self.program.converter().sealedScheme(self.module, variable);
         @memcpy(bound[scheme.scheme_vars.len..], self.env.bound);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
         const dicts = try self.program.arena.allocator().alloc(Word, scheme.dictionaries.len);
@@ -6410,7 +7831,7 @@ pub const Builder = struct {
         const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
             .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse return null;
         var scheme = try self.localScheme(scope_id);
@@ -6475,7 +7896,7 @@ pub const Builder = struct {
         } else {
             const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
             defer self.allocator.free(bound_all);
-            try self.derivedLiteralArgs(callee, bound_all, literals);
+            try self.derivedLiteralArgs(callee, bound_all, literals, null);
         }
         const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));
         // The procedure's type at this use, in this worker's variables.
@@ -6518,20 +7939,21 @@ pub const Builder = struct {
     }
 
     /// The types of a generalized-local scope's own variables at a use, from
-    /// what the use relates to them (`own_related`): where it relates
-    /// nothing, the use's checked substitution `subst` (read in `site`'s
-    /// view, when there is one), or the variable sealed. Caller frees.
+    /// the use's checked substitution `subst` (read in `site`'s view, when
+    /// there is one): where it fixes nothing, what the use relates to them
+    /// (`own_related`), or the variable sealed (design.md "Row Union
+    /// Normalization"). Caller frees.
     fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error![]TypeId {
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         errdefer self.allocator.free(own_types);
         const declaring_module = self.module;
         const declaring_view = self.view;
         for (own_types, own_related, scheme.scheme_vars, 0..) |*own_ty, ty, variable, index| {
-            own_ty.* = ty.get() orelse if (index < subst.len and (site orelse declaring_view).types().payloadTag(subst[index]) != .err) blk: {
+            own_ty.* = if (index < subst.len and (site orelse declaring_view).types().payloadTag(subst[index]) != .err) blk: {
                 self.enterSiteView(site);
                 defer self.leaveSiteView(declaring_module, declaring_view);
                 break :blk try self.convert(subst[index]);
-            } else try self.program.converter().sealedScheme(self.module, variable);
+            } else ty.get() orelse try self.program.converter().sealedScheme(self.module, variable);
         }
         try self.resolveOwnKinds(lambda_ty, scheme, own_types);
         return own_types;
@@ -6625,7 +8047,7 @@ pub const Builder = struct {
         while (!self.isTemplateWorker(chain, owner)) {
             switch (self.program.worker(chain).key) {
                 .lambda => |key| chain = key.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return try self.ownerDeclaration(innermost, owner),
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_instances, .code_description => return try self.ownerDeclaration(innermost, owner),
             }
         }
         return null;
@@ -6665,7 +8087,7 @@ pub const Builder = struct {
     fn isTemplateWorker(self: *Builder, id: WorkerId, template: TemplateKey) bool {
         return switch (self.program.worker(id).key) {
             .template => |key| key.module == template.module and key.template == template.template,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_instances, .code_description => false,
         };
     }
 
@@ -6759,13 +8181,13 @@ pub const Builder = struct {
                     const use_ty = if (self.bodies().rowCoercion(use)) |wide| try self.convert(wide) else try self.exprType(use);
                     switch (self.resolvedRef(resolved).ref) {
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
-                            .worker => |id| break .{ .callee = id, .instance = try self.callInstanceAt(id, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }), .param = requirement.forwarded.callee_param },
+                            .worker => |id| break .{ .callee = id, .instance = try self.callInstanceAt(id, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }, use), .param = requirement.forwarded.callee_param },
                             // The requirement reaches the procedure the
                             // alias chain forwards to through each alias's
                             // forwarded lookup.
                             .alias => |alias| break .{
                                 .callee = alias.target,
-                                .instance = try self.aliasUseInstance(alias, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
+                                .instance = try self.aliasUseInstance(alias, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }, use),
                                 .param = try self.aliasChainParam(self.callableEvalAliasStep(alias.module, alias.template), requirement.forwarded.callee_param),
                             },
                             .callable_eval => invariant("a forwarding edge's use names a computed callable, which has no scheme to hand a requirement on to"),
@@ -6778,7 +8200,7 @@ pub const Builder = struct {
                                 const target = try self.aliasChainTarget(first);
                                 break .{
                                     .callee = target,
-                                    .instance = try self.aliasStepUseInstance(first, target, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
+                                    .instance = try self.aliasStepUseInstance(first, target, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }, use),
                                     .param = try self.aliasChainParam(first, requirement.forwarded.callee_param),
                                 };
                             }
@@ -6795,12 +8217,19 @@ pub const Builder = struct {
                     const table = self.view.view.static_dispatch_plans;
                     const node = table.evidenceNode(node_id);
                     const callee = try self.methodTargetWorker(node.target);
+                    // The target reads the table of the node's edge (design.md
+                    // "Code Instance Tables").
+                    const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, callee)) {
+                        .none => null,
+                        .word => |word| word,
+                        .refused => try self.refusedUseWord(),
+                    };
                     switch (node.instantiation) {
                         // The edge instantiated the scope of the alias the
                         // method is bound to, whose chain reaches the target.
                         .alias => break .{
                             .callee = callee,
-                            .instance = try self.aliasTargetInstance(node, callee, .{ .node = node_id }),
+                            .instance = try self.aliasTargetInstanceWith(node, callee, .{ .node = node_id }, instances),
                             .param = try self.aliasChainParam(self.aliasTargetFirstStep(node), requirement.forwarded.callee_param),
                         },
                         .monomorphic, .callable, .derived_from_callable => {},
@@ -6810,7 +8239,7 @@ pub const Builder = struct {
                         .from_callable, .through_alias => invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
                     };
                     const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                    break .{ .callee = callee, .instance = try self.callInstanceAt(callee, subst, nested, try self.instantiationCallable(node.instantiation), .{ .node = node_id }), .param = requirement.forwarded.callee_param };
+                    break .{ .callee = callee, .instance = try self.callInstanceAtWith(callee, subst, nested, try self.instantiationCallable(node.instantiation), .{ .node = node_id }, instances), .param = requirement.forwarded.callee_param };
                 },
             }
         };
@@ -6837,7 +8266,8 @@ pub const Builder = struct {
             .bound = instance.bound,
             .words = .{
                 .descs = try arena.dupe(Word, instance.hidden[0..instance.bound.len]),
-                .literals = try arena.dupe(Word, instance.hidden[instance.bound.len + count ..]),
+                .literals = try arena.dupe(Word, instance.hidden[instance.bound.len + count ..][0..target.literal_params]),
+                .instances = try arena.dupe(Word, instance.hidden[instance.bound.len + count + target.literal_params ..]),
             },
             .dicts = dicts,
             .building = building,
@@ -6865,7 +8295,7 @@ pub const Builder = struct {
         const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
             .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse
             invariant("a local procedure that hands a captured requirement on has no scope of its own");
@@ -6991,7 +8421,7 @@ pub const Builder = struct {
         const lambda_expr = switch (closure_expr.data) {
             .lambda => local.expr,
             .closure => |closure| closure.lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const captures = try self.program.siteCaptures(self.module, local.expr);
         const context = declaration orelse {
@@ -7007,7 +8437,7 @@ pub const Builder = struct {
                         break try self.declaredLambdaWorker(scope_worker, lambda_expr, closure_expr.ty, captures)
                     else
                         invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
-                    .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
+                    .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_instances, .code_description => invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
                 }
             };
             const declaring = self.program.worker(scope_worker).*;
@@ -7035,8 +8465,8 @@ pub const Builder = struct {
         for (dicts, 0..) |*dict, slot| dict.* = try self.declarationDictionary(context, slot);
         const words = try self.declarationWords(context);
         // The declaring worker is a procedure template, whose table's inputs
-        // are its scope.
-        const table: ?Word = if (self.program.inputCount(context.worker) == 0) null else try self.tableWord(context.worker, try std.mem.concat(self.program.arena.allocator(), Word, &.{ words.descs, dicts, words.literals }));
+        // are its scope, its Code instance table last.
+        const table: ?Word = if (self.program.inputCount(context.worker) == 0) null else try self.tableWord(context.worker, try std.mem.concat(self.program.arena.allocator(), Word, &.{ words.descs, dicts, words.literals, words.instances }));
         return .{
             .declaring = context.worker,
             .worker = worker,
@@ -7173,7 +8603,7 @@ pub const Builder = struct {
         const declaration = if (local.is_alias) null else try self.localProcDeclaration(switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
             .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         });
         if (declaration == null) {
             // The entry chain reads only values the entry chain defines.
@@ -7231,7 +8661,7 @@ pub const Builder = struct {
         const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
             .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const scope = try self.localProcWorker(local, try self.localProcDeclaration(lambda_expr));
         const target = scope.worker;
@@ -7294,7 +8724,7 @@ pub const Builder = struct {
         const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
             .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const outer_count = self.env.vars.len;
         const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ scheme.scheme_vars, self.env.vars });
@@ -7309,15 +8739,15 @@ pub const Builder = struct {
         defer self.allocator.free(related);
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         defer self.allocator.free(own_types);
-        // A variable the call's type does not relate takes the call's
-        // checked instantiation of it, or, the checker having fixed none,
-        // seals as a variable no use relates.
+        // A variable takes the call's checked instantiation of it. Where the
+        // checker fixed none, it takes what the call's type relates it to,
+        // or seals as a variable no use relates (design.md "Row Union
+        // Normalization").
         const subst = self.siteSubstitution(call.func);
-        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
-            if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
-                try self.convert(subst[index])
-            else
-                try self.program.converter().sealedScheme(self.module, variable);
+        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
+            try self.convert(subst[index])
+        else
+            ty.get() orelse try self.program.converter().sealedScheme(self.module, variable);
         try self.resolveOwnKinds(lambda_ty, scheme, own_types);
         const bound = try self.allocator.alloc(TypeId, vars.len);
         defer self.allocator.free(bound);
@@ -7474,7 +8904,7 @@ pub const Builder = struct {
             };
             switch (self.recipes.get(self.recipes.resolve(named))) {
                 .input => |input| if (input != index) return false,
-                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return false,
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => return false,
             }
         }
         return true;
@@ -7510,11 +8940,11 @@ pub const Builder = struct {
             .worker => |worker_id| if (required) |requirement|
                 try self.requiredInstanceAt(worker_id, requirement, subst, use_ty, .literal)
             else
-                try self.callInstanceAt(worker_id, subst, evidence, use_ty, .{ .use = expr_id }),
+                try self.callInstanceAt(worker_id, subst, evidence, use_ty, .{ .use = expr_id }, expr_id),
             .alias => |alias| if (required) |requirement|
                 try self.requiredAliasInstance(alias, requirement, use_ty)
             else
-                try self.aliasUseInstance(alias, subst, evidence, use_ty, .{ .use = expr_id }),
+                try self.aliasUseInstance(alias, subst, evidence, use_ty, .{ .use = expr_id }, expr_id),
             .callable_eval => invariant("a computed callable has no instantiation"),
         };
     }
@@ -7622,8 +9052,17 @@ pub const Builder = struct {
     /// (`requiredInstanceAt`).
     pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, required: bool, ty: TypeId) Allocator.Error!void {
         const owner = self.program.moduleByKey(use.const_ref.artifact);
-        self.program.assertConstReadable(owner, use.const_ref);
         const template = owner.view.const_templates.get(use.const_ref);
+        // A read of a polymorphic constant reads an instance root, and the
+        // owner's importer-facing digest covers the stored value of each of
+        // those, exposed or not (`Digests.hashStoredValues`).
+        if (std.debug.runtime_safety) {
+            const reads_instance = switch (template.state) {
+                .eval_template => |eval| self.constantInstanceRequirement(try self.program.templateRefWorker(eval.entry_template)) != null,
+                .stored_const, .unimplemented, .reserved => false,
+            };
+            if (!reads_instance) self.program.assertConstReadable(owner, use.const_ref);
+        }
         if (rootOfConstRef(owner, use.const_ref)) |root_id| {
             const root = owner.view.compile_time_roots.root(root_id);
             if (root.boxy_value) |stored| return try self.pushStoredRestore(.{ .module = owner.index }, stored, ty, root_id);
@@ -7650,7 +9089,7 @@ pub const Builder = struct {
                 const read_ty = try self.exprType(expr_id);
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = read_ty, .effectful = false } });
                 const edge: checked.LiteralEdge = if (required) .literal else .{ .use = expr_id };
-                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, edge);
+                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, edge, expr_id);
                 defer self.allocator.free(instance.hidden);
                 try self.finishCall(wrapper, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
             },
@@ -7973,7 +9412,7 @@ pub const Builder = struct {
     pub fn templateEvidenceParams(self: *Builder, worker_id: WorkerId) []const static_dispatch.EvidenceParamRecord {
         const key = switch (self.program.worker(worker_id).key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("evidence parameters of a worker that is not a procedure template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .code_value, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_bound, .bound_call, .code_instances, .code_description => invariant("evidence parameters of a worker that is not a procedure template's"),
         };
         const view = self.program.module(key.module).view;
         const template = view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
@@ -8148,7 +9587,7 @@ pub const Builder = struct {
             .lookup_external => self.bodies().resolvedRef(call.func) orelse invariant("a call's external callee was unresolved"),
             .lookup_required => self.bodies().resolvedRef(call.func) orelse invariant("a call's platform requirement callee was unresolved"),
             .lookup_local => self.bodies().resolvedRef(call.func),
-            .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => null,
+            .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => null,
         };
         const callee: Callee = if (resolved) |id| switch (self.resolvedRef(id).ref) {
             inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| try self.procedureUseCallee(if (tag == .platform_required_proc) ref.procedure else ref),
@@ -8220,7 +9659,7 @@ pub const Builder = struct {
     /// takes what the call's function type relates it to, or, related to
     /// nothing, what a variable no use relates seals to.
     pub fn hiddenArgsAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error![]Word {
-        return (try self.callInstanceAt(callee, subst, evidence, call_fn, edge)).hidden;
+        return (try self.callInstanceAt(callee, subst, evidence, call_fn, edge, null)).hidden;
     }
 
     /// One instantiation of a direct call of a template worker: its hidden
@@ -8229,19 +9668,41 @@ pub const Builder = struct {
     pub const CallInstance = struct { hidden: []Word, bound: []const TypeId, ret: TypeId };
 
     /// `hiddenArgsAt` with the instantiation it computed.
-    pub fn callInstanceAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
+    pub fn callInstanceAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge, use: ?ExprId) Allocator.Error!CallInstance {
         const owned = try self.boundTypesAt(callee, subst, call_fn);
         defer self.allocator.free(owned);
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
-        return try self.callInstanceBound(callee, bound, evidence, edge);
+        return try self.callInstanceBound(callee, bound, evidence, edge, use);
+    }
+
+    /// `callInstanceAt` for a call no use names, whose target takes the
+    /// instance table word `instances`.
+    pub fn callInstanceAtWith(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge, instances: ?Word) Allocator.Error!CallInstance {
+        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        defer self.allocator.free(owned);
+        const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+        return try self.callInstanceFrom(callee, bound, evidence, null, edge, null, instances, null, null);
+    }
+
+    /// The instance table word a call of `callee` at contract call edge
+    /// `edge` of this body's module passes (design.md "Code Instance
+    /// Tables"), or null where `callee` takes no table. A contract call is
+    /// closed (`EdgeScan.record` in the reifier), so its table is the
+    /// edge's own; a refused one crashes where it is reached.
+    pub fn contractCallInstanceWord(self: *Builder, edge: check.CodeOutput.CodeEdge, callee: WorkerId) Allocator.Error!?Word {
+        if (!self.program.workerTakesTable(callee)) return null;
+        const closing = self.code().edgeTable(edge) orelse
+            invariant("a contract call selects a method with a Code inventory at an edge the description step gave no table");
+        return try self.closingUseWord(self.module, closing);
     }
 
     /// The call instance of `callee` whose scheme variables take `bound`
     /// (arena-owned), its dictionaries from `evidence` and its literal
     /// arguments from the checked edge `edge` of this body's module
-    /// (design.md "Literal Arguments").
-    pub fn callInstanceBound(self: *Builder, callee: WorkerId, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        return try self.callInstanceFrom(callee, bound, evidence, null, edge);
+    /// (design.md "Literal Arguments"), and its instance table from the use
+    /// `use` (design.md "Code Instance Tables").
+    pub fn callInstanceBound(self: *Builder, callee: WorkerId, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge, use: ?ExprId) Allocator.Error!CallInstance {
+        return try self.callInstanceFrom(callee, bound, evidence, null, edge, use, null, null, null);
     }
 
     /// The call instance of a use of platform requirement `required`, whose
@@ -8254,29 +9715,70 @@ pub const Builder = struct {
         const owned = try self.boundTypesAt(callee, subst, call_fn);
         defer self.allocator.free(owned);
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
-        const span = required.root_evidence orelse return try self.callInstanceFrom(callee, bound, &.{}, null, edge);
+        const closing = self.requirementClosingTable(required);
+        const instances = if (closing) |table| try self.closingUseWord(table.module, table.use) else null;
+        // The app's edge for the requirement gives the literal arguments
+        // where the requirement's solution was sealed (design.md "Literal
+        // Arguments").
+        const sealed = required.literal_edge.get();
+        const span = required.root_evidence orelse return try self.callInstanceFrom(callee, bound, &.{}, null, edge, null, instances, closing, sealed);
         const owner = self.program.moduleByKey(span.checked_module);
         const evidence = owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
-        return try self.callInstanceFrom(callee, bound, evidence, owner, edge);
+        return try self.callInstanceFrom(callee, bound, evidence, owner, edge, null, instances, closing, sealed);
+    }
+
+    /// The instance table word of `use` when it is a platform's use of a
+    /// function it requires, or null for any other use.
+    fn requirementWordOfUse(self: *Builder, use: ?ExprId) Allocator.Error!?Word {
+        const at = use orelse return null;
+        const id = self.bodies().resolvedRef(at) orelse return null;
+        return switch (self.resolvedRef(id).ref) {
+            .platform_required_proc => |required| try self.requirementInstanceWord(required),
+            .local_param, .local_value, .local_mutable_version, .pattern_binder, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .promoted_top_level_proc => null,
+        };
+    }
+
+    /// The instance table word of a platform requirement's closing use in
+    /// the app (design.md "Code Instance Tables"), or null where the app
+    /// binding has no inventory: every procedure requirement holds a ref,
+    /// and the app has a closing use only for one with an inventory.
+    fn requirementInstanceWord(self: *Builder, required: checked.PlatformRequiredProcedureResolvedRef) Allocator.Error!?Word {
+        const closing = self.requirementClosingTable(required) orelse return null;
+        return try self.closingUseWord(closing.module, closing.use);
+    }
+
+    /// The identity of the table `requirementInstanceWord` gives.
+    fn requirementClosingTable(self: *Builder, required: checked.PlatformRequiredProcedureResolvedRef) ?lower.ClosingTable {
+        const ref = required.instances.get() orelse return null;
+        const app = self.program.moduleByKey(ref.checked_module);
+        return .{ .module = app.index, .use = app.code().edgeTable(.{ .requirement = ref.requires_idx }) orelse return null };
     }
 
     /// `callInstanceBound` with evidence read from `evidence_owner`'s table
     /// when it is not this body's module's, resolved in that module at the
-    /// instance's bindings of the callee's scheme.
-    fn callInstanceFrom(self: *Builder, callee: WorkerId, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence, evidence_owner: ?*const types.ModuleView, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
+    /// instance's bindings of the callee's scheme. A target with an
+    /// inventory takes `instances`, else the table `use` passes it.
+    /// `closing` is the identity of `instances` where it is a static closing
+    /// table, which literal thunks the call derives carry. `sealed` is the
+    /// app's literal edge of a platform requirement whose solution was
+    /// sealed, which gives the literal arguments.
+    fn callInstanceFrom(self: *Builder, callee: WorkerId, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence, evidence_owner: ?*const types.ModuleView, edge: checked.LiteralEdge, use: ?ExprId, instances: ?Word, closing: ?lower.ClosingTable, sealed: ?checked.CheckedLiteralRequirementEdgeRef) Allocator.Error!CallInstance {
         const target = self.program.worker(callee).*;
-        const hidden = try self.allocator.alloc(Word, bound.len + target.dictionary_params.len + target.literal_params);
+        const hidden = try self.allocator.alloc(Word, target.hiddenCount());
         errdefer self.allocator.free(hidden);
         for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
-        const literals = hidden[bound.len + target.dictionary_params.len ..];
-        if (edge == .literal) {
-            // A call checking recorded no edge for (a platform requirement's
-            // call of the app's binding) derives its literal arguments from
-            // its instantiation, as it does its dictionaries.
-            try self.derivedLiteralArgs(callee, bound, literals);
+        const literals = hidden[bound.len + target.dictionary_params.len ..][0..target.literal_params];
+        if (sealed) |ref| {
+            try self.fillRequirementLiteralArgs(ref, literals);
+        } else if (edge == .literal) {
+            // A call checking recorded no edge for (a platform requirement
+            // whose solution was not sealed) derives its literal arguments
+            // from its instantiation, as it does its dictionaries.
+            try self.derivedLiteralArgs(callee, bound, literals, closing);
         } else {
             try self.fillLiteralArgs(callee, edge, literals);
         }
+        try self.fillInstanceWord(callee, use, instances, hidden);
         if (target.dictionary_params.len != 0) {
             const count = target.dictionary_params.len;
             const dicts = try self.allocator.alloc(?Word, count);
@@ -8288,7 +9790,7 @@ pub const Builder = struct {
             var declaration: Declaration = .{
                 .worker = callee,
                 .bound = bound,
-                .words = .{ .descs = hidden[0..bound.len], .literals = literals },
+                .words = .{ .descs = hidden[0..bound.len], .literals = literals, .instances = hidden[target.hiddenCount() - target.instanceWords() ..] },
                 .dicts = dicts,
                 .building = building,
                 .source = .{ .call = .{ .evidence = evidence, .context = self.templateParamContext(callee, bound), .owner = evidence_owner } },
@@ -8374,8 +9876,10 @@ pub const Builder = struct {
         const descs = try arena.alloc(Word, declaration.bound.len);
         for (declaration.bound, descs) |ty, *desc| desc.* = try self.descWord(ty);
         const literals = try arena.alloc(Word, self.program.worker(declaration.worker).literal_params);
-        for (literals, 0..) |*literal, index| literal.* = try self.scopeFrameLiteral(self.alias_scopes.get(frame.position), frame.position, @intCast(index));
-        declaration.words = .{ .descs = descs, .literals = literals };
+        const scope = self.alias_scopes.get(frame.position);
+        for (literals, 0..) |*literal, index| literal.* = try self.scopeFrameLiteral(scope, frame.position, @intCast(index));
+        const instances: []const Word = if (scope.instances) |table| try arena.dupe(Word, &.{table.word}) else &.{};
+        declaration.words = .{ .descs = descs, .literals = literals, .instances = instances };
         return declaration.words.?;
     }
 
@@ -8451,9 +9955,9 @@ pub const Builder = struct {
         if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
         const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
         errdefer self.allocator.free(bound);
-        // A row variable takes its open row's remainder of the call's row
-        // representative, whose layout the caller's values have (design.md
-        // "Row Joins").
+        // A row variable the checker fixed none for takes its open row's
+        // remainder of the call's row representative, whose layout the
+        // caller's values have (design.md "Row Joins").
         const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
         defer self.allocator.free(row_vars);
         @memset(row_vars, false);
@@ -8470,6 +9974,10 @@ pub const Builder = struct {
         if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirementsDefaulting(callee, related);
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
+            if (index < first_node and recorded and self.view.types().payloadTag(subst[index]) != .err) {
+                slot.* = try self.convert(subst[index]);
+                continue;
+            }
             if (row_vars[index] and ty != null) {
                 // The residual omits every tag the open row names, but the
                 // variable's checked instance can list one of them again: a
@@ -8486,10 +9994,6 @@ pub const Builder = struct {
             }
             if (index >= first_node) {
                 slot.* = try self.program.store.emptyRecord();
-                continue;
-            }
-            if (recorded and self.view.types().payloadTag(subst[index]) != .err) {
-                slot.* = try self.convert(subst[index]);
                 continue;
             }
             slot.* = ty orelse try self.program.converter().sealedScheme(target.module, target.scheme_vars[index]);
@@ -8543,8 +10047,10 @@ pub const Builder = struct {
 
     /// The function value of a method bound to a computed callable, at the
     /// callable type `fn_ty` a dispatch calls it at.
-    pub fn callableBindingMethodValue(self: *Builder, binding: static_dispatch.CallableBindingTarget, fn_ty: TypeId) Allocator.Error!LocalId {
-        return try self.callableEvalValueAt(self.program.callableEvalBinding(binding), fn_ty, .types);
+    /// `read` is what reads it, which gives the table its entry wrapper
+    /// takes where it has a Code inventory.
+    pub fn callableBindingMethodValue(self: *Builder, binding: static_dispatch.CallableBindingTarget, fn_ty: TypeId, read: CallableEvalRead) Allocator.Error!LocalId {
+        return try self.callableEvalValueAt(self.program.callableEvalBinding(binding), fn_ty, read);
     }
 
     /// The dictionary `evidence` denotes (design.md "Dictionaries").
@@ -8606,6 +10112,14 @@ pub const Builder = struct {
                 return try self.adaptDictionary(dictionary, own, expected);
             },
             .direct => |node_id| {
+                // A slot whose target is an intrinsic that only the described
+                // lambda uses holds a crash: no run-time code reads it
+                // (design.md, the section on definitions only a description
+                // reads). The resolution stays `direct` for the reifier,
+                // which reads the target.
+                if (evidence.description_only_target) {
+                    return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .description_only_target), &.{});
+                }
                 const node = table.evidenceNode(node_id);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
@@ -8615,17 +10129,24 @@ pub const Builder = struct {
                     // The entry restores the value when called, so the
                     // dictionary holds the entry at the instance of the
                     // binding's entry wrapper this edge names, adapted to
-                    // the callable type it is called at.
+                    // the callable type it is called at. Where the wrapper
+                    // has a Code inventory, the entry's table holds the
+                    // edge's Code instance table last.
                     const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
                     const entry = try self.program.callableEvalEntryWorker(self.module, binding);
                     const wrapper = self.program.callableEvalWrapperId(binding);
+                    const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, wrapper)) {
+                        .none => null,
+                        .word => |word| word,
+                        .refused => return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .refused_description), &.{}),
+                    };
                     const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                     const callable = try self.instantiationCallable(node.instantiation);
                     // The wrapper takes no arguments and returns the method.
                     const wrapper_fn: ?TypeId = if (callable) |method| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = method, .effectful = false } }) else null;
                     const hidden = switch (node.nested) {
-                        .resolved => try self.hiddenArgsAt(wrapper, subst, table.nestedEvidence(node), wrapper_fn, .{ .node = node_id }),
-                        .from_callable => try self.callableDerivedHidden(wrapper, subst, wrapper_fn),
+                        .resolved => (try self.callInstanceAtWith(wrapper, subst, table.nestedEvidence(node), wrapper_fn, .{ .node = node_id }, instances)).hidden,
+                        .from_callable => try self.callableDerivedHidden(wrapper, subst, wrapper_fn, instances),
                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                     };
                     defer self.allocator.free(hidden);
@@ -8637,6 +10158,11 @@ pub const Builder = struct {
                 }
                 const target = try self.methodTargetWorker(node.target);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, target)) {
+                    .none => null,
+                    .word => |word| word,
+                    .refused => return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .refused_description), &.{}),
+                };
                 switch (node.instantiation) {
                     // The target takes the instantiation its callable or its
                     // alias chain gives it, and its dictionary is adapted
@@ -8644,9 +10170,9 @@ pub const Builder = struct {
                     // consumer calls it at, as any other target's is.
                     .derived_from_callable, .alias => |callable| {
                         const instance = if (node.instantiation == .alias)
-                            try self.aliasTargetInstance(node, target, .{ .node = node_id })
+                            try self.aliasTargetInstanceWith(node, target, .{ .node = node_id }, instances)
                         else
-                            try self.callableDerivedInstance(target, &.{}, try self.convert(callable));
+                            try self.callableDerivedInstance(target, &.{}, try self.convert(callable), instances);
                         defer self.allocator.free(instance.hidden);
                         const dictionary = try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden);
                         const target_worker = self.program.worker(target).*;
@@ -8657,8 +10183,13 @@ pub const Builder = struct {
                 }
                 const callable = try self.instantiationCallable(node.instantiation);
                 const hidden = switch (node.nested) {
-                    .resolved => try self.hiddenArgsAt(target, subst, table.nestedEvidence(node), callable, .{ .node = node_id }),
-                    .from_callable => try self.callableDerivedHidden(target, subst, callable),
+                    .resolved => blk: {
+                        const owned = try self.boundTypesAt(target, subst, callable);
+                        defer self.allocator.free(owned);
+                        const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+                        break :blk (try self.callInstanceFrom(target, bound, table.nestedEvidence(node), null, .{ .node = node_id }, null, instances, null, null)).hidden;
+                    },
+                    .from_callable => try self.callableDerivedHidden(target, subst, callable, instances),
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };
                 defer self.allocator.free(hidden);
@@ -8708,7 +10239,7 @@ pub const Builder = struct {
         const target = self.program.worker(callee).*;
         const key = switch (target.key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker with dictionary parameters is not a template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .code_value, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_bound, .bound_call, .code_instances, .code_description => invariant("a worker with dictionary parameters is not a template's"),
         };
         const templates = self.program.module(key.module).view.checked_procedure_templates;
         return .{
@@ -8847,11 +10378,27 @@ pub const Builder = struct {
                 .shared => |head| try self.adaptTargetDictionary(targets[head].?, nodes[head].kind.target, node.requirement.?.callable),
                 .target => |target| blk: {
                     const worker = self.program.worker(target.target).*;
+                    // A descriptor method with an inventory takes its table
+                    // at the dispatcher (Q17). A static descriptor's own
+                    // slots take none (`Program.composedInBody`).
+                    const instances: ?Word = if (worker.instances == null) null else switch ((try self.dictionaryInstanceWord((node.requirement orelse
+                        invariant("a dictionary tree's root target takes a Code instance table")).dispatcher, target.target)).?) {
+                        .word => |word| word,
+                        .refused => {
+                            const crash = try self.dictionaryRecipe(try self.program.crashDictionaryWorker(self.module, .refused_description), &.{});
+                            if (heads[index].get()) |head| {
+                                try self.recipes.set(head, crash);
+                                break :blk .{ .recipe = head };
+                            }
+                            break :blk .{ .recipe = try self.recipes.intern(crash) };
+                        },
+                    };
                     const bound = target.instance.bound;
-                    const hidden = try self.program.arena.allocator().alloc(Word, bound.len + target.children.len + worker.literal_params);
+                    const hidden = try self.program.arena.allocator().alloc(Word, bound.len + target.children.len + worker.literal_params + worker.instanceWords());
                     for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
                     for (target.children, hidden[bound.len..][0..target.children.len]) |child, *dictionary| dictionary.* = words[child].?;
-                    try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.children.len ..]);
+                    try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.children.len ..][0..worker.literal_params], null);
+                    if (instances) |word| hidden[hidden.len - 1] = word;
                     const entry = try self.program.targetEntry(target);
                     if (targets[index]) |reserved| {
                         try self.recipes.set(reserved.recipe, try self.dictionaryRecipe(entry, hidden));
@@ -8956,8 +10503,9 @@ pub const Builder = struct {
     /// substitution and evidence over that scope, so lowering the lookup's
     /// in the scope so instantiated gives the next alias's, alias by alias,
     /// up to the procedure the chain reaches, whose instantiation the
-    /// chain's last lookup gives.
-    pub fn aliasTargetInstance(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
+    /// chain's last lookup gives. A target with an inventory takes the table
+    /// `instances`.
+    pub fn aliasTargetInstanceWith(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId, edge: checked.LiteralEdge, instances: ?Word) Allocator.Error!CallInstance {
         const table = self.view.view.static_dispatch_plans;
         const alias = node.target.alias orelse invariant("an alias-instantiated target has no alias binding");
         const alias_module = self.program.moduleByKey(alias.module).index;
@@ -8985,11 +10533,18 @@ pub const Builder = struct {
             .callee = callee,
             .first = first,
             .bound = bound,
-            .dicts = try self.aliasUseDictionaries(callee, bound, .{ .first = first, .evidence = evidence, .literals = &.{}, .literal_source = literal_source, .call_fn = call_fn }),
+            .dicts = try self.aliasUseDictionaries(callee, bound, .{ .first = first, .evidence = evidence, .literals = &.{}, .literal_source = literal_source, .call_fn = call_fn }, instances),
             .literals = &.{},
             .literal_source = literal_source,
             .call_fn = call_fn,
+            .instances = instances,
         });
+    }
+
+    /// The instance table use `use` of this body passes, or null.
+    fn useInstanceWord(self: *Builder, use: ?ExprId) Allocator.Error!?Word {
+        const at = use orelse return null;
+        return try self.instanceWordForUse(at, try self.ownInstanceTable());
     }
 
     /// The first step of the alias chain of the alias the target of dispatch
@@ -9010,13 +10565,13 @@ pub const Builder = struct {
     /// `call_fn` then relates them) and `evidence` for its requirements, and
     /// `edge` supplies its literal arguments (`.literal` where checking
     /// recorded none).
-    pub fn aliasUseInstance(self: *Builder, alias: AliasCallee, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        return try self.aliasStepUseInstance(self.callableEvalAliasStep(alias.module, alias.template), alias.target, subst, evidence, call_fn, edge);
+    pub fn aliasUseInstance(self: *Builder, alias: AliasCallee, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge, use: ?ExprId) Allocator.Error!CallInstance {
+        return try self.aliasStepUseInstance(self.callableEvalAliasStep(alias.module, alias.template), alias.target, subst, evidence, call_fn, edge, use);
     }
 
     /// `aliasUseInstance` for the alias chain whose first step is `first`,
     /// reaching procedure `target`.
-    fn aliasStepUseInstance(self: *Builder, first: AliasStep, target: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
+    fn aliasStepUseInstance(self: *Builder, first: AliasStep, target: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge, use: ?ExprId) Allocator.Error!CallInstance {
         const bound = try self.aliasScopeBound(first, subst, call_fn);
         const alias: Declaration.AliasUse = .{
             .first = first,
@@ -9025,14 +10580,16 @@ pub const Builder = struct {
             .literal_source = if (edge == .literal) .derived else .scopes,
             .call_fn = call_fn,
         };
+        const instances = try self.useInstanceWord(use);
         return try self.aliasChainInstance(.{
             .callee = target,
             .first = first,
             .bound = bound,
-            .dicts = try self.aliasUseDictionaries(target, bound, alias),
+            .dicts = try self.aliasUseDictionaries(target, bound, alias, instances),
             .literals = alias.literals,
             .literal_source = alias.literal_source,
             .call_fn = call_fn,
+            .instances = instances,
         });
     }
 
@@ -9044,15 +10601,29 @@ pub const Builder = struct {
     fn requiredAliasInstance(self: *Builder, alias: AliasCallee, required: checked.PlatformRequiredProcedureResolvedRef, call_fn: TypeId) Allocator.Error!CallInstance {
         const first = self.callableEvalAliasStep(alias.module, alias.template);
         const scope = try self.requiredAliasScope(first, required, call_fn);
+        const literals = try self.requiredAliasLiterals(first, required);
         return try self.aliasChainInstance(.{
             .callee = alias.target,
             .first = first,
             .bound = scope.bound,
             .dicts = scope.dicts,
-            .literals = &.{},
-            .literal_source = .derived,
+            .literals = literals.args,
+            .literal_source = literals.source,
             .call_fn = call_fn,
+            .instances = try self.requirementInstanceWord(required),
+            .closing = self.requirementClosingTable(required),
         });
+    }
+
+    /// The literal arguments of the scope of alias `alias_step` that platform
+    /// requirement `required` enters: the app's edge for the requirement
+    /// where its solution was sealed, which the chain's lookups then carry,
+    /// else derived from the target's instantiation.
+    fn requiredAliasLiterals(self: *Builder, alias_step: AliasStep, required: checked.PlatformRequiredProcedureResolvedRef) Allocator.Error!struct { args: []const Word, source: AliasLiterals } {
+        const ref = required.literal_edge.get() orelse return .{ .args = &.{}, .source = .derived };
+        const args = try self.program.arena.allocator().alloc(Word, alias_step.literal_requirements.len);
+        try self.fillRequirementLiteralArgs(ref, args);
+        return .{ .args = args, .source = .scopes };
     }
 
     /// The instantiation and dictionaries of the scope of alias `alias_step`
@@ -9128,6 +10699,9 @@ pub const Builder = struct {
         var dicts = chain.dicts;
         var literals = chain.literals;
         var literal_source = chain.literal_source;
+        const own_instances = try self.ownInstanceTable();
+        var carried = chain.instances;
+        var carried_closing = chain.closing;
 
         const saved_module = self.module;
         const saved_view = self.view;
@@ -9152,6 +10726,22 @@ pub const Builder = struct {
             self.foreign_scopes = in_reach;
             const lookup_subst = self.siteSubstitution(alias_step.lookup);
             const evidence = self.view.view.static_dispatch_plans.siteEvidence(alias_step.lookup) orelse &.{};
+            // The instance table the forwarded lookup passes what it names,
+            // read in this alias's scope (design.md "Code Instance Tables").
+            // A lookup closed in the alias's own body (an alias at a fixed
+            // type), or a local alias's forward use, has its own table;
+            // otherwise the use's table reaches the procedure. A literal
+            // chain's frame of the procedure reads the same table.
+            const lookup_instances: ?Word = (try self.instanceWordForUse(alias_step.lookup, if (alias_step.local) own_instances else null)) orelse carried;
+            // The identity of that table: the lookup's closing use, none for
+            // a forward use (an entry of a table in force), else the carried
+            // one.
+            const lookup_closing: ?lower.ClosingTable = if (self.code().edgeTable(.{ .use = alias_step.lookup })) |use|
+                .{ .module = self.module, .use = use }
+            else if ((try self.program.modules.codeInventories(self.view.index)).forwardIndex(.{ .use = alias_step.lookup }) != null)
+                null
+            else
+                carried_closing;
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
                 invariant("a forwarded procedure alias lookup has no resolved reference");
             const lookup_ref = self.view.view.resolved_value_refs.ref(ref_id);
@@ -9181,14 +10771,16 @@ pub const Builder = struct {
                     const owned_bound = try self.boundTypesAt(callee, lookup_subst, chain.call_fn);
                     defer self.allocator.free(owned_bound);
                     const target_bound = try arena.dupe(TypeId, owned_bound);
-                    const hidden = try self.allocator.alloc(Word, target_bound.len + target.dictionary_params.len + target.literal_params);
+                    const hidden = try self.allocator.alloc(Word, target.hiddenCount());
                     errdefer self.allocator.free(hidden);
                     for (target_bound, hidden[0..target_bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
-                    const target_literals = hidden[target_bound.len + target.dictionary_params.len ..];
+                    if (target.instances != null) hidden[hidden.len - 1] = lookup_instances orelse
+                        invariant("an alias's forwarded lookup of a template with an inventory has no instance table");
+                    const target_literals = hidden[target_bound.len + target.dictionary_params.len ..][0..target.literal_params];
                     switch (literal_source) {
                         .edge => |literal_args| @memcpy(target_literals, literal_args),
                         .scopes => try self.fillLiteralArgs(null, .{ .use = alias_step.lookup }, target_literals),
-                        .derived => try self.derivedLiteralArgs(callee, target_bound, target_literals),
+                        .derived => try self.derivedLiteralArgs(callee, target_bound, target_literals, if (target.instances != null) lookup_closing else null),
                     }
                     const ret = try self.program.signatureAt(callee, target.ret, target_bound);
                     if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = target_bound, .ret = ret };
@@ -9205,10 +10797,11 @@ pub const Builder = struct {
             // alias's scope as a use with no recorded instantiation.
             if (lookup_ref == .platform_required_proc) {
                 const scope = try self.requiredAliasScope(next, lookup_ref.platform_required_proc, chain.call_fn);
+                const required_literals = try self.requiredAliasLiterals(next, lookup_ref.platform_required_proc);
                 bound = scope.bound;
                 dicts = scope.dicts;
-                literals = &.{};
-                literal_source = .derived;
+                literals = required_literals.args;
+                literal_source = required_literals.source;
                 alias_step = next;
                 continue;
             }
@@ -9220,6 +10813,8 @@ pub const Builder = struct {
                 .scopes => try self.aliasLiteralArgs(next, .{ .use = alias_step.lookup }),
                 .edge, .derived => &.{},
             };
+            carried = lookup_instances;
+            carried_closing = lookup_closing;
             bound = next_bound;
             alias_step = next;
         }
@@ -9229,7 +10824,7 @@ pub const Builder = struct {
     /// `module`, which owns generalized scope `dispatch_scope` when its
     /// scheme has one.
     fn localAliasStep(self: *Builder, module: ModuleIndex, lookup: ExprId, dispatch_scope: ?checked.DispatchScopeId) AliasStep {
-        const scope_id = dispatch_scope orelse return .{ .module = module, .lookup = lookup, .vars = &.{}, .params = &.{} };
+        const scope_id = dispatch_scope orelse return .{ .module = module, .lookup = lookup, .vars = &.{}, .params = &.{}, .local = true };
         const templates = self.program.module(module).view.checked_procedure_templates;
         const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
         return .{
@@ -9238,6 +10833,7 @@ pub const Builder = struct {
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
             .literal_requirements = templates.scopeLiteralRequirements(&scope),
+            .local = true,
         };
     }
 
@@ -9269,8 +10865,9 @@ pub const Builder = struct {
     /// `target`: built in a declaration context of that scope, since a
     /// captured codec requirement the chain hands on to `target` has a codec
     /// that calls `target`'s local procedures, built from the instance the
-    /// chain reaches (`forwardedDeclaration`).
-    fn aliasUseDictionaries(self: *Builder, target: WorkerId, bound: []const TypeId, alias: Declaration.AliasUse) Allocator.Error![]const Word {
+    /// chain reaches (`forwardedDeclaration`). `instances` is the Code
+    /// instance table the use passes `target`, or null.
+    fn aliasUseDictionaries(self: *Builder, target: WorkerId, bound: []const TypeId, alias: Declaration.AliasUse, instances: ?Word) Allocator.Error![]const Word {
         const params = alias.first.params;
         if (alias.evidence.len != params.len) invariant("an alias scope's evidence differs from its requirements");
         const words = try self.program.arena.allocator().alloc(Word, params.len);
@@ -9284,7 +10881,7 @@ pub const Builder = struct {
         var declaration: Declaration = .{
             .worker = target,
             .bound = bound,
-            .words = .{ .descs = &.{}, .literals = alias.literals },
+            .words = .{ .descs = &.{}, .literals = alias.literals, .instances = if (instances) |word| try self.program.arena.allocator().dupe(Word, &.{word}) else &.{} },
             .dicts = dicts,
             .building = building,
             .source = .{ .call = .{
@@ -9320,27 +10917,34 @@ pub const Builder = struct {
     /// dictionaries derived from those types: each requirement dispatches on
     /// its dispatcher's type at the instantiation, as checking selects
     /// targets.
-    pub fn callableDerivedHidden(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error![]Word {
-        return (try self.callableDerivedInstance(callee, subst, call_fn)).hidden;
+    pub fn callableDerivedHidden(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId, instances: ?Word) Allocator.Error![]Word {
+        return (try self.callableDerivedInstance(callee, subst, call_fn, instances)).hidden;
     }
 
-    /// `callableDerivedHidden` with the instantiation it computed.
-    pub fn callableDerivedInstance(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error!CallInstance {
+    /// `callableDerivedHidden` with the instantiation it computed. A target
+    /// with an inventory takes `instances`, the table of the edge that
+    /// selected it.
+    pub fn callableDerivedInstance(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId, instances: ?Word) Allocator.Error!CallInstance {
         const owned = try self.boundTypesAt(callee, subst, call_fn);
         defer self.allocator.free(owned);
-        return try self.typesDerivedInstance(callee, try self.program.arena.allocator().dupe(TypeId, owned));
+        return try self.typesDerivedInstance(callee, try self.program.arena.allocator().dupe(TypeId, owned), instances);
     }
 
     /// The call instance of `callee` whose scheme variables take `bound`
     /// (arena-owned), its dictionaries and literal arguments derived from
-    /// those types.
-    fn typesDerivedInstance(self: *Builder, callee: WorkerId, bound: []const TypeId) Allocator.Error!CallInstance {
+    /// those types. A target with an inventory takes `instances`.
+    fn typesDerivedInstance(self: *Builder, callee: WorkerId, bound: []const TypeId, instances: ?Word) Allocator.Error!CallInstance {
         const target = self.program.worker(callee).*;
-        const hidden = try self.allocator.alloc(Word, bound.len + target.dictionary_params.len + target.literal_params);
+        const hidden = try self.allocator.alloc(Word, target.hiddenCount());
         errdefer self.allocator.free(hidden);
+        // Only a target an edge selects takes a table. Checking derives
+        // the instantiation of a target from a callable alone only for the
+        // numeric default owner of an unpinned dispatcher, a builtin number
+        // type, whose methods have no inventory.
+        if (target.instances != null) hidden[hidden.len - 1] = instances orelse invariant("a types-derived target with a Code inventory has no table");
         for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
         const ret = try self.program.signatureAt(callee, target.ret, bound);
-        try self.derivedLiteralArgs(callee, bound, hidden[bound.len + target.dictionary_params.len ..]);
+        try self.derivedLiteralArgs(callee, bound, hidden[bound.len + target.dictionary_params.len ..][0..target.literal_params], null);
         if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = bound, .ret = ret };
         const instance = try self.program.targetRequirements(callee, bound);
         for (instance.requirements, hidden[bound.len..][0..target.dictionary_params.len]) |requirement, *dict| dict.* = try self.dictionaryFromType(requirement);
@@ -9880,7 +11484,7 @@ pub const Builder = struct {
     fn edgeArgs(self: *const Builder, edge: checked.LiteralEdge) []const checked.LiteralArgSource {
         const mapped: checked.LiteralEdge = switch (edge) {
             .use => |expr| self.useEdge(expr),
-            .literal, .node, .pattern_base, .requirement, .canonical => edge,
+            .literal, .node, .pattern_base, .requirement, .canonical, .derivation_call, .implicit => edge,
         };
         return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
     }
@@ -10084,6 +11688,9 @@ pub const Builder = struct {
             .generated_interpolation_segments => |expr| try self.push(.{ .segments_arg = .{ .expr = expr, .ty = ty } }),
             .literal_pattern_value => |pattern| try self.push(.{ .literal_pattern_value = pattern }),
             .literal_pattern_conversion => |pattern| try self.push(.{ .literal_pattern_conversion = pattern }),
+            // `fmt.default()` of a `Code.Binds` site, built from the site's
+            // default plan.
+            .bound_capture_default => |site| try self.lowerDispatchAt(self.view.view.static_dispatch_plans.boundCaptureDefaultPlan(site) orelse invariant("a bound capture site has no default plan"), ty),
         }
     }
 
@@ -10092,7 +11699,7 @@ pub const Builder = struct {
         return switch (operand) {
             .checked_expr => |expr| try self.exprType(expr),
             .literal_pattern_value, .literal_pattern_conversion => |pattern| try self.patternType(pattern),
-            .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
+            .generated_interpolation_segments, .generated_numeral, .generated_quote, .bound_capture_default => invariant("structural equality operand is not an expression"),
         };
     }
 
@@ -10138,6 +11745,7 @@ pub const Builder = struct {
                 if (node.target.kind == .callable_binding) {
                     // A method bound to a computed callable is a call of
                     // the function value its root evaluated.
+                    const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
                     const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
                     switch (call_plan.result_mode) {
                         .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
@@ -10151,21 +11759,21 @@ pub const Builder = struct {
                         index -= 1;
                         try self.pushOperand(operands[index], operand_types[index]);
                     }
-                    const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-                    try self.push(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty, .read = .{ .dispatch = direct.evidence } } });
+                    try self.push(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty, .read = .{ .dispatch = .{ .node = direct.evidence } } } });
                     return;
                 }
                 const callee = try self.methodTargetWorker(node.target);
                 const call_fn = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
+                const instances = try self.dispatchInstanceWord(direct.evidence, callee, null);
                 const instance = switch (node.instantiation) {
                     // Reached through a procedure alias, the target takes the
                     // instantiation the call's callable type gives it.
-                    .alias => try self.aliasTargetInstance(node, callee, .{ .node = direct.evidence }),
+                    .alias => try self.aliasTargetInstanceWith(node, callee, .{ .node = direct.evidence }, instances),
                     .monomorphic, .callable, .derived_from_callable => blk: {
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         break :blk switch (node.nested) {
-                            .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }),
-                            .from_callable => try self.callableDerivedInstance(callee, subst, call_fn),
+                            .resolved => try self.callInstanceAtWith(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }, instances),
+                            .from_callable => try self.callableDerivedInstance(callee, subst, call_fn, instances),
                             .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                         };
                     },
@@ -10198,7 +11806,7 @@ pub const Builder = struct {
                     };
                     if (operands.len != 2) invariant("structural equality has two operands");
                     switch (operands[1]) {
-                        .checked_expr, .literal_pattern_value, .literal_pattern_conversion => {},
+                        .checked_expr, .literal_pattern_value, .literal_pattern_conversion, .bound_capture_default => {},
                         .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
                     }
                     try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.operandType(operands[0]) } });
@@ -10382,11 +11990,11 @@ pub const Builder = struct {
     fn layoutResolvedBranch(self: *Builder, cond: ExprId, branches: []const CIR.Expr.Match.Branch.Idx) Allocator.Error!?ExprId {
         const call = switch (self.bodies().exprDataKind(cond)) {
             .call => self.bodies().exprDataOf(cond, .call),
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
         const resolved = switch (self.bodies().exprDataKind(call.func)) {
             .lookup_external, .lookup_local => self.bodies().resolvedRef(call.func) orelse return null,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
         const use = switch (self.resolvedRef(resolved).ref) {
             .top_level_proc, .imported_proc => |use| use,
@@ -10401,7 +12009,7 @@ pub const Builder = struct {
         const op = (owner.view.checked_procedure_templates.templates.items()[@backingInt(template_ref.template)].provided_low_level orelse return null).layoutResolved() orelse return null;
         for (call.args) |arg| switch (self.bodies().exprDataKind(arg)) {
             .lookup_local => {},
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
         for (branches) |branch_idx| {
             const branch = self.bodies().matchBranch(branch_idx);
@@ -10595,7 +12203,7 @@ pub const Builder = struct {
         const lambda_expr = switch (self.bodies().exprDataKind(expr_id)) {
             .lambda => expr_id,
             .closure => self.bodies().exprDataOf(expr_id, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
         };
         if (!try self.program.directCallsOnly(self.module, expr_id)) return false;
         const made = try self.closureWorker(expr_id, lambda_expr, try self.program.siteCaptures(self.module, expr_id));
@@ -10951,7 +12559,7 @@ pub const Builder = struct {
         const record: @FieldType(bodies_mod.ExprData, "record") = switch (self.bodies().exprDataKind(expr_id)) {
             .record => self.bodies().exprDataOf(expr_id, .record),
             .empty_record => .{ .fields = &.{}, .unsets = &.{}, .ext = null },
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a record construction is not a record expression"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a record construction is not a record expression"),
         };
         const ty = try self.exprType(expr_id);
         const values = try self.popValues(@intCast(record.fields.len));
@@ -11141,7 +12749,7 @@ pub const Builder = struct {
         const label, const arg_count: usize = switch (expr.data) {
             .tag => |tag| .{ tag.name, tag.args.len },
             .zero_argument_tag => |tag| .{ tag.name, 0 },
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only tag expressions finish as tags
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only tag expressions finish as tags
         };
         const ty = at_ty orelse try self.exprType(expr_id);
         const values = try self.popValues(@intCast(arg_count));
@@ -11206,7 +12814,7 @@ pub const Builder = struct {
         const count: usize = switch (expr.data) {
             .list => |items| items.len,
             .empty_list => 0,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only list expressions finish as lists
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only list expressions finish as lists
         };
         const ty = try self.exprType(expr_id);
         const values = try self.popValues(@intCast(count));
@@ -12643,8 +14251,9 @@ pub const Builder = struct {
         const step_ty = try self.convert(for_site.step_ty);
         // An iterable that is no iterator itself hands the loop's step slot
         // to the call producing its iterator; one that is hands it to the
-        // call producing the iterable (`pushForLoop`).
-        const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{iterable}, iterator_ty, !iterable_is_iterator);
+        // call producing the iterable (`pushForLoop`). A Code instance
+        // table of `iter` is keyed by the loop's body.
+        const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{iterable}, iterator_ty, !iterable_is_iterator, body);
 
         const binders = try self.bodies().loopMutationBinders(loop_node);
         const exit_merge = try self.beginMerge(binders, .joined);
@@ -12659,7 +14268,7 @@ pub const Builder = struct {
 
         self.hole = head_body;
         if (head_merge) |m| try self.enterMerge(m);
-        const step_value = try self.emitDispatch(plan.next.resolution, plan.next.callable_ty, &.{state}, step_ty, false);
+        const step_value = try self.emitDispatch(plan.next.resolution, plan.next.callable_ty, &.{state}, step_ty, false, null);
         const names = self.view.nameStore();
         const done = try self.program.store.internName(names.tagLabelText(for_site.step_topology.done_tag));
         const skip = try self.program.store.internName(names.tagLabelText(for_site.step_topology.skip_tag));
@@ -12891,7 +14500,7 @@ pub const Builder = struct {
     /// arguments.
     /// `step_slot` marks a loop's iterator call, which hands the loop's step
     /// slot to a direct callee (`handOnStepSlot`).
-    pub fn emitDispatch(self: *Builder, resolution: static_dispatch.CheckedCallResolution, callable_ty: checked.CheckedTypeId, args: []const LocalId, result_ty: TypeId, step_slot: bool) Allocator.Error!LocalId {
+    pub fn emitDispatch(self: *Builder, resolution: static_dispatch.CheckedCallResolution, callable_ty: checked.CheckedTypeId, args: []const LocalId, result_ty: TypeId, step_slot: bool, use: ?ExprId) Allocator.Error!LocalId {
         const table = self.view.view.static_dispatch_plans;
         switch (resolution) {
             .direct_closed, .direct_parametric => |direct| {
@@ -12903,16 +14512,17 @@ pub const Builder = struct {
                 if (node.target.kind == .callable_binding) {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
                     const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-                    return try self.emitErasedCall(try self.callableEvalValueAt(binding, fn_ty, .{ .dispatch = direct.evidence }), fn_ty, args, result_ty);
+                    return try self.emitErasedCall(try self.callableEvalValueAt(binding, fn_ty, .{ .dispatch = .{ .node = direct.evidence, .loop_body = use } }), fn_ty, args, result_ty);
                 }
                 const callee = try self.methodTargetWorker(node.target);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 const call_fn = try self.dispatchCallable(resolution, callable_ty);
                 // Reached through a procedure alias, the target takes the
                 // instantiation the call's callable type gives it.
-                const instance = if (node.instantiation == .alias) try self.aliasTargetInstance(node, callee, .{ .node = direct.evidence }) else switch (node.nested) {
-                    .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }),
-                    .from_callable => try self.callableDerivedInstance(callee, subst, call_fn),
+                const instances = try self.dispatchInstanceWord(direct.evidence, callee, use);
+                const instance = if (node.instantiation == .alias) try self.aliasTargetInstanceWith(node, callee, .{ .node = direct.evidence }, instances) else switch (node.nested) {
+                    .resolved => try self.callInstanceAtWith(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }, instances),
+                    .from_callable => try self.callableDerivedInstance(callee, subst, call_fn, instances),
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };
                 defer self.allocator.free(instance.hidden);

@@ -81,8 +81,8 @@ pub fn captureShape(program: *Program, id: WorkerId) Allocator.Error!CaptureShap
     const values: []const TypeId, const composed = switch (worker.key) {
         .lambda, .adapter => .{ worker.capture_types, false },
         .codec => |index| .{ worker.capture_types, program.codec.pieces.items[index].kind == .constructor },
-        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .{ &.{}, true },
-        .template, .default, .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
+        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_bound, .code_instances => .{ &.{}, true },
+        .template, .default, .root, .static_data, .inline_literal, .convert, .code_value, .code_description, .bound_call => invariant("a worker that is no function value reached a stored function"),
     };
     // A procedure whose calls pass its table captures none.
     if (program.perCall(id)) return .{ .values = values, .inputs = 0, .scope = &.{}, .composed = composed };
@@ -995,6 +995,14 @@ const MetadataReader = struct {
             .literal_thunk => {
                 try self.typeRef();
                 _ = try self.word();
+                switch (try self.tag(Closing)) {
+                    .none => {},
+                    .table => {
+                        try self.module();
+                        _ = try self.word();
+                    },
+                    .refused => try self.module(),
+                }
             },
             .root_slot, .constant_instance => {
                 try self.module();
@@ -1005,6 +1013,17 @@ const MetadataReader = struct {
             .callable_eval_entry => {
                 try self.module();
                 try self.module();
+                _ = try self.word();
+                return;
+            },
+            .code_instances, .code_bound => {
+                try self.module();
+                _ = try self.word();
+                return;
+            },
+            .bound_call => {
+                try self.module();
+                _ = try self.take(32);
                 _ = try self.word();
                 return;
             },
@@ -1133,8 +1152,8 @@ const ImportedMetadata = struct {
 /// function names.
 fn isFunctionValueWorker(key: lower.WorkerKey) bool {
     return switch (key) {
-        .template, .default, .root, .static_data, .inline_literal, .convert => false,
-        .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => true,
+        .template, .default, .root, .static_data, .inline_literal, .convert, .code_value, .code_description, .bound_call => false,
+        .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_bound, .code_instances, .codec => true,
     };
 }
 
@@ -1265,6 +1284,11 @@ fn closedRecordLayout(program: *Program, values: []const TypeId, word_count: u32
     return try program.result.layouts.putStructFields(fields);
 }
 
+/// How a stored literal thunk names the closing table its innermost frame
+/// reads (`lower.ClosingTable`): one byte, then the module, then for a
+/// table its index.
+const Closing = enum(u8) { none, table, refused };
+
 const Tag = enum(u8) {
     template,
     lambda,
@@ -1292,6 +1316,12 @@ const Tag = enum(u8) {
     /// (`lower.WorkerKey.root_restore`) and for a root slot thunk of an
     /// instance root.
     constant_instance,
+    code_instances,
+    code_bound,
+    /// A generic bound call's worker (`lower.WorkerKey.bound_call`): the
+    /// module and its holder template, then the call's place among the
+    /// template's generic bound calls.
+    bound_call,
 };
 
 fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Allocator.Error!void {
@@ -1624,6 +1654,10 @@ const Encoder = struct {
             .literal_thunk => {
                 try self.typeOf(input.typeOf());
                 try self.word(input.word());
+                const closing: Closing = @fromBackingInt(@intCast(input.byte()));
+                try self.bytes.append(self.allocator, @backingInt(closing));
+                if (closing != .none) try self.module(input.module());
+                if (closing == .table) try self.word(input.word());
                 try self.importWorker(input);
             },
             .root_slot, .constant_instance => {
@@ -1634,6 +1668,15 @@ const Encoder = struct {
             .callable_eval_entry => {
                 try self.module(input.module());
                 try self.module(input.module());
+                try self.word(input.word());
+            },
+            .code_instances, .code_bound => {
+                try self.module(input.module());
+                try self.word(input.word());
+            },
+            .bound_call => {
+                const module_index = input.module();
+                try self.templateRef(module_index, input.template(module_index, .generic), .generic, null);
                 try self.word(input.word());
             },
             .structural, .crash_dictionary => {
@@ -1718,6 +1761,17 @@ const Encoder = struct {
                 try self.tag(.literal_thunk);
                 try self.typeOf(key.bound);
                 try self.word(key.literal_requirement);
+                if (key.instances) |closing| switch (closing.use) {
+                    .table => |table| {
+                        try self.bytes.append(self.allocator, @backingInt(Closing.table));
+                        try self.module(closing.module);
+                        try self.word(@backingInt(table));
+                    },
+                    .refused => {
+                        try self.bytes.append(self.allocator, @backingInt(Closing.refused));
+                        try self.module(closing.module);
+                    },
+                } else try self.bytes.append(self.allocator, @backingInt(Closing.none));
                 try self.worker(key.target);
             },
             .root_slot => |key| {
@@ -1790,7 +1844,27 @@ const Encoder = struct {
                 try self.typeOf(record.ret);
                 try self.typeSpan(record.capture_types);
             },
-            .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
+            .code_instances => |key| {
+                try self.tag(.code_instances);
+                try self.module(key.module);
+                try self.word(key.table);
+            },
+            .code_bound => |key| {
+                try self.tag(.code_bound);
+                try self.module(key.module);
+                try self.word(@backingInt(key.root));
+            },
+            // A caller's needs name the table of the call's worker
+            // (`encodeNeeds`); no function value captures one.
+            .bound_call => |key| {
+                const holder, const position = try program.boundCallHolder(key.module, key.call);
+                try self.tag(.bound_call);
+                try self.templateRef(key.module, holder, .generic, null);
+                try self.word(position);
+            },
+            // Only a table's worker composes a description thunk, so no
+            // function value captures one.
+            .root, .static_data, .inline_literal, .convert, .code_value, .code_description => invariant("a worker that is no function value reached a stored function"),
         }
     }
 };
@@ -2051,11 +2125,20 @@ const Decoder = struct {
             .literal_thunk => {
                 const bound_ty = self.typeOf();
                 const requirement = self.word();
+                // The metadata reader checked the kind (`MetadataReader.tag`).
+                const instances: ?lower.ClosingTable = switch (@as(Closing, @fromBackingInt(@intCast(self.byte())))) {
+                    .none => null,
+                    .table => table: {
+                        const module_index = self.module();
+                        break :table .{ .module = module_index, .use = .{ .table = @fromBackingInt(self.word()) } };
+                    },
+                    .refused => .{ .module = self.module(), .use = .refused },
+                };
                 const bound = switch (program.store.get(bound_ty)) {
                     .tuple => |items| program.store.span(items),
                     .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a stored literal thunk's types are not a tuple"),
                 };
-                return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement);
+                return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement, instances);
             },
             // The compile-time program read the root's slot; the root is
             // no polymorphic constant's instance, which is written as one
@@ -2129,6 +2212,19 @@ const Decoder = struct {
                 const ret = self.typeOf();
                 const captures = try self.typeSpan();
                 return try Codec.restorePiece(program, module_index, root, kind, a, b_operand, params, ret, captures);
+            },
+            .code_instances => {
+                const module_index = self.module();
+                return try program.codeInstancesWorker(module_index, self.word());
+            },
+            .code_bound => {
+                const module_index = self.module();
+                return try program.codeBoundWorker(module_index, @fromBackingInt(self.word()));
+            },
+            .bound_call => {
+                const module_index = self.module();
+                const holder = self.template(module_index, .generic);
+                return try program.boundCallWorker(module_index, try program.boundCallAt(module_index, holder, self.word()));
             },
         }
     }
@@ -2561,6 +2657,10 @@ pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs,
                 try encoder.word(@intCast(rest.names.len));
                 for (rest.names) |name| try encoder.name(name);
             },
+            .instance_entry => |entry| {
+                try encodeOperand(&encoder, entry.table);
+                try encoder.word(entry.index);
+            },
         }
     }
     try encoder.word(@intCast(needs.slots.len));
@@ -2595,6 +2695,16 @@ fn encodeOperand(encoder: *Encoder, operand: Tables.Operand) Allocator.Error!voi
             .scoped_desc, .callable, .table, .node, .int => invariant("a recipe holds a static word other than a closed type's descriptor or the null word"),
         },
     }
+}
+
+/// The input count of an encoded needs list (`encodeNeeds`), read without
+/// its recipes.
+pub fn decodeNeedsInputCount(program: *Program, bytes: []const u8) Allocator.Error!u32 {
+    var decoder = Decoder{ .program = program, .link_names = true, .bytes = bytes };
+    decoder.readModules();
+    try decoder.readTable();
+    defer program.allocator.free(decoder.table);
+    return decoder.word();
 }
 
 /// Read the needs list `encodeNeeds` wrote, its types and workers in this
@@ -2663,6 +2773,10 @@ pub fn decodeNeeds(program: *Program, bytes: []const u8) Allocator.Error!Tables.
                 const names = try arena.alloc(types.NameId, decoder.word());
                 for (names) |*name| name.* = try decoder.name();
                 break :blk .{ .rest_desc = .{ .desc = desc, .names = names } };
+            },
+            .instance_entry => blk: {
+                const table = try decodeOperand(&decoder);
+                break :blk .{ .instance_entry = .{ .table = table, .index = decoder.word() } };
             },
         };
     }

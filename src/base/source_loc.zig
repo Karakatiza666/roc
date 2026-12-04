@@ -54,7 +54,7 @@ pub const SourceFileEntry = struct {
 };
 
 /// How a staged copy of a file lines up with the file the user wrote. The CLI
-/// compiles a default app from such a copy (see `cli/default_app.zig`): the
+/// compiles a default app from such a copy (see `compile/default_app.zig`): the
 /// staging prepends `header_lines` whole lines, appends wiring from byte
 /// `footer_start` of the copy on (`no_footer` when it appends none), and leaves
 /// every line in between as the user wrote it.

@@ -5343,6 +5343,12 @@ const Unifier = struct {
                     if (!isFixedLiteralOrigin(joining[index].origin)) break;
                     if (!literalConversionAbsorbs(store, held[position], joining[index])) return null;
                 }
+                // The conversion runs when a relation it subsumes runs
+                // (`StaticDispatchConstraint.runs`). A join that sets its bit
+                // changes one of the longer list's own requirements.
+                if (!held[position].runs) for (order[start..end]) |index| {
+                    if (joining[index].runs) return null;
+                };
             }
         }
 
@@ -5377,7 +5383,7 @@ const Unifier = struct {
                 for (order[start..end]) |index| {
                     const joining = store.static_dispatch_constraints.sliceRange(shorter)[index];
                     if (!isFixedLiteralOrigin(joining.origin)) break;
-                    try store.static_dispatch_relation_merges.append(store.gpa, .{ .dropped_fn_var = joining.fn_var, .retained_fn_var = literal.fn_var });
+                    try store.static_dispatch_relation_merges.append(store.gpa, .{ .dropped_fn_var = joining.fn_var, .retained_fn_var = literal.fn_var, .dropped_runs = joining.runs });
                 }
                 for (order[start..end]) |index| {
                     const joining = store.static_dispatch_constraints.sliceRange(shorter)[index];
@@ -5386,7 +5392,7 @@ const Unifier = struct {
                 for (order[start..end]) |index| {
                     const joining = store.static_dispatch_constraints.sliceRange(shorter)[index];
                     if (isFixedLiteralOrigin(joining.origin)) continue;
-                    try store.static_dispatch_relation_merges.append(store.gpa, .{ .dropped_fn_var = joining.fn_var, .retained_fn_var = literal.fn_var });
+                    try store.static_dispatch_relation_merges.append(store.gpa, .{ .dropped_fn_var = joining.fn_var, .retained_fn_var = literal.fn_var, .dropped_runs = joining.runs });
                 }
                 continue;
             };
@@ -5570,6 +5576,7 @@ const Unifier = struct {
             try self.types_store.static_dispatch_relation_merges.append(self.types_store.gpa, .{
                 .dropped_fn_var = constraint.fn_var,
                 .retained_fn_var = existing.fn_var,
+                .dropped_runs = constraint.runs,
             });
             return;
         }
@@ -5772,16 +5779,27 @@ const Unifier = struct {
                         .b = b_constraints[b_indices[b_index]],
                     });
                 }
+                // The retained literal relation stands for every subsumed
+                // one, so it runs when any of them ran.
+                const retained_literal = &scratch.only_in_a_static_dispatch_constraints.items()[retained_group_start];
+                for (a_indices[a_literal_end..a_group_end]) |constraint_index| {
+                    retained_literal.runs = retained_literal.runs or a_constraints[constraint_index].runs;
+                }
+                for (b_indices[b_literal_end..b_group_end]) |constraint_index| {
+                    retained_literal.runs = retained_literal.runs or b_constraints[constraint_index].runs;
+                }
                 for (a_indices[a_literal_end..a_group_end]) |constraint_index| {
                     try self.types_store.static_dispatch_relation_merges.append(self.types_store.gpa, .{
                         .dropped_fn_var = a_constraints[constraint_index].fn_var,
                         .retained_fn_var = representative.fn_var,
+                        .dropped_runs = a_constraints[constraint_index].runs,
                     });
                 }
                 for (b_indices[b_literal_end..b_group_end]) |constraint_index| {
                     try self.types_store.static_dispatch_relation_merges.append(self.types_store.gpa, .{
                         .dropped_fn_var = b_constraints[constraint_index].fn_var,
                         .retained_fn_var = representative.fn_var,
+                        .dropped_runs = b_constraints[constraint_index].runs,
                     });
                 }
             } else {
@@ -5877,7 +5895,7 @@ fn isFixedLiteralOrigin(origin: StaticDispatchConstraint.Origin) bool {
             .numeral, .quote => true,
             .interpolation => false,
         },
-        .desugared_binop, .desugared_unaryop, .method_call, .where_clause => false,
+        .desugared_binop, .desugared_unaryop, .method_call, .bound_capture, .where_clause => false,
     };
 }
 
@@ -5923,6 +5941,8 @@ fn mergeStaticDispatchConstraintMetadata(
     if (merged.origin.literalKind() == .interpolation and merged.interpolationIdx() == .none) {
         merged.extra = .ofInterpolation(other.interpolationIdx());
     }
+    // The retained relation runs when either one ran.
+    merged.runs = retained.runs or other.runs;
     return merged;
 }
 
