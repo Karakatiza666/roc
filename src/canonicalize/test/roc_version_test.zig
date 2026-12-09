@@ -115,3 +115,27 @@ test "package and platform headers are checked too" {
     , "nightly-2026-August-1-bbbbbbb");
     try std.testing.expect(platform != null);
 }
+
+const named_pinned_app =
+    \\app [main!] { pf: platform "../platform/main.roc", roc: "nightly-reify-2026-11-29-abc1234" }
+    \\
+    \\main! = |_| {}
+;
+
+test "a pin on a named channel that names the running compiler is not reported" {
+    const allocator = std.testing.allocator;
+    const found = try mismatchDiagnostic(allocator, named_pinned_app, "nightly-reify-2026-11-29-abc1234");
+    try std.testing.expect(found == null);
+}
+
+test "a pin on a named channel that names another compiler of the channel is reported" {
+    const allocator = std.testing.allocator;
+    const found = try mismatchDiagnostic(allocator, named_pinned_app, "nightly-reify-2026-11-30-dcc7c46");
+    try std.testing.expect(found != null);
+}
+
+test "a pin is not reported when the running compiler is in another channel" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(try mismatchDiagnostic(allocator, named_pinned_app, "nightly-2026-11-30-dcc7c46") == null);
+    try std.testing.expect(try mismatchDiagnostic(allocator, pinned_app, "nightly-reify-2026-11-30-dcc7c46") == null);
+}
