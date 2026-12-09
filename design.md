@@ -20895,6 +20895,14 @@ a nested use, which a closing use further out fixes. Boxy follows the rule of
 literal arguments: the template is lowered once, and the caller that fixes
 the types supplies the table.
 
+A table that reaches a refused description, through any chain of forward
+entries, is a refused table: it serves no template and has no entry
+(`TableBuilder.refuseTablesReachingRefusals`). No use passes such a table,
+and Boxy emits a worker only for a table that serves a template. So every
+table that a worker reads serves a template. A polymorphic constant whose
+use leaves open the proxy of a `Code.ty_of` in a function it calls has
+such a table (test/cli/StagedTyOfOpenConstant.roc).
+
 A method selected at an evidence edge is described at that edge. More
 generally, a template selected at an edge is described at that edge. An
 edge (`CodeEdge`, which is `checked.LiteralEdge` with no `literal`) is one

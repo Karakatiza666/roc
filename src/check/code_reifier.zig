@@ -17283,6 +17283,26 @@ const TableBuilder = struct {
         }
     }
 
+    /// Refuse each table that reaches a refused table through its forward
+    /// entries, so that it records no template and no entry. No use passes
+    /// such a table, because `firstRejection` refuses the use. Lowering
+    /// emits a worker for each table that serves a template, and that worker
+    /// reads the table of each forward entry. So a table that serves a
+    /// template must reach only tables that serve a template. Example: the
+    /// table of `xs = table({})`, where the use of `xs` leaves open the
+    /// proxy that `table` gives to `Code.ty_of`.
+    fn refuseTablesReachingRefusals(self: *TableBuilder) Allocator.Error!void {
+        for (0..self.tables.items.len) |table| {
+            if (self.rejections.items[table] != null) continue;
+            const rejection = try self.firstRejection(@intCast(table)) orelse continue;
+            self.rejections.items[table] = rejection;
+            self.tables.items[table] = .{};
+            self.table_bounds.items[table] = .{};
+            self.templates.items[table] = .{ .module = .{}, .template = InstanceTables.none };
+            self.readers.items[table] = null;
+        }
+    }
+
     /// The first refusal among the tables `root` reaches, or null.
     fn firstRejection(self: *TableBuilder, root: u32) Allocator.Error!?Rejection {
         var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -17471,6 +17491,7 @@ const TableBuilder = struct {
     /// root. Takes the builder's lists.
     fn finish(self: *TableBuilder) Allocator.Error!InstanceTables {
         const gpa = self.gpa;
+        try self.refuseTablesReachingRefusals();
         std.mem.sort(InstanceTables.RootBound, self.root_bounds.items, {}, rootBoundLessThan);
         var result: InstanceTables = .{};
         errdefer result.deinit(gpa);
