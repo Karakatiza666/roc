@@ -21235,7 +21235,7 @@ which hold no site and no literal requirement
   type (`closeImplicits`, `ChainStep.implicit`); the description step
   records it in `CodeOutput.implicit_instances` with the owner type as a
   term that other modules can read (`owner_terms`, `owner_bindings`,
-  `owner_members`, `owner_member_terms`, `owner_modules`). A frame binds a
+  `owner_members`, `owner_member_terms`, `owner_modules`). A frame can bind a
   row variable to the whole row its use matched, so the owner term binds a
   row variable that ends a row to a row term of exactly the rest of that
   row: the fields or tags no nearer link names, through each binding of a
@@ -34696,7 +34696,12 @@ Invariants:
   inventory, as an instance site is (recipe kinds `type_id` and `ty_of`,
   Q8): each closing use computes it at the use's instance, and a refusal is
   reported at the use. `describeIdentities` skips these calls: the
-  `codeInventories` slot holds them.
+  `codeInventories` slot holds them. A row variable stands for the rest of
+  its row only, so `Code.ty_of` of `new` in `{ id : k, ..new }` is the
+  fields without `id`. A use binds a row variable to the copy the checker
+  recorded for it at that use (`siteSubstitution`), which is exactly the
+  rest, before it matches its type (`Reifier.instantiationOf`). A match
+  can bind a row variable only to the whole row of the use.
 - Each `Prim` carries `evidence`: for each `where` requirement of the
   primitive's scheme, the method the checker chose at the call (D7,
   `Code.Evidence` and `Code.Target`). The order is the template's evidence

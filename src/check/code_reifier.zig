@@ -10920,19 +10920,33 @@ pub const Reifier = struct {
 
         var substitution: Substitution = .empty;
         errdefer substitution.deinit(self.gpa);
+        const copied: ?[]const CheckedTypeId = if (use_expr) |expr| caller.plans.siteSubstitution(expr) else null;
+        if (copied) |copies| {
+            if (copies.len != scheme_vars.len) invariant("a use's recorded substitution disagrees with its scheme's variables");
+            // A row variable stands for the rest of its row only: the members
+            // that the links nearer the front of the row do not name. The
+            // match can bind it only to the whole row of the use
+            // (`matchRecord`), and that row holds the named members too. The
+            // checker recorded the copy of the variable at this use, and that
+            // copy is exactly the rest. Thus the copy comes first, and a read
+            // of the variable alone, as `Code.Proxy(new)` reads `new` of
+            // `{ id : k, ..new }`, gets the rest and not the whole row.
+            var rows = try self.rowVars(scheme.root);
+            defer rows.deinit(self.gpa);
+            for (scheme_vars, copies) |scheme_var, copy| {
+                if (rows.contains(scheme_var)) try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
+            }
+        }
         if (fixed) |payload| try self.matchType(&substitution, scheme_vars, scheme.root, caller.resolvedType(payload));
 
         // A variable only a `where` obligation names, such as the literal's
         // in `f = |x| x * 2`, is not in `f`'s type, so the match cannot reach
         // it. The checker recorded what the use copied every variable to, and
         // the dispatch that obligation selected fixed the copy.
-        if (use_expr) |expr| {
-            if (caller.plans.siteSubstitution(expr)) |copied| {
-                if (copied.len != scheme_vars.len) invariant("a use's recorded substitution disagrees with its scheme's variables");
-                for (scheme_vars, copied) |scheme_var, copy| {
-                    if (substitution.contains(scheme_var)) continue;
-                    try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
-                }
+        if (copied) |copies| {
+            for (scheme_vars, copies) |scheme_var, copy| {
+                if (substitution.contains(scheme_var)) continue;
+                try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
             }
         }
 
@@ -11212,7 +11226,9 @@ pub const Reifier = struct {
         // needs them. The use's whole record is what it binds to: the residual
         // is no type the artifact holds. A walk drops a field a nearer link
         // already named, and an owner term binds the variable to exactly the
-        // rest (`TableBuilder.ownerTerm`).
+        // rest (`TableBuilder.ownerTerm`). A use that recorded its copy of
+        // the variable binds it to that copy, which is exactly the rest,
+        // before the match (`instantiationOf`).
         const row = self.recordRowTail(ext) orelse return;
         for (scheme_vars) |scheme_var| {
             if (scheme_var != row) continue;
@@ -11411,7 +11427,8 @@ pub const Reifier = struct {
         // ones the scheme named, bound to the use's whole union as a record's
         // row is (`matchRecord`): `collectVariants` drops a variant a nearer
         // link already named, and an owner term binds the variable to
-        // exactly the rest (`TableBuilder.ownerTerm`).
+        // exactly the rest (`TableBuilder.ownerTerm`). A recorded copy comes
+        // first, as for a record (`instantiationOf`).
         const row = self.tagRowTail(ext) orelse return;
         for (scheme_vars) |scheme_var| {
             if (scheme_var != row) continue;
@@ -16647,7 +16664,7 @@ const TableBuilder = struct {
     /// The owner term of `framed`: its type in its store, with the term of
     /// what its frame fixes each variable it mentions to (Q17).
     ///
-    /// A frame binds a row variable to the whole row a use matched
+    /// A frame can bind a row variable to the whole row a use matched
     /// (`Reifier.matchRecord`), but the variable stands for the rest of that
     /// row only. So a variable that ends a row whose nearer links name labels
     /// is bound to a row term of exactly the rest: the members of the bound
@@ -16723,10 +16740,16 @@ const TableBuilder = struct {
         defer fields.deinit(self.gpa);
         var current = fixed;
         while (true) {
+            // A binding can be the copy that the use recorded
+            // (`Reifier.instantiationOf`), which is exactly the rest. Such a
+            // copy can be a variable that the frame of the use fixes, and it
+            // can be empty.
+            current = Reifier.settledType(current);
             const reader = current.reader;
             const record = switch (reader.types.payload(current.id)) {
                 .record => |record| record,
-                .field_kind, .alias, .function, .nominal, .tuple, .tag_union, .empty_record, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a record row to no record"),
+                .empty_record => break,
+                .field_kind, .alias, .function, .nominal, .tuple, .tag_union, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a record row to no record"),
             };
             fields.clearRetainingCapacity();
             try reader.recordFields(&fields, record.fields, record.ext);
@@ -16775,10 +16798,14 @@ const TableBuilder = struct {
         defer tags.deinit(self.gpa);
         var current = fixed;
         while (true) {
+            // A binding can be the copy that the use recorded, as in
+            // `ownerRecordRest`.
+            current = Reifier.settledType(current);
             const reader = current.reader;
             const union_ty = switch (reader.types.payload(current.id)) {
                 .tag_union => |union_ty| union_ty,
-                .field_kind, .alias, .function, .nominal, .tuple, .record, .empty_record, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a tag row to no tag union"),
+                .empty_tag_union => break,
+                .field_kind, .alias, .function, .nominal, .tuple, .record, .empty_record, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a tag row to no tag union"),
             };
             tags.clearRetainingCapacity();
             try reader.unionTags(&tags, union_ty.tags, union_ty.ext);
