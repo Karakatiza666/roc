@@ -8446,6 +8446,32 @@ test "fmt upgrades an app's roc version pin to a newer nightly" {
     , result);
 }
 
+test "fmt upgrades a named-channel roc version pin inside its channel only" {
+    const upgraded = try fmtAsCompiler(
+        std.testing.allocator,
+        \\package [Foo] { roc: "nightly-reify-2026-11-29-abc1234" }
+    ,
+        "nightly-reify-2026-11-30-dcc7c46",
+    );
+    defer std.testing.allocator.free(upgraded);
+    try std.testing.expectEqualStrings(
+        \\package [Foo] { roc: "nightly-reify-2026-11-30-dcc7c46" }
+        \\
+    , upgraded);
+
+    const unchanged = try fmtAsCompiler(
+        std.testing.allocator,
+        \\package [Foo] { roc: "nightly-2026-11-29-abc1234" }
+    ,
+        "nightly-reify-2026-11-30-dcc7c46",
+    );
+    defer std.testing.allocator.free(unchanged);
+    try std.testing.expectEqualStrings(
+        \\package [Foo] { roc: "nightly-2026-11-29-abc1234" }
+        \\
+    , unchanged);
+}
+
 test "fmt upgrades a package's roc version pin" {
     const result = try fmtAsCompiler(
         std.testing.allocator,

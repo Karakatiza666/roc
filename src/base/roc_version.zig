@@ -11,12 +11,21 @@
 //! }
 //! ```
 //!
-//! Two forms are recognized:
+//! Three forms are recognized:
 //!
 //!   - nightly tags, e.g. `nightly-2026-08-05-24f0b47`, as produced by the
 //!     nightly release workflow and passed to `-Dcompiler-version`. The month
 //!     may also be spelled by name, as in `nightly-2026-July-31-123c5d7`.
+//!   - named-channel nightly tags, `nightly-<channel>-<date>-<commit>`, e.g.
+//!     `nightly-reify-2026-11-30-dcc7c46`. A channel is a line of nightly
+//!     builds that is separate from the main one, for example a fork. The
+//!     channel name matches `[a-z][a-z0-9]*` and is not a month name. The date
+//!     and commit follow the same rules as in a plain nightly tag. A plain
+//!     nightly tag has no channel name and belongs to the main channel.
 //!   - releases, e.g. `0.1.0` or `1.0.0-rc1`
+//!
+//! Nightly dates are only comparable inside one channel. Two nightlies from
+//! different channels never disagree and never upgrade each other.
 //!
 //! Local development builds report `<build mode>-<git short sha>` (e.g.
 //! `debug-c6dfe61b`), which is deliberately *not* a recognized form: a version
@@ -47,14 +56,23 @@ pub const Month = enum(u8) {
     December,
 };
 
-/// A nightly release tag, e.g. `nightly-2026-08-05-24f0b47`.
+/// A nightly release tag, e.g. `nightly-2026-08-05-24f0b47`, or
+/// `nightly-reify-2026-11-30-dcc7c46` for a named channel.
 pub const Nightly = struct {
+    /// Channel name, or empty for the main (unnamed) channel. Borrowed from the
+    /// text this was parsed out of.
+    channel: []const u8 = "",
     year: u16,
     month: Month,
     day: u8,
     /// Short git commit hash the nightly was built from. Borrowed from the
     /// text this was parsed out of.
     commit: []const u8,
+
+    /// Whether both nightlies are in the same channel.
+    pub fn sameChannel(self: Nightly, other: Nightly) bool {
+        return std.mem.eql(u8, self.channel, other.channel);
+    }
 
     /// Order two nightlies by release date.
     ///
@@ -98,7 +116,8 @@ pub fn parse(text: []const u8) ?Version {
 /// Whether `roc fmt` should rewrite a header pinned to `pinned` so that it
 /// names `current`—the version of the compiler doing the formatting.
 ///
-/// Only nightly-to-nightly upgrades happen automatically. A pin on a released
+/// Only nightly-to-nightly upgrades inside one channel happen automatically.
+/// A pin on a nightly of another channel is left alone. A pin on a released
 /// version is a deliberate choice that a nightly compiler must not overwrite,
 /// and a nightly pin is never rolled back to an older nightly just because an
 /// older compiler happened to format the file.
@@ -118,6 +137,8 @@ pub fn shouldUpgrade(pinned: []const u8, current: []const u8) bool {
         .release => return false,
     };
 
+    if (!current_nightly.sameChannel(pinned_nightly)) return false;
+
     return current_nightly.dateOrder(pinned_nightly) != .lt;
 }
 
@@ -132,15 +153,36 @@ pub fn shouldUpgrade(pinned: []const u8, current: []const u8) bool {
 /// version any header could pin, so no pin can name it, and `roc fmt` will not
 /// write it either. Reporting every pinned file the developer touches would
 /// only be noise.
+///
+/// Two nightlies from different channels are not compared: a pin on one channel
+/// says nothing about a compiler of another. A release against a nightly is
+/// still a mismatch.
 pub fn isMismatch(pinned: []const u8, current: []const u8) bool {
-    if (parse(pinned) == null) return false;
-    if (parse(current) == null) return false;
+    const pinned_version = parse(pinned) orelse return false;
+    const current_version = parse(current) orelse return false;
+    switch (pinned_version) {
+        .nightly => |pinned_nightly| switch (current_version) {
+            .nightly => |current_nightly| {
+                if (!pinned_nightly.sameChannel(current_nightly)) return false;
+            },
+            .release => {},
+        },
+        .release => {},
+    }
     return !std.mem.eql(u8, pinned, current);
 }
 
-/// Parse the `<year>-<month>-<day>-<commit>` body of a nightly tag.
+/// Parse the `[<channel>-]<year>-<month>-<day>-<commit>` body of a nightly tag.
 fn parseNightly(body: []const u8) ?Nightly {
     var parts = std.mem.splitScalar(u8, body, '-');
+
+    // A first field that starts with a letter is a channel name. A date's
+    // year starts with a digit, so the two cannot be confused.
+    var channel: []const u8 = "";
+    if (body.len > 0 and std.ascii.isAlphabetic(body[0])) {
+        channel = parts.next() orelse return null;
+        if (!isChannelName(channel)) return null;
+    }
 
     const year = parseDigits(u16, parts.next() orelse return null, 4, 4) orelse return null;
     const month = parseMonth(parts.next() orelse return null) orelse return null;
@@ -156,7 +198,20 @@ fn parseNightly(body: []const u8) ?Nightly {
         if (!std.ascii.isHex(char)) return null;
     }
 
-    return .{ .year = year, .month = month, .day = day, .commit = commit };
+    return .{ .channel = channel, .year = year, .month = month, .day = day, .commit = commit };
+}
+
+/// Whether `text` is a valid channel name: `[a-z][a-z0-9]*`, and not the name
+/// of a month in any letter case.
+fn isChannelName(text: []const u8) bool {
+    if (text.len == 0 or !std.ascii.isLower(text[0])) return false;
+    for (text) |char| {
+        if (!std.ascii.isLower(char) and !std.ascii.isDigit(char)) return false;
+    }
+    for (std.enums.values(Month)) |month| {
+        if (std.ascii.eqlIgnoreCase(text, @tagName(month))) return false;
+    }
+    return true;
 }
 
 /// Parse the month field of a nightly tag, written either as a number (`08`)
@@ -313,4 +368,55 @@ test "leave a pin alone when there is nothing to upgrade to" {
     try std.testing.expect(!shouldUpgrade("nightly-2026-July-31-aaaaaaa", "debug-c6dfe61b"));
     // A pin the compiler cannot read is left for the programmer to fix.
     try std.testing.expect(!shouldUpgrade("nonsense", "nightly-2026-July-31-bbbbbbb"));
+}
+
+test "parse named-channel nightly tag" {
+    const version = parse("nightly-reify-2026-11-30-dcc7c46") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("reify", version.nightly.channel);
+    try std.testing.expectEqual(@as(u16, 2026), version.nightly.year);
+    try std.testing.expectEqual(Month.November, version.nightly.month);
+    try std.testing.expectEqual(@as(u8, 30), version.nightly.day);
+    try std.testing.expectEqualStrings("dcc7c46", version.nightly.commit);
+
+    const named_month = parse("nightly-fork2-2026-July-31-123c5d7") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("fork2", named_month.nightly.channel);
+    try std.testing.expectEqual(Month.July, named_month.nightly.month);
+
+    const plain = parse("nightly-2026-11-30-dcc7c46") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("", plain.nightly.channel);
+}
+
+test "reject malformed named-channel nightly tags" {
+    // Channel names are lowercase, start with a letter, and are not months.
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-Reify-2026-11-30-dcc7c46"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-re_ify-2026-11-30-dcc7c46"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-july-2026-11-30-dcc7c46"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-July-2026-11-30-dcc7c46"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-2reify-2026-11-30-dcc7c46"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-re-ify-2026-11-30-dcc7c46"));
+    // The date and commit rules still apply.
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-reify-2026-11-30"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-reify-2026-13-30-dcc7c46"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-reify-2026-11-30-zzz"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-reify-"));
+    try std.testing.expectEqual(@as(?Version, null), parse("nightly-reify"));
+}
+
+test "mismatch is only reported inside one channel" {
+    try std.testing.expect(isMismatch("nightly-reify-2026-11-29-abc1234", "nightly-reify-2026-11-30-dcc7c46"));
+    try std.testing.expect(!isMismatch("nightly-reify-2026-11-30-dcc7c46", "nightly-reify-2026-11-30-dcc7c46"));
+    try std.testing.expect(!isMismatch("nightly-reify-2026-11-29-abc1234", "nightly-2026-11-30-dcc7c46"));
+    try std.testing.expect(!isMismatch("nightly-2026-11-29-abc1234", "nightly-reify-2026-11-30-dcc7c46"));
+    try std.testing.expect(!isMismatch("nightly-other-2026-11-29-abc1234", "nightly-reify-2026-11-30-dcc7c46"));
+    // A release against a nightly is still reported, in a channel or not.
+    try std.testing.expect(isMismatch("0.1.0", "nightly-reify-2026-11-30-dcc7c46"));
+}
+
+test "upgrade a pin only inside one channel" {
+    try std.testing.expect(shouldUpgrade("nightly-reify-2026-11-29-abc1234", "nightly-reify-2026-11-30-dcc7c46"));
+    try std.testing.expect(!shouldUpgrade("nightly-reify-2026-11-30-dcc7c46", "nightly-reify-2026-11-29-abc1234"));
+    try std.testing.expect(!shouldUpgrade("nightly-2026-11-29-abc1234", "nightly-reify-2026-11-30-dcc7c46"));
+    try std.testing.expect(!shouldUpgrade("nightly-reify-2026-11-29-abc1234", "nightly-2026-11-30-dcc7c46"));
+    try std.testing.expect(!shouldUpgrade("nightly-other-2026-11-29-abc1234", "nightly-reify-2026-11-30-dcc7c46"));
+    try std.testing.expect(!shouldUpgrade("0.1.0", "nightly-reify-2026-11-30-dcc7c46"));
 }
