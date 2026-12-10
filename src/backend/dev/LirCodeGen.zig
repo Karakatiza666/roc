@@ -4974,7 +4974,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                     defer builder.deinit();
                     try builder.addLeaArg(frame_ptr, str_off);
-                    for (regs) |reg| try builder.addRegArg(reg);
+                    // The site is a `u64`, the row and the node are `u32`s.
+                    try builder.addRegArgWide64(regs[0]);
+                    for (regs[1..]) |reg| try builder.addRegArg(reg);
                     try self.callBuiltin(&builder, .code_refuse_if_reported);
                     return .{ .immediate_i64 = 0 };
                 },

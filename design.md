@@ -7505,30 +7505,10 @@ edges of the scopes the instance is forwarded through until one names a root
 sealing would fix in the reading body, as `pick : [Purple, Mauve]` read by
 nothing that closes its row. The lookup of a destructuring scheme alias,
 lowered at a use of a name it binds, is named by that use's edge
-(`BodyContext.destructured_alias_use`). A forwarded use in the evaluation of an
-instance root is named in the same way: the root's frame is entered by the
-chain of edges its literal argument takes, from the root's edge to the use
-of the constant (`instanceRootEntry`). A variable of the constant's scheme
-that the instance's type does not reach is fixed only when the graph is
-sealed, so the type of such a use cannot name its instance
-(roc-lang/roc#13598). A canonical instantiation records its literal
-arguments for this (`canonicalEdgeArgs`); Boxy's canonical frame derives
-them from its types. A forwarded use in a specialization of a top-level
-scheme is named in the same way: the specialization's root frame is
-entered by the use that requested it (`enteredAtUse`, carried on the
-request and on `PendingSpecJob`), when that use's edge has literal
-arguments. Its type cannot name the instance where the instance has a
-variable of the scheme that the procedure's type does not reach, which
-only the graph's sealing fixes (the second case of roc-lang/roc#13598).
-A read follows this entry only when its type is not resolved. The entry
-is not part of the specialization's identity, and uses in different
-modules can request one specialization: every such use names roots at
-one closed type, since no caller can constrain a variable the
-procedure's type does not reach, and every root of one constant at one
-type holds one value. Any other forwarded use in a specialization reads
-the instance its closed type names: the variables the instance is
-forwarded over are the scheme's, which the specialization fixes, and
-every other variable of the read's type is decided (Decided Variables),
+(`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
+a top-level scheme reads the instance its closed type names: the variables
+the instance is forwarded over are the scheme's, which the specialization
+fixes, and every other variable of the read's type is decided (Decided Variables),
 which checking sealed the instance's root at its one instantiation. The
 read takes that instantiation for those variables before it compares
 types (`InstGraph.specializationChoiceTypeViewForNode`), as the graph's

@@ -4776,6 +4776,7 @@ pub const MonoLlvmCodeGen = struct {
         .ptr_load = .inline_only,
         .ptr_cast = .inline_only,
         .crash = .inline_only,
+        .code_refuse_if_reported = .runtime_call,
     };
 
     const low_level_call_kind = blk: {

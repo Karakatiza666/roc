@@ -65,7 +65,7 @@ Raw-byte targets (`tokenize`, `parse`, `canonicalize`, `cache-decode`) read
 their input directly (`cache-decode` uses its first byte to select a persistence
 decoder and passes the rest to it), so a reproducer keeps its meaning. Generator
 targets (`format`, `check-syntax`, `typecheck`, `build`, `build-errors`,
-`build-incremental`, `eval`) turn input bytes into a program through
+`build-incremental`, `eval`, `reify`) turn input bytes into a program through
 the generator's sequence of decisions: when that order changes, the same bytes
 generate a different program and an old reproducer no longer tests its bug.
 Their corpora therefore hold only fixed byte patterns that smoke-test the

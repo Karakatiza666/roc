@@ -374,9 +374,12 @@ pub const CodeOutput = struct {
     owner_member_terms: collections.SafeList(u32) = .{},
     owner_modules: collections.SafeList(CheckedModuleArtifactKey) = .{},
     provenance: CodeProvenanceTable = .{},
+    /// Process-local: whether `edge_tables` holds a refusal. Set when the
+    /// output becomes complete (`sealEdgeRefusals`).
+    refuses_edge: bool = false,
 
     /// Process-local: a cached output is complete (`Serialized.deserialize`).
-    pub const serde_transient_fields = [_][]const u8{"state"};
+    pub const serde_transient_fields = [_][]const u8{ "state", "refuses_edge" };
 
     pub const Serialized = extern struct {
         sites: SerializedSlice(SiteRecord) = .{},
@@ -414,6 +417,7 @@ pub const CodeOutput = struct {
         pub fn deserialize(self: *const @This(), base_addr: usize) CodeOutput {
             var output = Serde.deserialize(self, base_addr);
             output.state = .complete;
+            output.sealEdgeRefusals();
             return output;
         }
     };
@@ -525,6 +529,21 @@ pub const CodeOutput = struct {
             .value => .{ .value = record.value },
             .refused => .refused,
         };
+    }
+
+    /// Record whether `edge_tables` holds a refusal. Each writer of a
+    /// complete output calls it once, after `edge_tables` is final.
+    pub fn sealEdgeRefusals(self: *CodeOutput) void {
+        self.refuses_edge = for (self.edge_tables.items()) |record| {
+            if (record.outcome == .refused) break true;
+        } else false;
+    }
+
+    /// Whether some closing edge of the module is refused. When none is,
+    /// `edgeTable` gives no refusal for any edge.
+    pub fn refusesAnyEdge(self: *const CodeOutput) bool {
+        self.assertComplete();
+        return self.refuses_edge;
     }
 
     /// The table or refusal of the closing edge `edge`, or null for an edge

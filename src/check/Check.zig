@@ -43716,7 +43716,7 @@ fn pinWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), outer_rank
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
     while (true) {
-        try self.pinRequirementVarsReached(&pending, &seen, outer_rank, env);
+        try self.pinRequirementVarsReached(pending, &seen, outer_rank, env);
         // A `Code` argument whose type this pins is no longer this boundary's
         // to decide: an enclosing boundary or the module end decides it, and
         // relates its type to the `a` of its `Code(a)` there. That relation

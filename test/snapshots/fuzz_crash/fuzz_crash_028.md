@@ -260,7 +260,6 @@ TYPE MISMATCH - fuzz_crash_028.md:68:3:68:8
 TYPE MISMATCH - fuzz_crash_028.md:64:2:64:2
 TYPE MISMATCH - fuzz_crash_028.md:102:8:102:11
 TOO FEW ARGS - fuzz_crash_028.md:104:2:106:3
-TYPE MISMATCH - fuzz_crash_028.md:115:3:115:3
 # PROBLEMS
 ~~~clojure
 (reports
@@ -2247,46 +2246,7 @@ TYPE MISMATCH - fuzz_crash_028.md:115:3:115:3
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(reflow "Are there any missing commas?")))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 115 11) (end 116 3))
-		(headline
-			(reflow "The")
-			(reflow " ")
-			(reflow "first")
-			(reflow " ")
-			(reflow "argument being passed to this function has the wrong type."))
-		(document
-			(source-underlines
-				(display (file "fuzz_crash_028.md") (start 115 3) (end 117 4) (annotation dim) (line-text "\t\tadd_one(dbg # Afist\ner, # afarg\n\t\t),\t456, # ee"))
-				(underline (start 115 11) (end 116 3) (annotation error)))
-			(line-break)
-			(reflow "This argument has the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "{}")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(reflow "But")
-			(reflow " ")
-			(annotated code "add_one")
-			(reflow " ")
-			(reflow "needs the")
-			(reflow " ")
-			(reflow "first")
-			(reflow " ")
-			(reflow "argument to be:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "U64")
-			(annotation-end))))
+			(reflow "Are there any missing commas?"))))
 ~~~
 # TOKENS
 ~~~zig
@@ -3000,7 +2960,11 @@ EndOfFile,
 								(e-literal (string ""))))))
 				(s-let
 					(p-assign (ident "t"))
-					(e-runtime-error (tag "erroneous_value_expr")))
+					(e-runtime-error (tag "erroneous_value_expr")
+						(e-runtime-error (tag "erroneous_value_expr")
+							(e-lookup-local
+								(p-assign (ident "add_one")))
+							(e-runtime-error (tag "erroneous_value_expr")))))
 				(s-for
 					(p-assign (ident "n"))
 					(e-runtime-error (tag "ident_not_in_scope"))

@@ -21,7 +21,9 @@ INVALID ROC VERSION - app_header__roc_version_invalid.md:1:43:1:67
 		(document
 			(reflow "The ")
 			(annotated code "roc")
-			(reflow " entry pins the version of the Roc compiler this file is written for. It must be a string holding either a nightly tag or a release version.")
+			(reflow " entry pins the version of the Roc compiler this file is written for. It must be a string holding a nightly tag, a named-channel nightly tag like ")
+			(annotated code "nightly-fork-2026-08-05-24f0b47")
+			(reflow ", or a release version.")
 			(line-break)
 			(line-break)
 			(text "For example:")

@@ -20638,11 +20638,6 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The literal arguments of each contract call edge, by derivation and
     /// then evidence node, ascending.
     literal_derivation_edges: collections.SafeList(LiteralDerivationEdgeEntry) = .{},
-    /// The literal arguments of each polymorphic constant's canonical
-    /// instantiation, by its entry wrapper's template, ascending
-    /// (`canonicalEdgeArgs`). Boxy's canonical frame derives them from its
-    /// types; Monotype names them by this edge (roc-lang/roc#13598).
-    literal_canonical_edges: collections.SafeList(LiteralEdgeEntry) = .{},
     /// The edge of each platform requirement with a sealed solution, by
     /// requires index, ascending.
     literal_requirement_edges: collections.SafeList(LiteralRequirementEdge) = .{},
@@ -20684,7 +20679,6 @@ pub const CheckedProcedureTemplateTable = struct {
         literal_node_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_use_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_derivation_edges: SerializedSlice(LiteralDerivationEdgeEntry) = .{},
-        literal_canonical_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_requirement_edges: SerializedSlice(LiteralRequirementEdge) = .{},
         literal_implicit_edges: SerializedSlice(LiteralImplicitEdge) = .{},
         literal_requirement_subst_pool: SerializedSlice(CheckedTypeId) = .{},
@@ -21084,14 +21078,6 @@ pub const CheckedProcedureTemplateTable = struct {
             .literal, .canonical => return &.{},
         };
         const found = artifact_serialize.binarySearchByKey(LiteralEdgeEntry, u32, entries, key, literalEdgeEntryOrder) orelse return &.{};
-        return self.literal_edge_args_pool.items()[found.args.start .. found.args.start + found.args.len];
-    }
-
-    /// The literal arguments of the canonical instantiation of the
-    /// polymorphic constant whose entry wrapper is `template`, in its
-    /// literal requirement order.
-    pub fn canonicalEdgeArgs(self: *const CheckedProcedureTemplateTable, template: canonical.CheckedProcedureTemplateId) []const LiteralArgSource {
-        const found = artifact_serialize.binarySearchByKey(LiteralEdgeEntry, u32, self.literal_canonical_edges.items(), @backingInt(template), literalEdgeEntryOrder) orelse return &.{};
         return self.literal_edge_args_pool.items()[found.args.start .. found.args.start + found.args.len];
     }
 
@@ -26256,8 +26242,6 @@ fn publishLiteralArgumentRoots(
         errdefer use_edges.deinit(allocator);
         var derivation_edges = std.ArrayListUnmanaged(LiteralDerivationEdgeEntry).empty;
         errdefer derivation_edges.deinit(allocator);
-        var canonical_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
-        errdefer canonical_edges.deinit(allocator);
         var demand = try allocator.alloc(std.ArrayListUnmanaged(ComptimeRootId), template_count);
         defer {
             for (demand) |*list| list.deinit(allocator);
@@ -26269,6 +26253,9 @@ fn publishLiteralArgumentRoots(
         var requirement_subst_pool = std.ArrayListUnmanaged(CheckedTypeId).empty;
         errdefer requirement_subst_pool.deinit(allocator);
         for (edges.items, edge_args.items, edge_templates.items) |edge, args, holders| {
+            // A canonical instantiation is held by no template, and its
+            // frame derives its literal arguments from its types.
+            if (edge.key == .canonical) continue;
             // A requirement's invocation is held by no template. Only a
             // requirement whose solution was sealed records its edge, with
             // no arguments too: its presence says the solution was sealed
@@ -26349,13 +26336,12 @@ fn publishLiteralArgumentRoots(
                     implicit.args = arg_span;
                 },
                 .literal => checkedArtifactInvariant("a literal obligation's own literal is no edge", .{}),
-                .canonical => |template| try canonical_edges.append(allocator, .{ .key = @backingInt(template), .args = arg_span }),
+                .canonical => unreachable, // the loop skips canonical edges above
             }
         }
         std.sort.pdq(LiteralEdgeEntry, node_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralEdgeEntry, use_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralDerivationEdgeEntry, derivation_edges.items, {}, literalDerivationEdgeEntryLessThan);
-        std.sort.pdq(LiteralEdgeEntry, canonical_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralRequirementEdge, requirement_edges.items, {}, literalRequirementEdgeLessThan);
         templates.literal_requirement_edges.deinit(allocator);
         templates.literal_requirement_edges = .fromOwnedSlice(try requirement_edges.toOwnedSlice(allocator));
@@ -26371,8 +26357,6 @@ fn publishLiteralArgumentRoots(
         templates.literal_use_edges = .fromOwnedSlice(try use_edges.toOwnedSlice(allocator));
         templates.literal_derivation_edges.deinit(allocator);
         templates.literal_derivation_edges = .fromOwnedSlice(try derivation_edges.toOwnedSlice(allocator));
-        templates.literal_canonical_edges.deinit(allocator);
-        templates.literal_canonical_edges = .fromOwnedSlice(try canonical_edges.toOwnedSlice(allocator));
 
         var demand_pool = std.ArrayListUnmanaged(ComptimeRootId).empty;
         errdefer demand_pool.deinit(allocator);
@@ -37246,7 +37230,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 278);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 277);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -43706,8 +43690,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x86, 0x82, 0x2C, 0x66, 0xAD, 0x93, 0x0B, 0xDF, 0xEA, 0x24, 0x86, 0x59, 0x89, 0xFF, 0x3B, 0xFE,
-        0x23, 0x08, 0x8D, 0x66, 0xD4, 0x48, 0xC8, 0xC0, 0xB4, 0x96, 0xF8, 0xC4, 0xAA, 0x4C, 0x93, 0x57,
+        0xE3, 0x65, 0xC8, 0x67, 0x45, 0x36, 0x6C, 0xCB, 0x69, 0x06, 0x18, 0xEE, 0x25, 0xFF, 0xD8, 0xA3,
+        0xF2, 0xAB, 0xC3, 0x13, 0x73, 0x7E, 0x99, 0xFB, 0x16, 0x7A, 0x23, 0x6C, 0xFF, 0xA1, 0xF4, 0x2C,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
