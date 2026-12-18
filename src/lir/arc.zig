@@ -20626,6 +20626,150 @@ test "RC repeated union projections keep their field across a result join" {
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 }
 
+test "RC a repeated complete read in a join body keeps its field past the arms" {
+    try checkRepeatedReadKeepsField(.direct);
+}
+
+test "RC a repeated complete read through an owned record keeps its field past the arms" {
+    try checkRepeatedReadKeepsField(.stored_inner);
+}
+
+test "RC a repeated complete read through a borrowed record keeps its field past the arms" {
+    try checkRepeatedReadKeepsField(.borrowed_inner);
+}
+
+test "RC a repeated complete read of a shared inner record keeps its field past the arms" {
+    try checkRepeatedReadKeepsField(.shared_inner);
+}
+
+test "RC a repeated complete read of a moved inner record keeps its field past the arms" {
+    try checkRepeatedReadKeepsField(.moved_inner);
+}
+
+/// How the join body of `checkRepeatedReadKeepsField` reads the union again.
+const RepeatedReadShape = enum {
+    /// The record holds the union.
+    direct,
+    /// An inner record holds the union. The body reads the inner record again
+    /// and stores it too.
+    stored_inner,
+    /// An inner record holds the union. The body reads the inner record again
+    /// only to read the union.
+    borrowed_inner,
+    /// An inner record holds the union. The body reads the union from the
+    /// first read of the inner record.
+    shared_inner,
+    /// An inner record holds the union. The body reads the inner record again,
+    /// reads the union from it and moves the inner record into a call. Only
+    /// then does it use the union.
+    moved_inner,
+};
+
+/// A record of a number and a tag union is read before a `match` whose arm
+/// takes a list out of the union's payload. The body of the match's join
+/// reads the union again and stores it, then reads the number. The second
+/// read becomes an alias of the first, so it is a use of the record's field:
+/// no arm may release the field.
+fn checkRepeatedReadKeepsField(shape: RepeatedReadShape) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const payload_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .str },
+    });
+    const tagged_layout = try f.layouts.putTagUnion(&.{ payload_layout, .str });
+    const inner_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = tagged_layout },
+    });
+    const container_layout = if (shape == .direct) inner_layout else try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = inner_layout },
+    });
+    const result_layout = if (shape == .stored_inner) try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = tagged_layout },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = .i64 },
+        .{ .index = 3, .layout = inner_layout },
+    }) else try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = if (shape == .moved_inner) .i64 else tagged_layout },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = .i64 },
+    });
+    const container = try f.local(container_layout);
+    const first_inner = try f.local(inner_layout);
+    const first = try f.local(tagged_layout);
+    const first_tag = try f.local(.u32);
+    const payload = try f.local(payload_layout);
+    const taken = try f.local(f.list_i64);
+    const empty = try f.local(f.list_i64);
+    const cell = try f.local(f.list_i64);
+    const second_inner = try f.local(inner_layout);
+    const second = try f.local(tagged_layout);
+    const number = try f.local(.i64);
+    const call_result = try f.local(.i64);
+    const result = try f.local(result_layout);
+    const id = f.freshJoinPointId();
+
+    const ret = try f.ret(result);
+    const build = try f.assignStruct(result, switch (shape) {
+        .stored_inner => &.{ second, cell, number, second_inner },
+        .moved_inner => &.{ call_result, cell, number },
+        .direct, .borrowed_inner, .shared_inner => &.{ second, cell, number },
+    }, ret);
+    const read_number = try f.assignRefField(number, container, 0, build);
+    const body = switch (shape) {
+        .direct => try f.assignRefField(second, container, 1, read_number),
+        .stored_inner, .borrowed_inner => try f.assignRefField(second_inner, container, 1, try f.assignRefField(second, second_inner, 1, read_number)),
+        .shared_inner => try f.assignRefField(second, first_inner, 1, read_number),
+        .moved_inner => moved: {
+            const use_union = try f.expectStmt(second, read_number);
+            const move_inner = try f.assignCall(call_result, &.{second_inner}, use_union);
+            // The record's read comes before the union's read in the store, so
+            // both reads resolve to the same root.
+            const read_inner = try f.assignRefField(second_inner, container, 1, move_inner);
+            const read_union = try f.assignRefField(second, second_inner, 1, move_inner);
+            f.store.getCFStmtPtr(read_inner).assign_ref.next = read_union;
+            break :moved read_inner;
+        },
+    };
+    const take_jump = try f.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    const take_arm = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(first, 0, 0),
+        .next = try f.assignRefField(taken, payload, 0, try f.setLocal(cell, taken, .initialize_join_param, take_jump)),
+    } }, .test_fixture);
+    const empty_jump = try f.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    const empty_arm = try f.assignList(empty, &.{}, try f.setLocal(cell, empty, .initialize_join_param, empty_jump));
+    const branch = try f.assignDiscriminant(first_tag, first, try f.switchStmt(first_tag, empty_arm, take_arm, null));
+    // The first reads dominate the join, so its body may name them.
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = id,
+        .params = try f.span(&.{cell}),
+        .body = body,
+        .remainder = branch,
+    } }, .test_fixture);
+    const reads = if (shape == .direct)
+        try f.assignRefField(first, container, 1, join)
+    else
+        try f.assignRefField(first_inner, container, 1, try f.assignRefField(first, first_inner, 1, join));
+    const start = try f.assignCall(container, &.{}, reads);
+    _ = try f.addProc(&.{}, start, result_layout);
+
+    // Insertion certifies the emitted body, which rejects a use of the union
+    // after an arm released it.
+    try f.run();
+
+    const repeated = f.store.getCFStmt(f.joinBody(id));
+    if (repeated != .assign_ref) return error.TestUnexpectedResult;
+    try testing.expect(repeated.assign_ref.op.kind == .local);
+    const representative = switch (shape) {
+        .direct, .shared_inner => first,
+        .stored_inner, .borrowed_inner, .moved_inner => first_inner,
+    };
+    try testing.expectEqual(representative, repeated.assign_ref.op.source);
+}
+
 test "RC complete projection after a rebind of its root keeps its own read" {
     try checkProjectionAfterRebind(false);
     try checkProjectionAfterRebind(true);

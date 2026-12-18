@@ -17,7 +17,7 @@ above : I64 -> (I64 -> Bool)
 above = |n| |y| y > n
 
 shown : Code.Bound(Str) -> Str
-shown = |bound| "${bound.value()} inputs ${Str.inspect(bound.inputs())}"
+shown = |held| "${held.value()} inputs ${Str.inspect(held.inputs())}"
 
 bound : I64 -> Str
 bound = |n| {

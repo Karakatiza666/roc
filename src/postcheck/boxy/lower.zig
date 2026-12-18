@@ -2877,7 +2877,7 @@ pub const Program = struct {
                 if (template.reuse == .none) return id;
                 template.reuse = .none;
             },
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return id,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_instances, .code_description, .code_bound, .bound_call => return id,
         }
         return self.worker_ids.get(original) orelse invariant("a reuse variant's original worker is missing");
     }
@@ -2891,7 +2891,7 @@ pub const Program = struct {
         return switch (callee_worker.key) {
             .lambda => callee_worker.direct,
             .template => !callee_worker.imported,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_instances, .code_description, .code_bound, .bound_call => false,
         };
     }
 
@@ -2911,7 +2911,7 @@ pub const Program = struct {
                 lambda.reuse = reuse;
             },
             .template => |*template| template.reuse = reuse,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a reuse variant was asked of a worker that is no local procedure"),
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_instances, .code_description, .code_bound, .bound_call => invariant("a reuse variant was asked of a worker that is no local procedure"),
         }
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));

@@ -427,6 +427,12 @@ pub const Reifier = struct {
     /// was selected for: `x` in `|x| x * 2.U8`, whose default `Dec` has no
     /// `times` that takes a `U8`. Such a variable has no type to seal to.
     unfit: RowVars = .empty,
+    /// Every variable that a scheme of this module quantifies: the schemes of
+    /// its templates and of its generalized local scopes. A use instantiates
+    /// a scheme at fresh variables, so a body holds a quantified variable only
+    /// inside its scheme, and this set answers for the schemes around any
+    /// place. Built on first ask (`isDecided`).
+    quantified: ?RowVars = null,
     /// What this reader shares with every other module's reader: the site's
     /// rows, who calls whom, and the first refusal.
     walk: *Walk,
@@ -765,6 +771,7 @@ pub const Reifier = struct {
         self.nominal_args.deinit(self.gpa);
         self.related.deinit(self.gpa);
         self.unfit.deinit(self.gpa);
+        if (self.quantified) |*quantified| quantified.deinit(self.gpa);
         self.folding.deinit(self.gpa);
         if (self.iter_loops) |*loops| loops.deinit(self.gpa);
         if (self.defining_statements) |*defining| defining.deinit();
@@ -9059,7 +9066,12 @@ pub const Reifier = struct {
             // stage, as every derivation the walk does not expand is.
             .empty_tag_union => self.derivedEq(lhs, rhs, resolved.id, region),
             .flex, .rigid => |variable| blk: {
-                const sealed = try self.sealedVariable(resolved.id, variable, region) orelse break :blk self.rejectOpen(type_id, region);
+                const sealed = try self.sealedVariable(resolved.id, variable, region) orelse {
+                    // No value exists at a decided variable, so it compares
+                    // as the empty tag union does.
+                    if (try self.isDecided(resolved.id)) break :blk self.derivedEq(lhs, rhs, resolved.id, region);
+                    break :blk self.rejectOpen(type_id, region);
+                };
                 break :blk b.primOf(try b.namedPrim(primitiveOwnerText(defaultBuiltin(sealed)).?, "is_eq"), &.{ lhs, rhs }, try self.rt().boolTy());
             },
             .pending, .err => self.rejectError(.unresolved_type, region, "an unresolved type"),
@@ -9582,11 +9594,12 @@ pub const Reifier = struct {
                 // A row variable nothing pins is the row default lowering
                 // seals it to (design.md "Row Coercion Primitive": a value
                 // keeps its own row, so a tag built before its widening holds
-                // the variable in its own type).
-                if (payload == .flex and payload.variableSealsToRowDefault()) break :blk switch (checked.sealedVariable(variable)) {
+                // the variable in its own type). A decided variable is its
+                // one instantiation.
+                if (payload.variableSealsToRowDefault() or try self.isDecided(type_id)) break :blk switch (checked.sealedVariable(variable)) {
                     .empty_record => types.recordTy(&.{}),
                     .empty_tag_union => types.tagUnionTy(&.{}),
-                    .dec, .str => unreachable, // a variable that seals to its row default has no numeric default
+                    .dec, .str => unreachable, // a variable with a numeric default is sealed above
                 };
                 break :blk self.rejectOpen(type_id, region);
             },
@@ -10795,6 +10808,30 @@ pub const Reifier = struct {
         return sealed;
     }
 
+    /// Whether the variable `type_id`, which no substitution fixed, is a
+    /// decided variable where the walk reads it (design.md "Decided
+    /// Variables"): it seals without specialization, and no scheme quantifies
+    /// it. Lowering gives such a variable one instantiation, so a description
+    /// names that one. A variable that a scheme quantifies, and that no use
+    /// fixed, is an input of the definition, and stays open.
+    ///
+    /// The signature of the site's root row is the `f` of its `Code(f)`. What
+    /// stands open there is for the place that receives the description to
+    /// decide, so nothing in it is decided here. The walk reads that
+    /// signature, and the proxy type of a `Code.ty_of`, before it is inside
+    /// any row.
+    fn isDecided(self: *Reifier, type_id: CheckedTypeId) Allocator.Error!bool {
+        if (self.walk.rows.items.len == 0) return false;
+        if (!self.types.payload(type_id).variableSealsWithoutSpecialization()) return false;
+        if (self.quantified == null) {
+            var quantified: RowVars = .empty;
+            errdefer quantified.deinit(self.gpa);
+            for (self.procedure_templates.scheme_vars_pool.items()) |variable| try quantified.put(self.gpa, variable, {});
+            self.quantified = quantified;
+        }
+        return !self.quantified.?.contains(type_id);
+    }
+
     /// Build a signature type with the walk told where in the signature it
     /// stands, so a refusal at a type variable names the place.
     fn placedTy(self: *Reifier, type_id: CheckedTypeId, region: base.Region, place: TypePlace) Error!TyId {
@@ -10920,19 +10957,33 @@ pub const Reifier = struct {
 
         var substitution: Substitution = .empty;
         errdefer substitution.deinit(self.gpa);
+        const copied: ?[]const CheckedTypeId = if (use_expr) |expr| caller.plans.siteSubstitution(expr) else null;
+        if (copied) |copies| {
+            if (copies.len != scheme_vars.len) invariant("a use's recorded substitution disagrees with its scheme's variables");
+            // A row variable stands for the rest of its row only: the members
+            // that the links nearer the front of the row do not name. The
+            // match can bind it only to the whole row of the use
+            // (`matchRecord`), and that row holds the named members too. The
+            // checker recorded the copy of the variable at this use, and that
+            // copy is exactly the rest. Thus the copy comes first, and a read
+            // of the variable alone, as `Code.Proxy(new)` reads `new` of
+            // `{ id : k, ..new }`, gets the rest and not the whole row.
+            var rows = try self.rowVars(scheme.root);
+            defer rows.deinit(self.gpa);
+            for (scheme_vars, copies) |scheme_var, copy| {
+                if (rows.contains(scheme_var)) try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
+            }
+        }
         if (fixed) |payload| try self.matchType(&substitution, scheme_vars, scheme.root, caller.resolvedType(payload));
 
         // A variable only a `where` obligation names, such as the literal's
         // in `f = |x| x * 2`, is not in `f`'s type, so the match cannot reach
         // it. The checker recorded what the use copied every variable to, and
         // the dispatch that obligation selected fixed the copy.
-        if (use_expr) |expr| {
-            if (caller.plans.siteSubstitution(expr)) |copied| {
-                if (copied.len != scheme_vars.len) invariant("a use's recorded substitution disagrees with its scheme's variables");
-                for (scheme_vars, copied) |scheme_var, copy| {
-                    if (substitution.contains(scheme_var)) continue;
-                    try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
-                }
+        if (copied) |copies| {
+            for (scheme_vars, copies) |scheme_var, copy| {
+                if (substitution.contains(scheme_var)) continue;
+                try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
             }
         }
 
@@ -11212,7 +11263,9 @@ pub const Reifier = struct {
         // needs them. The use's whole record is what it binds to: the residual
         // is no type the artifact holds. A walk drops a field a nearer link
         // already named, and an owner term binds the variable to exactly the
-        // rest (`TableBuilder.ownerTerm`).
+        // rest (`TableBuilder.ownerTerm`). A use that recorded its copy of
+        // the variable binds it to that copy, which is exactly the rest,
+        // before the match (`instantiationOf`).
         const row = self.recordRowTail(ext) orelse return;
         for (scheme_vars) |scheme_var| {
             if (scheme_var != row) continue;
@@ -11411,7 +11464,8 @@ pub const Reifier = struct {
         // ones the scheme named, bound to the use's whole union as a record's
         // row is (`matchRecord`): `collectVariants` drops a variant a nearer
         // link already named, and an owner term binds the variable to
-        // exactly the rest (`TableBuilder.ownerTerm`).
+        // exactly the rest (`TableBuilder.ownerTerm`). A recorded copy comes
+        // first, as for a record (`instantiationOf`).
         const row = self.tagRowTail(ext) orelse return;
         for (scheme_vars) |scheme_var| {
             if (scheme_var != row) continue;
@@ -12003,7 +12057,8 @@ const TypePlace = union(enum) {
 /// still open after that is sealed by the default checking published on it,
 /// by the rule `lowerCheckedTypeVariable` seals it by. So `x` in `|x| x * 2`
 /// describes at `Dec`, and `x` in `same = |x| x`, which carries no default,
-/// stays open and is refused.
+/// stays open and is refused. A decided variable carries no numeric default
+/// either, and `Reifier.isDecided` answers for it.
 fn defaultedVariable(variable: checked.CheckedTypeVariable) ?checked.literal_defaulting.DefaultTarget {
     const phase = variable.numeric_default_phase orelse return null;
     return checked.literal_defaulting.defaultTargetForPhase(phase) orelse
@@ -13171,6 +13226,10 @@ pub const Walk = struct {
         /// The digests of the nodes of an `inline` view (V5a); null for `graph`.
         digests: ?code_emit.TreeId,
         origins: reify.provenance.Emitted,
+        /// The site's slots after normalization, which `slot_order` names.
+        /// Normalization makes a slot for each projection of a slot it
+        /// exposes (N18b), so these can be more than the slots the walk made.
+        slots: []ir.Slot,
         slot_order: []ir.SlotId,
         /// The root row delivers a data literal (`rootDeliversDataLiteral`).
         data_literal: bool,
@@ -13240,6 +13299,7 @@ pub const Walk = struct {
         var memo = self.normalized.valueIterator();
         while (memo.next()) |m| {
             m.origins.deinit(self.gpa);
+            self.gpa.free(m.slots);
             self.gpa.free(m.slot_order);
         }
         self.normalized.deinit(self.gpa);
@@ -13526,6 +13586,17 @@ pub const Walk = struct {
         const memo_key = .{ self.view, walked ^ slotsDigest(&site.store), reify.provenance.digest(&site.store) };
         if (self.normalized.get(memo_key)) |memo| {
             if (self.value_literal and !memo.data_literal) return self.refuseValueLiteral(region);
+            // The key holds `slotsDigest`, so the walk made the slots the
+            // memo's site had before normalization. Take the slots its
+            // normalization made too, which `slot_order` can name.
+            if (std.debug.runtime_safety) {
+                std.debug.assert(site.store.slots.items.len <= memo.slots.len);
+                for (site.store.slots.items, memo.slots[0..site.store.slots.items.len]) |walked_slot, memo_slot| {
+                    std.debug.assert(walked_slot.ty == memo_slot.ty and std.meta.eql(walked_slot.source, memo_slot.source));
+                }
+            }
+            site.store.slots.clearRetainingCapacity();
+            try site.store.slots.appendSlice(site.store.gpa, memo.slots);
             try self.bindSlots(memo.slot_order, region);
             try self.publish(site_key, &memo.origins);
             var emitter = try code_emit.Emitter.init(self.gpa, self.valueTree(), &site.store, &site.types);
@@ -13549,10 +13620,12 @@ pub const Walk = struct {
         try self.bindSlots(emitter.slot_order, region);
         var origins = try reify.provenance.emitted(self.gpa, &site.store, root);
         errdefer origins.deinit(self.gpa);
+        const slots = try self.gpa.dupe(ir.Slot, site.store.slots.items);
+        errdefer self.gpa.free(slots);
         const slot_order = try self.gpa.dupe(ir.SlotId, emitter.slot_order);
         errdefer self.gpa.free(slot_order);
         try self.publish(site_key, &origins);
-        try self.normalized.put(self.gpa, memo_key, .{ .graph = graph, .digests = digests, .origins = origins, .slot_order = slot_order, .data_literal = data_literal });
+        try self.normalized.put(self.gpa, memo_key, .{ .graph = graph, .digests = digests, .origins = origins, .slots = slots, .slot_order = slot_order, .data_literal = data_literal });
         if (digests) |d| return self.writeValue(try emitter.inlinedOf(graph, d, self.first_slot, site_key));
         return self.writeValue(try emitter.siteOf(graph, self.first_slot, site_key));
     }
@@ -16647,7 +16720,7 @@ const TableBuilder = struct {
     /// The owner term of `framed`: its type in its store, with the term of
     /// what its frame fixes each variable it mentions to (Q17).
     ///
-    /// A frame binds a row variable to the whole row a use matched
+    /// A frame can bind a row variable to the whole row a use matched
     /// (`Reifier.matchRecord`), but the variable stands for the rest of that
     /// row only. So a variable that ends a row whose nearer links name labels
     /// is bound to a row term of exactly the rest: the members of the bound
@@ -16723,10 +16796,16 @@ const TableBuilder = struct {
         defer fields.deinit(self.gpa);
         var current = fixed;
         while (true) {
+            // A binding can be the copy that the use recorded
+            // (`Reifier.instantiationOf`), which is exactly the rest. Such a
+            // copy can be a variable that the frame of the use fixes, and it
+            // can be empty.
+            current = Reifier.settledType(current);
             const reader = current.reader;
             const record = switch (reader.types.payload(current.id)) {
                 .record => |record| record,
-                .field_kind, .alias, .function, .nominal, .tuple, .tag_union, .empty_record, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a record row to no record"),
+                .empty_record => break,
+                .field_kind, .alias, .function, .nominal, .tuple, .tag_union, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a record row to no record"),
             };
             fields.clearRetainingCapacity();
             try reader.recordFields(&fields, record.fields, record.ext);
@@ -16775,10 +16854,14 @@ const TableBuilder = struct {
         defer tags.deinit(self.gpa);
         var current = fixed;
         while (true) {
+            // A binding can be the copy that the use recorded, as in
+            // `ownerRecordRest`.
+            current = Reifier.settledType(current);
             const reader = current.reader;
             const union_ty = switch (reader.types.payload(current.id)) {
                 .tag_union => |union_ty| union_ty,
-                .field_kind, .alias, .function, .nominal, .tuple, .record, .empty_record, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a tag row to no tag union"),
+                .empty_tag_union => break,
+                .field_kind, .alias, .function, .nominal, .tuple, .record, .empty_record, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a tag row to no tag union"),
             };
             tags.clearRetainingCapacity();
             try reader.unionTags(&tags, union_ty.tags, union_ty.ext);
@@ -17283,6 +17366,26 @@ const TableBuilder = struct {
         }
     }
 
+    /// Refuse each table that reaches a refused table through its forward
+    /// entries, so that it records no template and no entry. No use passes
+    /// such a table, because `firstRejection` refuses the use. Lowering
+    /// emits a worker for each table that serves a template, and that worker
+    /// reads the table of each forward entry. So a table that serves a
+    /// template must reach only tables that serve a template. Example: the
+    /// table of `xs = table({})`, where the use of `xs` leaves open the
+    /// proxy that `table` gives to `Code.ty_of`.
+    fn refuseTablesReachingRefusals(self: *TableBuilder) Allocator.Error!void {
+        for (0..self.tables.items.len) |table| {
+            if (self.rejections.items[table] != null) continue;
+            const rejection = try self.firstRejection(@intCast(table)) orelse continue;
+            self.rejections.items[table] = rejection;
+            self.tables.items[table] = .{};
+            self.table_bounds.items[table] = .{};
+            self.templates.items[table] = .{ .module = .{}, .template = InstanceTables.none };
+            self.readers.items[table] = null;
+        }
+    }
+
     /// The first refusal among the tables `root` reaches, or null.
     fn firstRejection(self: *TableBuilder, root: u32) Allocator.Error!?Rejection {
         var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -17471,6 +17574,7 @@ const TableBuilder = struct {
     /// root. Takes the builder's lists.
     fn finish(self: *TableBuilder) Allocator.Error!InstanceTables {
         const gpa = self.gpa;
+        try self.refuseTablesReachingRefusals();
         std.mem.sort(InstanceTables.RootBound, self.root_bounds.items, {}, rootBoundLessThan);
         var result: InstanceTables = .{};
         errdefer result.deinit(gpa);

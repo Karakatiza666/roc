@@ -1750,11 +1750,14 @@ reporting_annotated_row_value: ?Var = null,
 /// uncommitted tail of this rank or a deeper one is decided, and one whose
 /// tail belongs to an enclosing definition waits for that definition's
 /// boundary, where its annotation has been related (design.md "Methods On
-/// Open Rows"). `.outermost` once the module has solved; null while
-/// checking expressions.
+/// Open Rows"). A method an annotation states on its row variable, called on
+/// a value that is not yet one of the annotation's records, waits the same
+/// way for the boundary of the annotation's definition
+/// (`waitsForAnnotatedRowValue`). `.outermost` once the module has solved;
+/// null while checking expressions.
 deciding_plain_rank: ?Rank = null,
-/// Whether a method call on a plain record or tag union is waiting for its
-/// definition's boundary (`deciding_plain_rank`).
+/// Whether a method call is waiting for a definition's boundary
+/// (`deciding_plain_rank`).
 plain_decisions_waiting: bool = false,
 /// The walk `waitsForPlainDecision` runs over a compared value's data.
 plain_wait_pending: std.ArrayListUnmanaged(Var) = .empty,
@@ -1778,6 +1781,11 @@ frozen_relation_reachable: collections.EpochBitSet(Var, .insertion),
 /// variable keeps it there, so its failure is reported at that use when the
 /// row is later decided.
 open_row_failure_exprs: collections.DenseMapUnmanaged(Var, StaticDispatchConstraint.Provenance.OptExprIdx) = .empty,
+/// The callable of each requirement that a row variable held and that was
+/// queued as a relation on its record or tag union. Such a relation was stated
+/// about the whole value, so another open row holds it whatever its method's
+/// shape, a parser or encoder included (design.md "Methods On Open Rows").
+row_stated_requirements: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// The dispatcher of every interpolation whose conversion this module checks,
 /// so the checked boundary can ground the parameters of its literal
 /// conversions that nothing quantifies (Unquantified Literal Type Parameters
@@ -2435,6 +2443,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reach_marks = .scratch,
     .frozen_relation_reachable = .scratch,
     .open_row_failure_exprs = .keyed,
+    .row_stated_requirements = .keyed,
     .interpolation_dispatchers = .keyed,
     .interpolation_part_numerals = .keyed,
     .retired_literal_dispatch_plans = .keyed,
@@ -28021,7 +28030,7 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                                 segment = self.types.getAliasBackingVar(alias);
                                 continue;
                             },
-                            .rigid => |rigid| if (self.holdsRowVariableWhereClause(rigid.constraints, current.var_)) {
+                            .rigid => |rigid| if (self.holdsRowVariableWhereClause(rigid.constraints)) {
                                 try endings.append(self.gpa, .{ .row = current.var_, .value = resolved.var_ });
                             },
                             .flex, .err, .field_presence => {},
@@ -28052,7 +28061,7 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
         const rigid = self.types.resolveVar(ending.row).desc.content.rigid;
         stated.clearRetainingCapacity();
         for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| {
-            if (!self.isValueFirstWhereClause(constraint, ending.row)) {
+            if (constraint.receiver != .holder or constraint.origin != .where_clause) {
                 try stated.append(self.gpa, constraint);
                 continue;
             }
@@ -28081,31 +28090,11 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
 
 /// Whether a rigid's constraints include a `where` clause not yet stated on
 /// the values its row ends (`stateRowVariableRequirementsOnTheirValues`).
-fn holdsRowVariableWhereClause(self: *Self, range: StaticDispatchConstraint.SafeList.Range, row: Var) bool {
+fn holdsRowVariableWhereClause(self: *Self, range: StaticDispatchConstraint.SafeList.Range) bool {
     for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
-        if (self.isValueFirstWhereClause(constraint, row)) return true;
+        if (constraint.receiver == .holder and constraint.origin == .where_clause) return true;
     }
     return false;
-}
-
-/// Whether a constraint is a `where` clause on the row variable `row` whose
-/// method takes the value as its first argument (`r.is_eq : r, r -> Bool`),
-/// so it is about each record or tag union that ends in `row` (design.md
-/// "Methods On Open Rows").
-fn isValueFirstWhereClause(self: *Self, constraint: StaticDispatchConstraint, row: Var) bool {
-    if (constraint.receiver != .holder or constraint.origin != .where_clause) return false;
-    var signature = constraint.fn_var;
-    const func = while (true) switch (self.types.resolveVar(signature).desc.content) {
-        .structure => |flat| switch (flat) {
-            .fn_pure, .fn_effectful, .fn_unbound => |func| break func,
-            .record, .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type => return false,
-        },
-        .alias => |alias| signature = self.types.getAliasBackingVar(alias),
-        .flex, .rigid, .field_presence, .err => return false,
-    };
-    const args = self.types.sliceVars(func.args);
-    if (args.len == 0) return false;
-    return self.types.resolveVar(args[0]).var_ == self.types.resolveVar(row).var_;
 }
 
 /// A `Code` may name a function parameter's type, or what the annotated
@@ -36745,7 +36734,7 @@ fn mkBoundCaptureDispatch(
         .provenance = constraintProvenance(null),
     };
     // The expect the site stands in watches the requirement.
-    if (expect_slot) |slot| try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = constraint_fn_var });
+    if (expect_slot) |slot| try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = constraint_fn_var, .region = region });
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
     const constrained_var = try self.freshFromContent(
         .{ .flex = Flex{ .name = null, .constraints = constraint_range } },
@@ -44091,7 +44080,7 @@ fn pinWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), outer_rank
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
     while (true) {
-        try self.pinRequirementVarsReached(&pending, &seen, outer_rank, env);
+        try self.pinRequirementVarsReached(pending, &seen, outer_rank, env);
         // A `Code` argument whose type this pins is no longer this boundary's
         // to decide: an enclosing boundary or the module end decides it, and
         // relates its type to the `a` of its `Code(a)` there. That relation
@@ -51979,16 +51968,32 @@ fn typeSchemeRequirementIndex(
     return null;
 }
 
+/// The method a requirement names and the value it is about: the record or
+/// tag union a row variable's requirement records, or null for the variable
+/// that holds the requirement. Requirements one variable holds are the same
+/// requirement only when both agree (design.md "Methods On Open Rows").
+const MethodOnValue = struct {
+    fn_name: Ident.Idx,
+    open_row_value: ?Var,
+};
+
+fn methodOnValue(self: *const Self, constraint: StaticDispatchConstraint) MethodOnValue {
+    return .{
+        .fn_name = constraint.fn_name,
+        .open_row_value = if (constraint.openRowValue()) |value| self.types.resolveVar(value).var_ else null,
+    };
+}
+
 const GeneralizedSchemeRequirementKey = struct {
     receiver_root: Var,
-    fn_name: Ident.Idx,
+    method: MethodOnValue,
     origin_tag: std.meta.Tag(StaticDispatchConstraint.Origin),
     origin_flag: bool,
     callable_shape: [32]u8,
 };
 
 const GeneralizedAttachedConstraintKey = struct {
-    fn_name: Ident.Idx,
+    method: MethodOnValue,
     origin_tag: std.meta.Tag(StaticDispatchConstraint.Origin),
     origin_flag: bool,
     callable_shape: [32]u8,
@@ -52253,7 +52258,7 @@ fn deduplicateGeneralizedDispatchRequirements(
             // Literal metadata is aggregated by the literal-specific path.
             if (constraint.origin == .from_literal) continue;
             const key = GeneralizedAttachedConstraintKey{
-                .fn_name = constraint.fn_name,
+                .method = self.methodOnValue(constraint),
                 .origin_tag = std.meta.activeTag(constraint.origin),
                 .origin_flag = dispatchConstraintOriginFlag(constraint.origin),
                 .callable_shape = try self.generalizedCallableShape(anchors, callable_shapes, constraint.fn_var, value, env),
@@ -52284,7 +52289,7 @@ fn deduplicateGeneralizedDispatchRequirements(
             var duplicate = false;
             for (retained_constraints.items) |*retained| {
                 if (retained.origin == .from_literal) continue;
-                if (!retained.fn_name.eql(constraint.fn_name)) continue;
+                if (!std.meta.eql(self.methodOnValue(retained.*), self.methodOnValue(constraint))) continue;
                 if (self.types.resolveVar(retained.fn_var).var_ != fn_root) continue;
                 // A dot call and a where-clause requirement are both uses of
                 // the one method; operators and literal conversions keep one
@@ -52346,7 +52351,7 @@ fn deduplicateGeneralizedDispatchRequirements(
 
         const key = GeneralizedSchemeRequirementKey{
             .receiver_root = self.types.resolveVar(requirement.receiver_var).var_,
-            .fn_name = requirement.constraint.fn_name,
+            .method = self.methodOnValue(requirement.constraint),
             .origin_tag = std.meta.activeTag(requirement.constraint.origin),
             .origin_flag = dispatchConstraintOriginFlag(requirement.constraint.origin),
             .callable_shape = try self.generalizedCallableShape(anchors, callable_shapes, requirement.constraint.fn_var, value, env),
@@ -52588,8 +52593,8 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
     defer snapshot.deinit(self.gpa);
     var copies: std.ArrayListUnmanaged(SameMethodCopy) = .empty;
     defer copies.deinit(self.gpa);
-    var retained_by_name = std.AutoHashMap(Ident.Idx, SameMethodRequirement).init(self.gpa);
-    defer retained_by_name.deinit();
+    var retained_by_method = std.AutoHashMap(MethodOnValue, SameMethodRequirement).init(self.gpa);
+    defer retained_by_method.deinit();
     var visited = std.AutoHashMap(Var, void).init(self.gpa);
     defer visited.deinit();
 
@@ -52627,13 +52632,13 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
                 try snapshot.append(self.gpa, copy.requirement);
             }
             if (snapshot.items.len <= 1) continue;
-            retained_by_name.clearRetainingCapacity();
+            retained_by_method.clearRetainingCapacity();
             for (snapshot.items) |requirement| {
                 const constraint = requirement.constraint;
                 // A number or string literal's conversions are already one
                 // relation: they have one callable type per literal kind.
                 if (isFixedLiteralConversion(constraint.origin)) continue;
-                const entry = try retained_by_name.getOrPut(constraint.fn_name);
+                const entry = try retained_by_method.getOrPut(self.methodOnValue(constraint));
                 if (!entry.found_existing) {
                     entry.value_ptr.* = requirement;
                     continue;
@@ -54598,7 +54603,12 @@ fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!b
     for (env.deferred_static_dispatch_constraints.items()[self.unchangedFlexPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
-        if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
+        if (deferred.waiting_on_plain_decision) {
+            if (try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
+            if (self.annotatedOpenRowOf(deferred.var_)) |rigid_row| {
+                if (self.waitsForAnnotatedRowValue(rigid_row, deferred.constraints, deferred.var_)) continue;
+            }
+        }
         if (try self.deferredConstraintWaitsOnDerivedCodec(.parse, deferred)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.encode, deferred)) continue;
         return true;
@@ -61627,7 +61637,8 @@ fn recordSettledDeferredDispatchRelation(
         if (generated_codec and
             (self.final_codec_dispatch_constraint_fns.contains(constraint.fn_var) or
                 self.schemeDefersGeneratedCodecConstraint(constraint.fn_var) or
-                varListContains(scheme_owned_codec_fns, constraint.fn_var)))
+                varListContains(scheme_owned_codec_fns, constraint.fn_var) or
+                self.openRowHoldsRelation(deferred.var_, constraint)))
         {
             continue;
         }
@@ -62361,7 +62372,14 @@ inline fn processDeferredDispatchEntryRelations(
     // type variable.
     var annotated_row_value: ?Var = null;
     if (self.annotatedOpenRowOf(deferred_constraint.var_)) |rigid_row| {
+        if (self.waitsForAnnotatedRowValue(rigid_row, deferred_constraint.constraints, deferred_constraint.var_)) {
+            self.plain_decisions_waiting = true;
+            deferred_constraint.waiting_on_plain_decision = true;
+            try self.scratch_deferred_static_dispatch_constraints.append(deferred_constraint);
+            return .next;
+        }
         if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_) or
+            self.relationsWereStatedOnRows(deferred_constraint.constraints) or
             self.annotatedRowStatesRelations(rigid_row, deferred_constraint.constraints, deferred_constraint.var_))
         {
             annotated_row_value = deferred_constraint.var_;
@@ -62434,7 +62452,8 @@ inline fn processDeferredDispatchEntryRelations(
                 }
                 // Then, lookup the inferred constraint in the actual list of rigid constraints
                 const matched_rigid_var = if (annotated_row_value) |value|
-                    self.annotatedRowRequirementFor(rigid_constraints_range, constraint.fn_name, value)
+                    self.recordedRowRequirementFor(rigid_constraints_range, constraint) orelse
+                        self.annotatedRowRequirementFor(rigid_constraints_range, constraint.fn_name, value)
                 else
                     self.ident_to_var_map.get(constraint.fn_name);
                 if (matched_rigid_var) |rigid_var| {
@@ -62785,7 +62804,9 @@ inline fn processDeferredDispatchEntryRelations(
             // row variable holds the requirement until then (design.md
             // "Methods On Open Rows").
             if (self.openRowOf(dispatcher_resolved.var_)) |row| {
-                if (self.relationsCallMethodsOn(deferred_constraint.constraints, dispatcher_resolved.var_)) {
+                if (self.relationsCallMethodsOn(deferred_constraint.constraints, dispatcher_resolved.var_) or
+                    self.relationsWereStatedOnRows(deferred_constraint.constraints))
+                {
                     try self.holdOnOpenRow(env, deferred_constraint, row);
                     break :dispatch_resolution;
                 }
@@ -64545,6 +64566,7 @@ fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstr
             continue;
         };
         if (self.open_row_failure_exprs.get(at_value.fn_var)) |failure_expr| redirected.failure_expr = failure_expr;
+        try self.row_stated_requirements.put(self.gpa, at_value.fn_var, {});
         redirected.constraints = try self.types.appendStaticDispatchConstraints(&.{at_value});
         redirected.region = self.queuedReceiverRegion(redirected.var_);
         _ = try env.deferred_static_dispatch_constraints.append(self.gpa, redirected);
@@ -64607,6 +64629,13 @@ fn holdOnOpenRow(self: *Self, env: *Env, entry: DeferredConstraintCheck, row: Va
         try self.recordSchemeRequirementCandidate(row, held, .creation, null, false);
     }
     try self.open_row_holders.append(self.gpa, row);
+}
+
+/// Whether the open row that `value` ends in holds `constraint`: the relation
+/// is not decided yet, a use supplies the type that decides it.
+fn openRowHoldsRelation(self: *Self, value: Var, constraint: StaticDispatchConstraint) bool {
+    const row = self.openRowOf(value) orelse return false;
+    return self.rowHoldsRequirement(row, constraint.fn_var);
 }
 
 /// Whether the open row `row` already holds the requirement whose callable
@@ -64812,9 +64841,11 @@ fn relationsCallMethodsOn(self: *Self, range: StaticDispatchConstraint.SafeList.
     const receiver_root = self.types.resolveVar(receiver).var_;
     for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
         if (constraint.origin.literalKind() != null) return false;
-        // A derived `map`, `map!`, parser or encoder decides the row it is
-        // derived over exactly, closing what its derivation reads; it is
-        // decided where it is, as before any row variable could hold it.
+        // A derived `map`, `map!`, parser or encoder the body asks for
+        // decides the row it is derived over exactly, closing what its
+        // derivation reads; it is decided where it is, as before any row
+        // variable could hold it. One a row variable's requirement states is
+        // held (`relationsWereStatedOnRows`).
         if (self.derivedMethodKind(constraint.fn_name)) |kind| switch (kind) {
             .map, .map_effectful, .parser, .encoder => return false,
             .equality, .hash => {},
@@ -64822,6 +64853,14 @@ fn relationsCallMethodsOn(self: *Self, range: StaticDispatchConstraint.SafeList.
         const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
         const args = self.types.sliceVars(func.args);
         if (args.len == 0 or self.types.resolveVar(args[0]).var_ != receiver_root) return false;
+    }
+    return true;
+}
+
+/// Whether every relation in `range` was a requirement a row variable held.
+fn relationsWereStatedOnRows(self: *const Self, range: StaticDispatchConstraint.SafeList.Range) bool {
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (!self.row_stated_requirements.contains(constraint.fn_var)) return false;
     }
     return true;
 }
@@ -64852,6 +64891,44 @@ fn annotatedRowRequirementFor(self: *Self, range: StaticDispatchConstraint.SafeL
         if (self.types.resolveVar(stated_value).var_ == value_root) return stated.fn_var;
     }
     return null;
+}
+
+/// The callable among an annotated row variable's constraints that the body
+/// relation `constraint` was already related to, when it was. A later
+/// relation can make two stated values one class, after which the value alone
+/// no longer says which of their requirements answered this relation.
+fn recordedRowRequirementFor(self: *Self, range: StaticDispatchConstraint.SafeList.Range, constraint: StaticDispatchConstraint) ?Var {
+    const record_idx = self.where_method_use_record_by_fn_var.get(constraint.fn_var) orelse return null;
+    const signature: Var = @fromBackingInt(@intCast(self.cir.scheme_uses.items()[record_idx].scheme_root));
+    const signature_root = self.types.resolveVar(signature).var_;
+    for (self.types.sliceStaticDispatchConstraints(range)) |stated| {
+        if (self.types.resolveVar(stated.fn_var).var_ == signature_root) return stated.fn_var;
+    }
+    return null;
+}
+
+/// Whether a relation in `range` waits for a later relation to say which of
+/// the annotated values `value` is: `rigid_row` states a requirement of the
+/// relation's method, but not about `value`. A call relates its arguments in
+/// order, so the first one can make the row variable of the callee's
+/// instance `rigid_row` before the next one relates `value` to the record it
+/// is passed. Every such relation is made by the boundary of the definition
+/// whose annotation names the row, which decides it (`deciding_plain_rank`).
+fn waitsForAnnotatedRowValue(self: *Self, rigid_row: Var, range: StaticDispatchConstraint.SafeList.Range, value: Var) bool {
+    const row = self.types.resolveVar(rigid_row);
+    if (row.desc.rank == .generalized) return false;
+    if (self.deciding_plain_rank) |deciding| {
+        if (@backingInt(row.desc.rank) >= @backingInt(deciding)) return false;
+    }
+    const stated_range = row.desc.content.rigid.constraints;
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (constraint.origin.literalKind() != null) continue;
+        if (self.annotatedRowRequirementFor(stated_range, constraint.fn_name, value) != null) continue;
+        for (self.types.sliceStaticDispatchConstraints(stated_range)) |stated| {
+            if (stated.receiver == .open_row_value and stated.fn_name.eql(constraint.fn_name)) return true;
+        }
+    }
+    return false;
 }
 
 /// The name an annotation wrote for a row variable, or null for an

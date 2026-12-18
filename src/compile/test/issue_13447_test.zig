@@ -63,7 +63,7 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) RunError!void {
     defer if (static_data) |*data| data.deinit();
     var static_strings = try eval.LirInterpreter.buildStaticStrings(std.testing.allocator, &program.store);
     defer static_strings.deinit();
-    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &program.store, &program.layouts, static_strings.view(), host.get_ops());
+    var interpreter = try eval.LirInterpreter.init(std.testing.allocator, &program.store, &program.layouts, static_strings.view(), host.get_ops(), .fall_back);
     defer interpreter.deinit();
     if (static_data) |*data| {
         data.install(&interpreter);

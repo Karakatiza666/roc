@@ -344,6 +344,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/demand_driven_ctfe_test.zig"));
     std.testing.refAllDecls(@import("test/value_form_roots_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11528_test.zig"));
+    std.testing.refAllDecls(@import("test/generated_codec_phantom_key_test.zig"));
     std.testing.refAllDecls(@import("test/consumer_manifest_test.zig"));
     std.testing.refAllDecls(@import("test/ctfe_code_identity_test.zig"));
     std.testing.refAllDecls(@import("test/package_effect_boundary_test.zig"));
@@ -388,6 +389,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13611_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13620_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13800_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14022_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
     std.testing.refAllDecls(@import("test/import_cycle_checked_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13419_test.zig"));

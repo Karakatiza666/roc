@@ -4587,6 +4587,150 @@ test "L3 M4: a match on a tag the code just built is the arm" {
     );
 }
 
+// A decided variable inside a description is its one instantiation, as
+// lowering seals it (design.md "Decided Variables").
+
+test "decided variable: a match on a tag that a destructure binds is the arm" {
+    try expectSameNormalForm(
+        \\wobble : U64 -> U64
+        \\wobble = |input| {
+        \\    (built, n) = (Ok(input), 1)
+        \\    match built {
+        \\        Ok(a) => a + n
+        \\        Err(_) => 0
+        \\    }
+        \\}
+    ,
+        \\wobble : U64 -> U64
+        \\wobble = |input| input + 1
+    );
+}
+
+test "decided variable: a nested match on tags the code just built is the arm" {
+    try expectSameNormalForm(
+        \\wobble : U64 -> U64
+        \\wobble = |input| match Ok(Ok(input)) {
+        \\    Ok(Ok(a)) => a + 1
+        \\    Ok(Err(_)) => 2
+        \\    Err(_) => 0
+        \\}
+    ,
+        \\wobble : U64 -> U64
+        \\wobble = |input| input + 1
+    );
+}
+
+test "decided variable: a call that fixes a helper's variable to one reads the helper at the empty union" {
+    try expectSameNormalForm(
+        \\count : List(a), U64 -> U64
+        \\count = |items, n| List.len(items) + n
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| count([], input)
+    ,
+        \\count : List([]), U64 -> U64
+        \\count = |items, n| List.len(items) + n
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| count([], input)
+    );
+}
+
+test "decided variable: a payload that a later statement decides keeps the type it infers" {
+    // `k` is an `I64`, because `lst` takes `e`, and nothing decides the
+    // payload of `Drop`.
+    const staged = try Staged.createRunning(std.testing.allocator,
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| {
+        \\    e = []
+        \\    built = Link(input)
+        \\    r = match built {
+        \\        Link(_) => e
+        \\        Add(k) => [k]
+        \\        Drop(_) => e
+        \\    }
+        \\    lst(e) + lst(r) + List.len(List.repeat(built, input))
+        \\}
+    , "");
+    defer staged.destroy();
+    try staged.expectDump(
+        \\row r0 (U64) -> U64
+        \\  n0 = tag Link(p0) : [Add(I64), Drop([]), Link(U64)]
+        \\  n1 = List.repeat(n0, p0) : List([Add(I64), Drop([]), Link(U64)]) !spec
+        \\  n2 = List.len(n1) : U64
+        \\  value n2
+        \\
+    );
+}
+
+test "decided variable: a variable of the site's own function type is refused, though no scheme quantifies it" {
+    // `_ignored` takes its type only from the place that receives the
+    // description. The `Err` payload in the body alone would be decided.
+    const gpa = std.testing.allocator;
+    const self = try Staged.createCheckedRefused(gpa,
+        \\Stage := {}.{
+        \\    describe : Code(f) -> Str
+        \\    describe = |code| "rows ${Code.graph(code).root_row().params.len().to_str()}"
+        \\}
+        \\
+        \\opened : Str
+        \\opened = Stage.describe(|_ignored, n| match Ok(n) {
+        \\    Ok(a) => a + 1.I64
+        \\    Err(_) => 0
+        \\})
+        \\
+        \\closed : Str
+        \\closed = Stage.describe(|n| match Ok(n) {
+        \\    Ok(a) => a + 1.I64
+        \\    Err(_) => 0
+        \\})
+    , "Echo.line!(\"${opened} ${closed}\")");
+    self.values = TestValues.init(gpa);
+    const artifact = self.coord.appRootCheckedArtifact();
+    self.foreign = .{ .artifact = artifact, .builtins = &(try sharedBuiltinModules()).checked_artifact };
+    self.walk = CodeReifier.Walk.init(gpa, self.values.sink(), self.foreign.lookup());
+    defer self.destroy();
+    // The description step runs in the program's evaluation.
+    try self.coord.finishCheckedProgram(.executable_artifacts);
+
+    var refused: usize = 0;
+    var described: usize = 0;
+    for (self.env.store.codeReificationSites()) |site| {
+        if (site.kind != .inline_lambda) continue;
+        if (artifact.code().site(@fromBackingInt(@as(u32, @intCast(site.node_idx)))) == .refused) refused += 1 else described += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), refused);
+    try std.testing.expectEqual(@as(usize, 1), described);
+}
+
+test "decided variable: a variable that the function around the site quantifies is refused" {
+    const staged = try Staged.createInBlock(std.testing.allocator,
+        \\outer = |xs, n| {
+        \\    f = |input| input + List.len(xs)
+        \\    f(n)
+        \\}
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |n| outer([n], n)
+    , true);
+    defer staged.destroy();
+    try staged.expectRejected("a type variable");
+}
+
+test "decided variable: a variable that a polymorphic constant quantifies is refused" {
+    const staged = try Staged.createRunning(std.testing.allocator,
+        \\none = []
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| input + List.len(none)
+    , "");
+    defer staged.destroy();
+    try staged.expectRejected("a type variable");
+}
+
 test "L3 M4: the arms of a flat match that exit are one normal form in any order" {
     try expectSameNormalForm(
         \\wobble : { t : [A, B, C], n : U64 } -> U64
@@ -5373,6 +5517,46 @@ test "P1: a template is normalized once per argument digest, however many calls 
     try std.testing.expectEqual(graphs[0], graphs[2]);
     try std.testing.expectEqual(graphs[1], graphs[4]);
     try std.testing.expect(graphs[0] != graphs[1]);
+}
+
+test "P1: a site the memo serves binds the slots that normalization made at the first site" {
+    // The walk reads `outer` whole as an argument of `key`. Only
+    // normalization inlines `key`, and that makes the slot of `outer.k`.
+    const gpa = std.testing.allocator;
+    const staged = try Staged.createInBlock(gpa,
+        \\key : { k : U64, x : U64 } -> U64
+        \\key = |r| r.k
+        \\
+        \\wobble : { k : U64, x : U64 } -> U64
+        \\wobble = |outer| {
+        \\    add_k = |input| key(outer) + input
+        \\    add_k(outer.x)
+        \\}
+    , true);
+    defer staged.destroy();
+    if (staged.outcome != .reified) return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), staged.walk.normalizations);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots.len);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots[0].steps.len);
+
+    // The same site again: the memo serves its normal form, and its one slot
+    // is the slot that normalization made at the first site.
+    const artifact = staged.coord.appRootCheckedArtifact();
+    const lambda = stagedLambda(artifact, staged.env, "input") orelse return error.StagedLambdaNotFound;
+    staged.walk.beginSite(.graph, true, staged.reifier);
+    staged.walk.valueAt(staged.reifier, lambda);
+    const again = try staged.reifier.reifyLambda(lambda, .{
+        .scheme = null,
+        .in_block = true,
+        .caller = staged.reifier,
+        .fixed = artifact.bodies().expr(lambda).ty,
+        .region = base.Region.zero(),
+    });
+    if (again != .reified) return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), staged.walk.normalizations);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots.len);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots[0].steps.len);
+    try std.testing.expect(staged.walk.slots[0].steps[0] == .field);
 }
 
 /// A function whose block binds a lambda that reads the function's own

@@ -1773,3 +1773,72 @@ test "issue 13604: call argument end diagnostic spaces its example and omits the
     try std.testing.expect(std.mem.find(u8, rendered, "For example:\n\n    add(1, 2)") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "I found") == null);
 }
+
+test "a bracket that does not close keeps its items that hold an unfinished access" {
+    const gpa = std.testing.allocator;
+    const Tag = AST.Diagnostic.Tag;
+    const Unclosed = struct { reason: Tag, items: []const std.meta.Tag(AST.Expr) };
+    const cases = [_]struct {
+        source: []const u8,
+        /// The `unclosed` nodes, inner ones first.
+        unclosed: []const Unclosed,
+    }{
+        .{ .source = "x = f(p.", .unclosed = &.{.{ .reason = .expected_expr_apply_close_round, .items = &.{.incomplete_access} }} },
+        .{ .source = "x = {\n    f(p.\n}\n", .unclosed = &.{.{ .reason = .expected_expr_apply_close_round, .items = &.{.incomplete_access} }} },
+        // Only the items that hold an unfinished access stay.
+        .{ .source = "x = f(a, g(p.), b, |y| y.", .unclosed = &.{.{ .reason = .expected_expr_apply_close_round, .items = &.{ .apply, .lambda } }} },
+        .{ .source = "x = a.f(p.", .unclosed = &.{.{ .reason = .expected_expr_apply_close_round, .items = &.{.incomplete_access} }} },
+        .{ .source = "x = T.(p.", .unclosed = &.{.{ .reason = .expected_expr_apply_close_round, .items = &.{.incomplete_access} }} },
+        .{ .source = "x = a->f(p.", .unclosed = &.{.{ .reason = .expected_expr_apply_close_round, .items = &.{.incomplete_access} }} },
+        .{ .source = "x = [1, p.", .unclosed = &.{.{ .reason = .expected_expr_close_square_or_comma, .items = &.{.incomplete_access} }} },
+        .{ .source = "x = (1, 1 + p.", .unclosed = &.{.{ .reason = .expected_expr_close_round_or_comma, .items = &.{.bin_op} }} },
+        .{ .source = "x = { a: 1, b: p.", .unclosed = &.{.{ .reason = .expected_expr_close_curly_or_comma, .items = &.{.incomplete_access} }} },
+        .{ .source = "x = { ..p.", .unclosed = &.{.{ .reason = .expected_expr_comma, .items = &.{.incomplete_access} }} },
+        // The branch is not an item of the record, but the whole `match` is.
+        .{ .source = "x = { ..match a { b => b. }, c: 1", .unclosed = &.{.{ .reason = .expected_expr_close_curly_or_comma, .items = &.{.match} }} },
+        // Another bracket closes first.
+        .{ .source = "x = f([p.)", .unclosed = &.{
+            .{ .reason = .expected_expr_close_square_or_comma, .items = &.{.incomplete_access} },
+            .{ .reason = .expected_expr_apply_close_round, .items = &.{.unclosed} },
+        } },
+        .{ .source = "x = f({ a: p.)", .unclosed = &.{
+            .{ .reason = .expected_expr_record_field_name, .items = &.{.incomplete_access} },
+            .{ .reason = .expected_expr_apply_close_round, .items = &.{.unclosed} },
+        } },
+        .{ .source = "x = f(a, g(p.", .unclosed = &.{
+            .{ .reason = .expected_expr_apply_close_round, .items = &.{.incomplete_access} },
+            .{ .reason = .expected_expr_apply_close_round, .items = &.{.unclosed} },
+        } },
+        // The unfinished access is the callee's, not an item of the open bracket.
+        .{ .source = "x = p.(1", .unclosed = &.{} },
+        .{ .source = "x = g(p.).f(1", .unclosed = &.{} },
+        .{ .source = "x = f(p.)", .unclosed = &.{} },
+        .{ .source = "x = f(a, b", .unclosed = &.{} },
+        .{ .source = "x = [a", .unclosed = &.{} },
+        .{ .source = "x = { a: 1, b: 2", .unclosed = &.{} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("\nsource: {s}\n", .{case.source});
+        var env = try CommonEnv.init(gpa, case.source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expect(ast.parse_diagnostics.items.len != 0);
+
+        var found: usize = 0;
+        for (ast.store.nodes.field(.tag), 0..) |tag, node| {
+            if (tag != .unclosed) continue;
+            try std.testing.expect(found < case.unclosed.len);
+            const expected = case.unclosed[found];
+            found += 1;
+            const unclosed = ast.store.getExpr(@fromBackingInt(@intCast(node))).unclosed;
+            try std.testing.expectEqual(expected.reason, unclosed.reason);
+            const items = ast.store.exprSlice(unclosed.items);
+            try std.testing.expectEqual(expected.items.len, items.len);
+            for (expected.items, items) |expected_item, item| {
+                try std.testing.expectEqual(expected_item, std.meta.activeTag(ast.store.getExpr(item)));
+            }
+        }
+        try std.testing.expectEqual(case.unclosed.len, found);
+    }
+}

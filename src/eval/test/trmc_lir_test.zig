@@ -2145,7 +2145,7 @@ fn expectStrMatchTokBuildsCorrectStructure(kind: StrMatchKind, recursive_edge: S
 
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
     defer static_strings.deinit();
-    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops(), .fall_back);
     defer interp.deinit();
     for ([_]u64{ 0, 1, 3 }) |n| {
         var arg = n;

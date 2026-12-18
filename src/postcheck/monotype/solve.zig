@@ -469,12 +469,18 @@ pub const InterfaceConstraints = struct {
         source: MaybeNodeId = .none,
         constructor_evidence: bool = false,
         related_group: MaybeRelatedGroup = .none,
+        /// For a named node with a backing: the index of its backing witness,
+        /// the exact backing node that `bindRelatedNamedBacking` keys.
+        backing_witness: MaybeBackingWitness = .none,
         private_backing: bool = false,
         finished: Type.MaybeTypeId = .none,
     };
     /// A related group index or none. Groups are numbered densely among a
     /// capture's open nodes.
     pub const MaybeRelatedGroup = collections.OptionalU32;
+    /// A backing witness index or none. Witnesses are numbered densely among
+    /// a capture's open nodes.
+    pub const MaybeBackingWitness = collections.OptionalU32;
     pub const Kind = struct {
         resolved: ?ResolvedFieldKind,
         cells: ?FieldKindCells,
@@ -490,6 +496,7 @@ pub const InterfaceConstraints = struct {
         shareable: collections.DenseMap(NodeId, bool),
         share_seen: collections.DenseMap(NodeId, void),
         related_ids: std.AutoHashMap(Capture.RelatedKey, u32),
+        backing_witness_ids: collections.DenseMap(NodeId, u32),
         settled_leaf_ids: std.AutoHashMap([32]u8, NodeId),
         settled_sealed: collections.DenseMap(NodeId, Type.TypeId),
         settled_sealed_types: collections.DenseMap(Type.TypeId, Type.TypeId),
@@ -515,6 +522,7 @@ pub const InterfaceConstraints = struct {
                 .shareable = collections.DenseMap(NodeId, bool).init(allocator),
                 .share_seen = collections.DenseMap(NodeId, void).init(allocator),
                 .related_ids = std.AutoHashMap(Capture.RelatedKey, u32).init(allocator),
+                .backing_witness_ids = collections.DenseMap(NodeId, u32).init(allocator),
                 .settled_leaf_ids = std.AutoHashMap([32]u8, NodeId).init(allocator),
                 .settled_sealed = collections.DenseMap(NodeId, Type.TypeId).init(allocator),
                 .settled_sealed_types = collections.DenseMap(Type.TypeId, Type.TypeId).init(allocator),
@@ -529,6 +537,7 @@ pub const InterfaceConstraints = struct {
             self.shareable.deinit();
             self.share_seen.deinit();
             self.related_ids.deinit();
+            self.backing_witness_ids.deinit();
             self.settled_leaf_ids.deinit();
             self.settled_sealed.deinit();
             self.settled_sealed_types.deinit();
@@ -626,6 +635,7 @@ pub const InterfaceConstraints = struct {
             .shareable = scratch.shareable,
             .share_seen = scratch.share_seen,
             .related_ids = scratch.related_ids,
+            .backing_witness_ids = scratch.backing_witness_ids,
             .settled_leaf_ids = scratch.settled_leaf_ids,
             .nodes = scratch.nodes,
             .open_nodes = scratch.open_nodes,
@@ -637,6 +647,7 @@ pub const InterfaceConstraints = struct {
             builder.shareable.clearRetainingCapacity();
             builder.share_seen.clearRetainingCapacity();
             builder.related_ids.clearRetainingCapacity();
+            builder.backing_witness_ids.clearRetainingCapacity();
             builder.settled_leaf_ids.clearRetainingCapacity();
             builder.nodes.clearRetainingCapacity();
             builder.open_nodes.clearRetainingCapacity();
@@ -646,6 +657,7 @@ pub const InterfaceConstraints = struct {
             scratch.shareable = builder.shareable;
             scratch.share_seen = builder.share_seen;
             scratch.related_ids = builder.related_ids;
+            scratch.backing_witness_ids = builder.backing_witness_ids;
             scratch.settled_leaf_ids = builder.settled_leaf_ids;
             scratch.nodes = builder.nodes;
             scratch.open_nodes = builder.open_nodes;
@@ -731,17 +743,36 @@ pub const InterfaceConstraints = struct {
             graph.field_kinds.items[@backingInt(id)].resolved = mapped.resolved;
             graph.field_kinds.items[@backingInt(id)].cells = .of(mapped.cells);
         }
+        // Each backing witness becomes its own cell in the class of the
+        // captured backing, as it was in the captured graph.
+        var witnesses = collections.DenseMap(u32, NodeId).init(graph.allocator);
+        defer witnesses.deinit();
+        var witness_backings: std.ArrayList(NodePair) = .empty;
+        defer witness_backings.deinit(graph.allocator);
         for (self.nodes, instance.nodes) |reference, id| {
             const node = switch (reference) {
                 .mono => continue,
                 .open => |index| self.open_nodes[index],
             };
-            _ = try graph.replaceContentWithoutSnapshotInvalidation(id, try mapValue(&instance, InstNode, node.content));
+            var content = try mapValue(&instance, InstNode, node.content);
+            if (node.backing_witness.get()) |witness_index| {
+                const backing = content.named.backing.get().?;
+                const witness = try witnesses.getOrPut(witness_index);
+                if (!witness.found_existing) {
+                    witness.value_ptr.* = try graph.newNode(.{ .unresolved = InstVariable.placeholder() });
+                    try witness_backings.append(graph.allocator, .{ .left = witness.value_ptr.*, .right = backing.node });
+                }
+                var witnessed = content.named.*;
+                witnessed.backing = .some(.{ .node = witness.value_ptr.*, .use = backing.use, .authority = backing.authority });
+                content = try graph.namedContent(witnessed);
+            }
+            _ = try graph.replaceContentWithoutSnapshotInvalidation(id, content);
             if (node.finished.get()) |ty| try graph.registerImportedMono(id, try domain.mapScalar(Type.TypeId, ty));
             graph.private_backing_roots.items[@backingInt(id)] = graph.private_backing_roots.items[@backingInt(id)] or node.private_backing;
             if (node.constructor_evidence) graph.registerConstructorEvidenceRequest(id);
             if (node.source.get()) |source| graph.request_source_interfaces.items[@backingInt(id)] = .of(instance.nodes[@backingInt(source)]);
         }
+        for (witness_backings.items) |pair| try graph.unify(pair.left, pair.right);
         var related = collections.DenseMap(u32, NodeId).init(graph.allocator);
         defer related.deinit();
         for (self.nodes, instance.nodes) |reference, id| {
@@ -949,6 +980,9 @@ pub const InterfaceConstraints = struct {
         shareable: collections.DenseMap(NodeId, bool),
         share_seen: collections.DenseMap(NodeId, void),
         related_ids: std.AutoHashMap(RelatedKey, u32),
+        /// Backing witness indices, by the exact backing node of a named
+        /// class's content.
+        backing_witness_ids: collections.DenseMap(NodeId, u32),
         /// The graph's capture scratch, for the walk's own stacks.
         scratch: *CaptureScratch,
         /// Settled leaves already captured, by representation digest. Classes
@@ -1154,8 +1188,9 @@ pub const InterfaceConstraints = struct {
                 },
                 .omit => {},
             }
-            if ((try self.graph.content(root)) == .named and self.graph.related_named_instances.contains(root)) {
-                const named = (try self.graph.content(root)).named;
+            const root_content = try self.graph.content(root);
+            if (root_content == .named and self.graph.related_named_instances.contains(root)) {
+                const named = root_content.named;
                 const next_group: u32 = @intCast(self.related_ids.count());
                 const group = try self.related_ids.getOrPut(.{
                     .root = self.graph.relatedNamedInstanceRoot(root),
@@ -1168,6 +1203,16 @@ pub const InterfaceConstraints = struct {
                 if (!group.found_existing) group.value_ptr.* = next_group;
                 captured.related_group = .of(group.value_ptr.*);
             }
+            // Capture gives one node to each class, so distinct backing
+            // witnesses in one class become one captured node. The witness
+            // index keeps them apart, so that replay does not join the
+            // nominal identities of distinct applications.
+            if (root_content == .named) if (root_content.named.backing.get()) |backing| {
+                const next_witness: u32 = @intCast(self.backing_witness_ids.count());
+                const witness = try self.backing_witness_ids.getOrPut(backing.node);
+                if (!witness.found_existing) witness.value_ptr.* = next_witness;
+                captured.backing_witness = .of(witness.value_ptr.*);
+            };
             self.open_nodes.items[frame.open_index] = captured;
         }
 

@@ -348,7 +348,7 @@ fn collectContainingRegionsFromExpr(
 
     // Recurse into child expressions
     switch (expr) {
-        inline .list, .tuple => |l| {
+        inline .list, .tuple, .unclosed => |l| {
             const items = ast.store.exprSlice(l.items);
             for (items) |item| {
                 try collectContainingRegionsFromExpr(allocator, ast, item, target_offset, regions);

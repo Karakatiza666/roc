@@ -403,7 +403,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 368);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 404);
 }
 
 /// A specialized Monotype function.

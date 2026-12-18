@@ -1373,6 +1373,7 @@ fn lowerAppPathToLir(
             .imports = imports,
         };
         try modules.demandBodyIndexes();
+        try modules.demandCodeInventories(gpa);
         var mono = try postcheck.Monotype.Lower.run(
             gpa,
             modules,

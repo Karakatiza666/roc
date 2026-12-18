@@ -2413,11 +2413,10 @@ pub fn pushRuntimeErrorExpr(self: *Self, comptime RetIdx: type, reason: CIR.Diag
 
 /// Like `pushRuntimeErrorExpr`, for an expression that evaluates `evaluated`
 /// (`CIR.Expr.e_runtime_error.evaluated`), in order, before it crashes.
-pub fn pushRuntimeErrorExprAfter(self: *Self, reason: CIR.Diagnostic, evaluated: []const CIR.Expr.Idx) std.mem.Allocator.Error!CIR.Expr.Idx {
+pub fn pushRuntimeErrorExprAfter(self: *Self, reason: CIR.Diagnostic, evaluated: CIR.Expr.Span) std.mem.Allocator.Error!CIR.Expr.Idx {
     const diag_idx = try self.store.addDiagnosticUnregistered(reason);
     const region = getDiagnosticRegion(reason);
-    const evaluated_span = try self.store.appendExprSpan(evaluated);
-    const malformed_idx = try self.store.addMalformedAfter(diag_idx, region, evaluated_span);
+    const malformed_idx = try self.store.addMalformedAfter(diag_idx, region, evaluated);
     self.debugAssertArraysInSync();
     return castIdx(Node.Idx, CIR.Expr.Idx, malformed_idx);
 }

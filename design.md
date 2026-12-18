@@ -4342,6 +4342,15 @@ The receiver is complete syntax, so every later stage sees it: it is
 canonicalized and checked like any other expression, and source tools read its
 checked type.
 
+A list, tuple, argument list or record that does not close where it must is
+also reported where it is parsed. Each of its items that holds an
+`incomplete_access` is complete syntax, so the parser commits an `unclosed`
+node that keeps these items in source order. The text `f(value.` is such a
+list at the end of a block or file: the parser reads the tokens after it as
+more items. The node keeps no item without an `incomplete_access`, because such
+an item can come from this later text. When no item holds one, the parser
+commits a malformed node.
+
 The expression kernel in `src/canonicalize` turns every AST expression into a
 CIR expression. A malformed AST expression becomes a runtime-error expression
 carrying `expr_syntax_error`, and that diagnostic is not registered for
@@ -7670,30 +7679,10 @@ edges of the scopes the instance is forwarded through until one names a root
 sealing would fix in the reading body, as `pick : [Purple, Mauve]` read by
 nothing that closes its row. The lookup of a destructuring scheme alias,
 lowered at a use of a name it binds, is named by that use's edge
-(`BodyContext.destructured_alias_use`). A forwarded use in the evaluation of an
-instance root is named in the same way: the root's frame is entered by the
-chain of edges its literal argument takes, from the root's edge to the use
-of the constant (`instanceRootEntry`). A variable of the constant's scheme
-that the instance's type does not reach is fixed only when the graph is
-sealed, so the type of such a use cannot name its instance
-(roc-lang/roc#13598). A canonical instantiation records its literal
-arguments for this (`canonicalEdgeArgs`); Boxy's canonical frame derives
-them from its types. A forwarded use in a specialization of a top-level
-scheme is named in the same way: the specialization's root frame is
-entered by the use that requested it (`enteredAtUse`, carried on the
-request and on `PendingSpecJob`), when that use's edge has literal
-arguments. Its type cannot name the instance where the instance has a
-variable of the scheme that the procedure's type does not reach, which
-only the graph's sealing fixes (the second case of roc-lang/roc#13598).
-A read follows this entry only when its type is not resolved. The entry
-is not part of the specialization's identity, and uses in different
-modules can request one specialization: every such use names roots at
-one closed type, since no caller can constrain a variable the
-procedure's type does not reach, and every root of one constant at one
-type holds one value. Any other forwarded use in a specialization reads
-the instance its closed type names: the variables the instance is
-forwarded over are the scheme's, which the specialization fixes, and
-every other variable of the read's type is decided (Decided Variables),
+(`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
+a top-level scheme reads the instance its closed type names: the variables
+the instance is forwarded over are the scheme's, which the specialization
+fixes, and every other variable of the read's type is decided (Decided Variables),
 which checking sealed the instance's root at its one instantiation. The
 read takes that instantiation for those variables before it compares
 types (`InstGraph.specializationChoiceTypeViewForNode`), as the graph's
@@ -10446,7 +10435,9 @@ records its operand sequence exactly as it does for a call it retires, so the
 sweep truncates the sequence at an erroneous receiver by the rule above. Such
 a node is source structure, so the sweep keeps it as written in
 `replaced_source_nodes` like any other node it replaces, and `getSourceExpr`
-still answers the receiver when the swept sequence ends before it.
+still answers the receiver when the swept sequence ends before it. An
+`unclosed` parser node becomes the same runtime error, and its `evaluated`
+operands are the items that the node keeps.
 
 A rejected static dispatch retires its owner by the same rule
 (`replaceRejectedOperationWithRuntimeError`). An owner that dispatches on its
@@ -16256,10 +16247,10 @@ parameter, or a returned record) rejects the derived codec with a "Record
 Fields Not Known" report at the codec call. Callers could use such a record
 with more fields than the definition's own uses name, so the codec's field
 set is not known, and closing the row would narrow the definition's type
-merely because it called a function whose type only requires a method. No
-`where` clause can carry the codec requirement instead: a requirement names a
-type variable, and the record's unknown part is a row. The program
-destructures the record, which closes it, or annotates it.
+merely because it called a function whose type only requires a method. The
+program destructures the record, which closes it, or annotates it. A codec
+requirement that a called function states on its own row variable is not a
+derivation, and is passed on (Methods On Open Rows).
 
 An uncommitted record tail (Uncommitted Record Tails) is not such a row:
 its record's fields are known, and a use can only close its own copy or make
@@ -16524,6 +16515,10 @@ the variable, and a body's method call is related to the one stated on the
 value it is called on.
 A requirement on `ρ` therefore never depends on which of those records the
 body called the method on.
+Two requirements of one method about two of those records are two
+requirements: nothing relates their methods or joins the records, in a
+binding that forwards them to another binding included (`both` called in an
+annotated or an unannotated `forward = |a, b| both(a, b)`).
 
 A requirement is decided once, when the receiver's type is known, never
 twice and never field by field at the call site of the method:
@@ -16544,20 +16539,15 @@ twice and never field by field at the call site of the method:
 - a row variable an annotation names (`..r`, a rigid) carries exactly the
   requirements its `where` clause states, as every annotated type variable
   does: a method call needing one the annotation lacks is reported against the
-  annotation. A clause whose method takes the value as its first argument
-  (`r.is_eq : r, r -> Bool`, `r.foo : r -> Str`) is restated, when the
-  annotation is generated, as a requirement on each record or tag union
-  ending in `r` (Rewrite Inventory), so a use reads it as it reads an
-  inferred one. A clause whose method does not take the value first
-  (`r.encoder_for : Format -> (r, State -> ...)`, a parser, `r.default :
-  {} -> r`) is not a method call on the value: it is about the fields or tags
-  `r` stands for, as a derivation's requirement is (below), so it stays on
-  `r` and is published as a pathless `row_remainder` evidence parameter. So
-  in `create : Table({ id : Str, ..r }), r -> Str where [r.Encodable]`
-  the body encodes the bare `r` through that requirement, and a call
-  supplies it for the fields `r` stands for. A codec derived for a record
-  that ends in `r` (`{ id : Str, ..r }`, `{ ..r }`) needs the record's exact
-  fields, so it is still refused.
+  annotation. The clause is restated, when the annotation is generated, as a
+  requirement on each record or tag union ending in `r` (Rewrite Inventory),
+  so a use reads it as it reads an inferred one. A call relates its arguments
+  in order, so the first argument can make the callee's row variable `r`
+  before the second one relates the callee's other record to a record of the
+  annotation. A method the `where` clause states, called on a value that is
+  not yet one of the annotation's records, therefore waits for the boundary of
+  the definition the annotation belongs to, which decides it by the relations
+  its body made.
 
 A value binding's open row closes when its module finishes checking (Value
 Rows: Uses Share One Row), which decides the requirements still pending on
@@ -16597,9 +16587,13 @@ annotation answers the call whatever its method's shape, a derivable one
 included: `encode : { id : Str, ..r } -> Str where [r.Json.Encodable([])]`
 encodes `r` with the encoder each caller supplies, a plain record's derived
 one or a nominal type's own. A derived `map`, `map!`, parser
-or encoder is not held: its derivation decides the row it is derived over
-exactly, closing what it reads (`closeTagRowsForDerivation`), so it is decided
-where it is; a requirement such a derivation leaves on a row variable, about
+or encoder the body itself asks for is not held: its derivation decides the
+row it is derived over exactly, closing what it reads
+(`closeTagRowsForDerivation`), so it is decided where it is. One that a row variable's requirement states is held as every
+other method is, because a use that passes a requirement on derives nothing:
+in an unannotated `forward = |r| encode(r)`, the row of `r` holds the encoder
+requirement of `encode`, and each caller of `forward` supplies the encoder. A
+requirement such a derivation leaves on a row variable, about
 the fields or tags the row stands for rather than the whole value, is
 published as a pathless `row_remainder` evidence parameter dispatching on the
 row variable itself. A literal's conversion
@@ -21185,6 +21179,14 @@ a nested use, which a closing use further out fixes. Boxy follows the rule of
 literal arguments: the template is lowered once, and the caller that fixes
 the types supplies the table.
 
+A table that reaches a refused description, through any chain of forward
+entries, is a refused table: it serves no template and has no entry
+(`TableBuilder.refuseTablesReachingRefusals`). No use passes such a table,
+and Boxy emits a worker only for a table that serves a template. So every
+table that a worker reads serves a template. A polymorphic constant whose
+use leaves open the proxy of a `Code.ty_of` in a function it calls has
+such a table (test/cli/StagedTyOfOpenConstant.roc).
+
 A method selected at an evidence edge is described at that edge. More
 generally, a template selected at an edge is described at that edge. An
 edge (`CodeEdge`, which is `checked.LiteralEdge` with no `literal`) is one
@@ -21517,7 +21519,7 @@ which hold no site and no literal requirement
   type (`closeImplicits`, `ChainStep.implicit`); the description step
   records it in `CodeOutput.implicit_instances` with the owner type as a
   term that other modules can read (`owner_terms`, `owner_bindings`,
-  `owner_members`, `owner_member_terms`, `owner_modules`). A frame binds a
+  `owner_members`, `owner_member_terms`, `owner_modules`). A frame can bind a
   row variable to the whole row its use matched, so the owner term binds a
   row variable that ends a row to a row term of exactly the rest of that
   row: the fields or tags no nearer link names, through each binding of a
@@ -24120,6 +24122,11 @@ Named-instance groups retain both their backing relation and their declaration
 identity. Shared backing witnesses can connect distinct declarations in the live
 graph; capture partitions those groups by the declaration checks used by nominal
 identity queries so replay never asserts equality between distinct declarations.
+Capture gives one node to each class, so distinct backing witnesses of one class
+(for example the backings of `Key(A)` and `Key(B)` for a phantom `Key(t) := I64`)
+would become one node. Capture therefore records each named node's exact backing
+witness, and replay gives each witness its own cell in the class of the captured
+backing, so replay never joins the identities of distinct applications.
 Imported finished-type witnesses remain finished after replay, preserving the prohibition
 on rewriting a finalized representation. Import and summary replay register each
 witness on its singleton cell before relating it. Summary replay imports each
@@ -26631,7 +26638,8 @@ the site's half.
 A decided variable has exactly one instantiation: its row default when it
 carries one, and the empty tag union otherwise. Every consumer gives it that
 type and no other: Monotype's `lowerCheckedTypeVariable`, Boxy's
-`Converter.sealVariable`, and checked-module construction's
+`Converter.sealVariable`, the reifier's `Reifier.isDecided` inside a
+description ("Code Reification"), and checked-module construction's
 `sealDecidedVariables`, which writes it into the types of the roots below.
 
 Hoist selection reads the same rule before publication. The dispatcher of a
@@ -32132,6 +32140,12 @@ access-path mark lands on a representative a deferred read was already
 settled against.
 A root therefore never commits a take on a read that is emitted as an alias of
 a container already holding the root's unit.
+Such an alias still uses the root's stored unit. An owned alias of a borrowed
+representative retains that unit where it is defined, so the root observes the
+field there, and the mentions of everything borrowed from a borrowed alias
+observe it too. This holds for each representative in the borrow forest of a
+root's read, also when the representative is a read of a container below the
+root. A field-death point is sound only with all of these observations.
 The borrow solve runs before dismantle, so the solution adopts each
 materialized alias before emission: a borrowed alias borrows through its
 representative as a pure same-value alias, and it and every borrow anchored
@@ -35126,8 +35140,20 @@ Invariants:
   variables (`y` in `|x, y| x + y`). A variable still open after that seals
   to its recorded `numeric_default_phase` by
   `literal_defaulting.defaultTargetForPhase` (`x` in `|x| x * 2` is `Dec`). A
-  variable with no default (`same = |x| x`), or a dispatcher whose selected
-  target does not fit its callable (`x` in `|x| x * 2.U8`), is refused. A
+  decided variable ("Decided Variables") inside the description is its one
+  instantiation, the type lowering gives it. In `match Ok(input) { Ok(a) =>
+  a + 1, Err(_) => 0 }` nothing constructs the `Err` and no scheme quantifies
+  its payload variable, so the scrutinee is `[Ok(U64), Err([])]` (Free Payload
+  Variables Close Per Use). The walk reads the variable's own half from
+  `CheckedTypePayload.variableSealsWithoutSpecialization` and the site's half
+  from the variables that the module's schemes quantify
+  (`Reifier.isDecided`). In the signature of the site's root row, which is the
+  `f` of its `Code(f)`, and in the proxy type of `Code.ty_of`, no variable is
+  decided: what stands open there is for the place that receives the
+  description to fix. Such a variable (`_ignored` in `|_ignored, n| n + 1`),
+  a variable that a scheme quantifies and no use fixes (`same = |x| x`), and a
+  dispatcher whose selected target does not fit its callable (`x` in
+  `|x| x * 2.U8`) are refused. A
   variable that an enclosing template quantifies is never sealed: the site
   is an instance site, described at each closing use. A dispatcher that no
   use pins (a parameter of a lambda nothing calls) has the resolution
@@ -35538,7 +35564,12 @@ Invariants:
   inventory, as an instance site is (recipe kinds `type_id` and `ty_of`,
   Q8): each closing use computes it at the use's instance, and a refusal is
   reported at the use. `describeIdentities` skips these calls: the
-  `codeInventories` slot holds them.
+  `codeInventories` slot holds them. A row variable stands for the rest of
+  its row only, so `Code.ty_of` of `new` in `{ id : k, ..new }` is the
+  fields without `id`. A use binds a row variable to the copy the checker
+  recorded for it at that use (`siteSubstitution`), which is exactly the
+  rest, before it matches its type (`Reifier.instantiationOf`). A match
+  can bind a row variable only to the whole row of the use.
 - Each `Prim` carries `evidence`: for each `where` requirement of the
   primitive's scheme, the method the checker chose at the call (D7,
   `Code.Evidence` and `Code.Target`). The order is the template's evidence

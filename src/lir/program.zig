@@ -165,7 +165,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 296);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 336);
 }
 
 /// Capture field copied from a checked binding into a callable payload. `id`
@@ -199,7 +199,7 @@ pub const FnVariant = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnVariant) == 328);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnVariant) == 368);
 }
 
 /// Runtime tag-union encoding for a finite callable set.
@@ -218,7 +218,7 @@ pub const ErasedFn = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ErasedFn) == 344);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ErasedFn) == 384);
 }
 
 /// Runtime encoding for an erased callable value type.

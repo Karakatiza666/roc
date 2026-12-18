@@ -9,7 +9,7 @@ Pg := [Pg]
 
 Query(db) := { run : Str -> Str }.{
 	run : Query(db), Str -> Str
-	run = |Query.(q), s| (q.run)(s)
+	run = |Query.(qr), s| (qr.run)(s)
 }
 
 inner : {} -> Query(db)

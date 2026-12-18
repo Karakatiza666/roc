@@ -317,7 +317,7 @@ pub const Walker = struct {
         try self.pushTemplate(wrapper);
         if (self.modules[root.module].compile_time_roots.root(root.root).literal_argument) |argument| {
             switch (argument.site.kind) {
-                .numeral, .quote, .interpolation => try self.walkLiteralEdge(root.module, argument.edge),
+                .numeral, .quote, .interpolation, .bound_call => try self.walkLiteralEdge(root.module, argument.edge),
                 .constant_instance => try self.walkConstantInstance(root.module, argument),
             }
             try self.boundRootReads(root.module, root.root, argument);
@@ -380,7 +380,7 @@ pub const Walker = struct {
         const callee = self.edgeCallee(module, argument.edge);
         const own_frame = if (callee) |key| key.module == wrapper.module and key.template == wrapper.template else false;
         if (own_frame) switch (argument.edge) {
-            .use, .node => {
+            .use, .node, .derivation_call, .implicit => {
                 for (self.modules[module].checked_procedure_templates.literalEdgeArgs(argument.edge)) |arg| switch (arg) {
                     .root => |id| try self.readRoot(module, id),
                     .forwarded, .unbound => {},

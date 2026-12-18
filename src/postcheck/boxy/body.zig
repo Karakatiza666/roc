@@ -5690,7 +5690,7 @@ pub const Builder = struct {
         for (hidden[bound.len + dictionaries ..][0..callee_worker.literal_params], 0..) |*literal, index| {
             literal.* = if (index == own) try self.unreadLiteralArg() else try self.frameLiteral(frame, @intCast(index));
         }
-        if (tables != 0) hidden[hidden.len - 1] = (self.alias_scopes.items[frame].instances orelse invariant("a polymorphic constant with a Code inventory was entered with no instance table")).word;
+        if (tables != 0) hidden[hidden.len - 1] = (self.alias_scopes.get(frame).instances orelse invariant("a polymorphic constant with a Code inventory was entered with no instance table")).word;
         try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), result_ty);
     }
 
@@ -5707,7 +5707,7 @@ pub const Builder = struct {
         const callee_worker = self.program.worker(callee).*;
         const scopes = callee_worker.dict_scopes.len;
         if (std.debug.runtime_safety) {
-            if (self.alias_scopes.items.len < scopes) invariant("a generic bound call's chain entered fewer frames than the call has scopes");
+            if (self.alias_scopes.count() < scopes) invariant("a generic bound call's chain entered fewer frames than the call has scopes");
             // The root's type can mark a closed row node of the wrapper's
             // scope, which the holder's frame reads as the plain record or
             // tag union. The two store their values the same way.
@@ -6070,8 +6070,8 @@ pub const Builder = struct {
     fn chainUseInstanceWord(self: *Builder, use: ExprId) Allocator.Error!?Word {
         if (try self.instanceWordForUse(use, try self.ownInstanceTable())) |word| return word;
         const first = self.thunk_frames orelse return null;
-        if (self.alias_scopes.items.len <= first) return null;
-        const frame = self.alias_scopes.items[self.alias_scopes.items.len - 1].alias_instances orelse return null;
+        if (self.alias_scopes.count() <= first) return null;
+        const frame = self.alias_scopes.get(self.alias_scopes.innermost.?).alias_instances orelse return null;
         return frame.word;
     }
 
@@ -6296,7 +6296,7 @@ pub const Builder = struct {
     /// The instance table this body's worker takes, or null.
     pub fn ownInstanceTable(self: *Builder) Allocator.Error!?InstanceTable {
         // In a literal chain, the table is the innermost entered frame's.
-        if (self.thunk_frames) |first| if (self.alias_scopes.items.len > first) return self.alias_scopes.items[self.alias_scopes.items.len - 1].instances;
+        if (self.thunk_frames) |first| if (self.alias_scopes.count() > first) return self.alias_scopes.get(self.alias_scopes.innermost.?).instances;
         const word = (try self.instanceInputWord()) orelse return null;
         const inventory = self.servedInventory() orelse invariant("a body holds an instance table its worker has no inventory for");
         return .{ .word = word, .entries = try self.program.instanceEntryCount(inventory) };

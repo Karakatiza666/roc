@@ -449,6 +449,12 @@ pub const Tag = enum {
     /// An access with nothing after its dot: `value.`
     /// * lhs - node index of the expression before the dot
     incomplete_access,
+    /// A list, tuple, argument list or record that does not close, with the
+    /// items that hold an access with nothing after its dot: `f(value.`
+    /// * lhs - first item index
+    /// * rhs - number of items
+    /// * main_token - the `AST.Diagnostic.Tag` that was reported
+    unclosed,
     /// DESCRIPTION
     /// Example: EXAMPLE
     /// * lhs - LHS DESCRIPTION

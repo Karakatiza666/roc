@@ -416,6 +416,7 @@ const OutputBuilder = struct {
         output.owner_modules = .fromOwnedSlice(try allocator.dupe(checked.CheckedModuleArtifactKey, self.owner_modules.items));
         output.provenance = try code_output.CodeProvenanceTable.init(allocator, provenance);
         output.state = .complete;
+        output.sealEdgeRefusals();
         if (builtin.mode == .debug) output.validate() catch invariant("the description step wrote an inconsistent output");
         return output;
     }

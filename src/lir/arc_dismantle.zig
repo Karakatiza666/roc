@@ -583,6 +583,12 @@ const EquivalencedRead = struct {
     representative: LIR.LocalId,
 };
 
+/// A repeated complete read, stored under its representative.
+const RepeatedRead = struct {
+    stmt: LIR.CFStmtId,
+    target: LIR.LocalId,
+};
+
 /// One edge of the solved borrow forest, reversed: a binding borrowed from
 /// the local whose list holds the edge.
 const BorrowChildEdge = struct { local: u32, next: OptionalU32 };
@@ -738,6 +744,11 @@ const Analysis = struct {
     /// so the take dataflow rejects takes such a mention could follow.
     mention_builder: collections.CsrGroups(u32).Builder,
     mentions: collections.CsrGroups(u32) = .{},
+    /// Every repeated complete read, grouped by its representative. While the
+    /// representative holds a take, the read is an alias of it, so it and
+    /// what is borrowed from it use the representative's stored unit.
+    repeat_builder: collections.CsrGroups(RepeatedRead).Builder,
+    repeats: collections.CsrGroups(RepeatedRead) = .{},
     /// Lenders changed by the current candidate's settled projection plan.
     /// A committed repeated read is a same-value alias, not a second edge
     /// to the container from which the original LIR read it.
@@ -777,6 +788,8 @@ const Analysis = struct {
         self.view_parent.deinit(self.gpa);
         self.mention_builder.deinit(self.gpa);
         self.mentions.deinit(self.gpa);
+        self.repeat_builder.deinit(self.gpa);
+        self.repeats.deinit(self.gpa);
         self.gpa.free(self.state);
     }
 
@@ -1183,6 +1196,7 @@ const Analysis = struct {
         if (!self.solution.isBorrowed(target)) {
             if (try self.entryOf(representative)) |candidate| try candidate.whole_uses.append(self.gpa, stmt);
         }
+        try self.repeat_builder.add(self.gpa, @backingInt(representative), .{ .stmt = stmt, .target = target });
         const root_candidate = (try self.entryOf(root)) orelse return;
         try root_candidate.equivalenced_reads.append(self.gpa, .{
             .read = .{ .stmt = stmt, .target = target, .slots = slots },
@@ -3652,6 +3666,65 @@ fn representativeHoldsTake(
         result.owned_only_containers.contains(representative);
 }
 
+/// Records that `stmt` reads the stored unit of the field `bit` without
+/// consuming it. Returns the poison this adds: `bit` when the same statement
+/// already consumes a field at its definition.
+fn observeField(read_kinds: *collections.DenseMap(LIR.CFStmtId, ReadKind), stmt: LIR.CFStmtId, bit: u64) Error!u64 {
+    const slot = try read_kinds.getOrPut(stmt);
+    if (!slot.found_existing) {
+        slot.value_ptr.* = .{ .bit = bit, .consuming = false };
+        return 0;
+    }
+    slot.value_ptr.union_whole_use = false;
+    if (slot.value_ptr.consuming and !slot.value_ptr.site) return bit;
+    slot.value_ptr.consuming = false;
+    slot.value_ptr.site = false;
+    slot.value_ptr.bit |= bit;
+    return 0;
+}
+
+/// Records the uses that repeated complete reads make of the field `bit`,
+/// which the bindings in `forest` read in place. A repeated read is emitted as
+/// an alias of its representative when the representative holds a take. An
+/// owned alias retains the representative's stored unit where it is defined,
+/// so it observes the field there, unless the representative holds a unit of
+/// its own. The uses of a borrowed alias are the uses of its forest, so
+/// `aliases` receives each one that `forest` does not hold. A new entry has
+/// the value `false`: the caller has not walked its forest.
+fn observeRepeatedReads(
+    gpa: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    solution: *const arc_solve.Solution,
+    analysis: *const Analysis,
+    result: *const Dismantles,
+    path_takes: *const PathTakes,
+    forest: []const u32,
+    forest_mark: []const bool,
+    bit: u64,
+    read_kinds: *collections.DenseMap(LIR.CFStmtId, ReadKind),
+    aliases: *std.AutoArrayHashMapUnmanaged(u32, bool),
+) Error!u64 {
+    var poison: u64 = 0;
+    for (forest) |borrower| {
+        const repeats = analysis.repeats.group(borrower);
+        if (repeats.len == 0) continue;
+        const representative: LIR.LocalId = @fromBackingInt(borrower);
+        if (!representativeHoldsTake(store, layouts, result, path_takes, representative)) continue;
+        const holds_own_unit = result.take_bindings[borrower] or result.owned_only_binding_roots.items[borrower] != .none;
+        for (repeats) |repeat| {
+            if (solution.isBorrowed(repeat.target)) {
+                if (forest_mark[@backingInt(repeat.target)]) continue;
+                const alias = try aliases.getOrPut(gpa, @backingInt(repeat.target));
+                if (!alias.found_existing) alias.value_ptr.* = false;
+            } else if (!holds_own_unit) {
+                poison |= try observeField(read_kinds, repeat.stmt, bit);
+            }
+        }
+    }
+    return poison;
+}
+
 /// The place link a reference read has once projection aliases are
 /// materialized: a projection whose representative holds a committed take
 /// links as an alias of that representative, and every other read keeps its
@@ -3925,6 +3998,7 @@ pub fn compute(
         .projected_container = projected_container,
         .explicit_init_join = explicit_init_join,
         .mention_builder = .init(store.localCount()),
+        .repeat_builder = .init(store.localCount()),
     };
     defer analysis.deinit();
     @memset(analysis.state, .unknown);
@@ -3972,6 +4046,8 @@ pub fn compute(
 
     analysis.mentions = try analysis.mention_builder.buildReversed(gpa);
     analysis.mention_builder.deinit(gpa);
+    analysis.repeats = try analysis.repeat_builder.buildReversed(gpa);
+    analysis.repeat_builder.deinit(gpa);
 
     var own_counts_it = analysis.candidates.valueIterator();
     while (own_counts_it.next()) |candidate| {
@@ -4084,6 +4160,10 @@ pub fn compute(
         .joins_proc = .none,
     };
     defer forward_scratch.deinit(gpa);
+    // Borrowed aliases whose forests observe a read's field. The value tells
+    // whether the read has walked that forest.
+    var read_aliases = std.AutoArrayHashMapUnmanaged(u32, bool).empty;
+    defer read_aliases.deinit(gpa);
     var operand_sites = std.ArrayList(OperandSite).empty;
     defer operand_sites.deinit(gpa);
     var whole_move_sites = std.ArrayList(WholeMoveSite).empty;
@@ -4792,8 +4872,10 @@ pub fn compute(
                         // although its solved borrow source is the root.
                         var alias_cursor: usize = 0;
                         var forest_root: u32 = target_index;
+                        read_aliases.clearRetainingCapacity();
                         forests: while (true) {
                             try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, forest_root);
+                            forced_poison |= try observeRepeatedReads(gpa, store, layouts, solution, &analysis, &result, &path_takes, forest.items, forest_mark, bit, &read_kinds, &read_aliases);
                             for (forest.items) |borrower| {
                                 for (analysis.mentions.group(borrower)) |mention| {
                                     const stmt: LIR.CFStmtId = @fromBackingInt(mention);
@@ -4804,9 +4886,9 @@ pub fn compute(
                                         if (valuePathHoldsUnit(&analysis, solution, &result, use.operand, forest_root)) null else use
                                     else
                                         null;
-                                    const slot = try read_kinds.getOrPut(stmt);
-                                    if (slot.found_existing) slot.value_ptr.union_whole_use = false;
                                     if (site_use) |use| {
+                                        const slot = try read_kinds.getOrPut(stmt);
+                                        if (slot.found_existing) slot.value_ptr.union_whole_use = false;
                                         if (!slot.found_existing) {
                                             slot.value_ptr.* = .{ .bit = bit, .consuming = true, .site = true };
                                             try operand_sites.append(gpa, .{ .stmt = stmt, .next = use.next, .position = use.position, .bit = bit });
@@ -4820,14 +4902,8 @@ pub fn compute(
                                             slot.value_ptr.site = false;
                                             slot.value_ptr.bit |= bit;
                                         }
-                                    } else if (!slot.found_existing) {
-                                        slot.value_ptr.* = .{ .bit = bit, .consuming = false };
-                                    } else if (slot.value_ptr.consuming and !slot.value_ptr.site) {
-                                        forced_poison |= bit;
                                     } else {
-                                        slot.value_ptr.consuming = false;
-                                        slot.value_ptr.site = false;
-                                        slot.value_ptr.bit |= bit;
+                                        forced_poison |= try observeField(&read_kinds, stmt, bit);
                                     }
                                 }
                             }
@@ -4840,9 +4916,26 @@ pub fn compute(
                                 if (!solution.isBorrowed(deferred.read.target)) continue;
                                 if (!representativeHoldsTake(store, layouts, &result, &path_takes, deferred.representative)) continue;
                                 forest_root = @backingInt(deferred.read.target);
+                                try read_aliases.put(gpa, forest_root, true);
                                 continue :forests;
                             }
                             break :forests;
+                        }
+                        // The other aliases read the field through another
+                        // container, whose plan decides whether they consume
+                        // it. Here they only observe the field.
+                        var read_alias_cursor: usize = 0;
+                        while (read_alias_cursor < read_aliases.count()) : (read_alias_cursor += 1) {
+                            if (read_aliases.values()[read_alias_cursor]) continue;
+                            const alias = read_aliases.keys()[read_alias_cursor];
+                            try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, alias);
+                            forced_poison |= try observeRepeatedReads(gpa, store, layouts, solution, &analysis, &result, &path_takes, forest.items, forest_mark, bit, &read_kinds, &read_aliases);
+                            for (forest.items) |borrower| {
+                                forest_mark[borrower] = false;
+                                for (analysis.mentions.group(borrower)) |mention| {
+                                    forced_poison |= try observeField(&read_kinds, @fromBackingInt(mention), bit);
+                                }
+                            }
                         }
                     }
 

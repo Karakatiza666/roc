@@ -1234,6 +1234,7 @@ const Classifier = struct {
             },
             .tuple_access => |t| try self.push(.{ .expr = t.expr }),
             .incomplete_access => |access| try self.push(.{ .expr = access.expr }),
+            .unclosed => |unclosed| try self.pushExprs(self.ast.store.exprSlice(unclosed.items)),
             .arrow_call => |a| {
                 try self.pushCallee(a.right);
                 try self.push(.{ .expr = a.left });

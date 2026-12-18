@@ -306,6 +306,7 @@ fn lowerMonotypeModuleWithOptions(
         .imports = import_views,
     };
     try modules.demandBodyIndexes();
+    try modules.demandCodeInventories(allocator);
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
         modules,
@@ -354,6 +355,7 @@ fn monotypeCountersForModuleWithImports(
         .imports = import_views,
     };
     try modules.demandBodyIndexes();
+    try modules.demandCodeInventories(allocator);
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
         modules,
@@ -1119,6 +1121,7 @@ fn liftModuleAfterSpecConstr(
         .imports = import_views,
     };
     try modules.demandBodyIndexes();
+    try modules.demandCodeInventories(allocator);
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
         modules,
@@ -1330,6 +1333,7 @@ fn inlinePlanDecision(source: []const u8, fn_name: []const u8) TestError!bool {
         .imports = import_views,
     };
     try modules.demandBodyIndexes();
+    try modules.demandCodeInventories(allocator);
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
         modules,
@@ -3402,6 +3406,7 @@ test "differently ordered source record rows produce normalized monotype rows" {
         .imports = import_views,
     };
     try modules.demandBodyIndexes();
+    try modules.demandCodeInventories(allocator);
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
         modules,

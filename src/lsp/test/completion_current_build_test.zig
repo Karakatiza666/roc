@@ -22,6 +22,7 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "completion in an erroneous build: nested record fields", .run = nestedRecordFields },
     .{ .name = "completion in an erroneous build: partly typed field name", .run = partlyTypedFieldName },
     .{ .name = "completion in an erroneous build: unfinished access inside a call", .run = unfinishedAccessInsideCall },
+    .{ .name = "completion in an erroneous build: unfinished access in a bracket that does not close", .run = unfinishedAccessInUnclosedBracket },
     .{ .name = "completion in an erroneous build: erroneous receiver offers nothing", .run = erroneousReceiverOffersNothing },
     .{ .name = "completion in an erroneous build: receiver types follow the current text", .run = receiverTypesFollowCurrentText },
 };
@@ -334,6 +335,45 @@ fn unfinishedAccessInsideCall() integration_spec.SpecError!void {
     const labels = try fixture.labelsAfter("Str.concat(person.");
     defer freeLabelList(labels);
     try expectLabels(labels, &.{ "name", "age" });
+}
+
+/// What a user has while typing: the bracket around the access is still open,
+/// so the parser reads the text after it as more items.
+fn unfinishedAccessInUnclosedBracket() integration_spec.SpecError!void {
+    const template =
+        \\app [process_string] {{{{ pf: platform "{{s}}" }}}}
+        \\
+        \\process_string = |input| {{{{
+        \\    person = {{{{ name: input, age: 42 }}}}
+        \\    {s}
+        \\}}}}
+        \\
+        \\after = |input| Str.concat(input, "!")
+        \\
+    ;
+    inline for ([_][]const u8{
+        "Str.concat(person.",
+        "Str.concat(input, Str.concat(person.",
+        "Str.concat(input, Str.trim(person.)",
+        "input.concat(person.",
+        "[person.",
+        "(input, person.",
+        "{{ first: input, second: person.",
+        "Str.inspect({{ first: input, second: person.",
+        "Str.inspect({{ first: person.)",
+        "Str.inspect([person.)",
+        "{{ ..person.",
+    }) |expression| {
+        var fixture: Fixture = undefined;
+        try fixture.init(&.{});
+        defer fixture.deinit();
+
+        errdefer std.debug.print("\nexpression: {s}\n", .{expression});
+        try std.testing.expect(try fixture.edit(std.fmt.comptimePrint(template, .{expression})) != 0);
+        const labels = try fixture.labelsAfter("person.");
+        defer freeLabelList(labels);
+        try expectLabels(labels, &.{ "name", "age" });
+    }
 }
 
 fn erroneousReceiverOffersNothing() integration_spec.SpecError!void {

@@ -2825,6 +2825,15 @@ pub const Expr = union(enum) {
         expr: Expr.Idx,
         region: TokenizedRegion,
     },
+    /// A list, tuple, argument list or record that does not close where it
+    /// must and that has an item with an `incomplete_access` in it. It is a
+    /// syntax error, reported when it is parsed, that keeps those items.
+    unclosed: struct {
+        /// The items that hold an `incomplete_access`, in source order.
+        items: Expr.Span,
+        reason: Diagnostic.Tag,
+        region: TokenizedRegion,
+    },
     arrow_call: ArrowCall,
     bin_op: BinOp,
     suffix_single_question: Unary,
@@ -2916,7 +2925,7 @@ pub const Expr = union(enum) {
     /// Extract the region from any Expr variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
+            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
         };
     }
 
@@ -3279,6 +3288,15 @@ pub const Expr = union(enum) {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-incomplete-access", a.region);
                 const attrs = tree.beginNode();
                 try ast.store.getExpr(a.expr).pushToSExprTree(gpa, env, ast, tree);
+                try tree.endNode(begin, attrs);
+            },
+            .unclosed => |a| {
+                const begin = try ast.beginSexprNodeAt(env, tree, "e-unclosed", a.region);
+                try tree.pushStringPair("reason", @tagName(a.reason));
+                const attrs = tree.beginNode();
+                for (ast.store.exprSlice(a.items)) |item| {
+                    try ast.store.getExpr(item).pushToSExprTree(gpa, env, ast, tree);
+                }
                 try tree.endNode(begin, attrs);
             },
             .suffix_single_question => |a| {

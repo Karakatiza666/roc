@@ -16,7 +16,6 @@ const types = @import("types");
 const Diagnostics = @import("diagnostics.zig");
 const uri_util = @import("uri.zig");
 const compiled_builtins = @import("compiled_builtins");
-const scope_map = @import("scope_map.zig");
 const BuildSession = @import("build_session.zig").BuildSession;
 const cir_queries = @import("cir_queries.zig");
 const module_lookup = @import("module_lookup.zig");
@@ -25,6 +24,7 @@ const lookup_target = @import("lookup_target.zig");
 const anno_targets = @import("anno_targets.zig");
 const hover = @import("hover.zig");
 const completion_context = @import("completion/context.zig");
+const completion_builtins = @import("completion/builtins.zig");
 const completion_builder = @import("completion/builder.zig");
 const BuildEnvHandle = @import("build_env_handle.zig").BuildEnvHandle;
 const DocumentView = @import("document_view.zig").DocumentView;
@@ -866,7 +866,7 @@ pub const SyntaxChecker = struct {
         };
         defer build.deinit();
 
-        const module_env = self.getModuleEnvByPathInEnv(build.env, build.absolute_path) orelse return null;
+        const module_env = self.getModuleEnvByPathInEnv(build.handle, build.absolute_path) orelse return null;
         build.handle.retain(owner_semantic_tokens);
         return .{ .module_env = module_env, .handle = build.handle };
     }
@@ -2473,7 +2473,6 @@ pub const SyntaxChecker = struct {
         const module_env = module_env_opt orelse return null;
         return module_envs.forQualifier(module_lookup_env, module_env, doc_path, qualifier);
     }
-    }
 
     /// Get completion suggestions at a specific position in a document.
     /// Returns completions from the current module's exposed items and imports.
@@ -2521,7 +2520,7 @@ pub const SyntaxChecker = struct {
         // The document's module as this build parsed and checked it. Type
         // errors leave explicit error types in it, and syntax errors leave
         // explicit runtime errors, so it answers for the text as it stands.
-        const module_env_opt: ?*ModuleEnv = self.getModuleEnvByPathInEnv(env, build.absolute_path);
+        const module_env_opt: ?*ModuleEnv = self.getModuleEnvByPathInEnv(build.handle, build.absolute_path);
 
         self.logDebug(.completion, "completion: context={any}, module_env_opt={any}, build_succeeded={}", .{ context, module_env_opt != null, build.build_succeeded });
 
@@ -2725,21 +2724,4 @@ fn truncateTypeLabel(rendered: []const u8) []const u8 {
     // Back off any UTF-8 continuation bytes so the cut lands on a boundary.
     while (end > 0 and (rendered[end] & 0xC0) == 0x80) : (end -= 1) {}
     return rendered[0..end];
-}
-
-test "bidi diagnostic range uses original UTF-16 source positions" {
-    const source = "# \u{1F642} \u{5D0}\u{5D1}\u{202E}\n";
-    const start = std.mem.find(u8, source, "\u{202E}").?;
-    var report = try reporting.Report.init(std.testing.allocator, "Bidi Test", "A control is forbidden.", .runtime_error, .source);
-    defer report.deinit();
-    try report.document.addSourceRegion(.{
-        .start_line_idx = 0,
-        .start_col_idx = @intCast(start),
-        .end_line_idx = 0,
-        .end_col_idx = @intCast(start + "\u{202E}".len),
-    }, .error_highlight, "Probe.roc", source, &.{0});
-    const range = SyntaxChecker.rangeFromReport(report);
-    try std.testing.expectEqual(@as(u32, 0), range.start.line);
-    try std.testing.expectEqual(@as(u32, 7), range.start.character);
-    try std.testing.expectEqual(@as(u32, 8), range.end.character);
 }

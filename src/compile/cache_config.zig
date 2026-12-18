@@ -540,7 +540,14 @@ pub const Constants = struct {
     /// 283: a stored function value's recipe names a polymorphic constant
     ///      instance it restores by the constant and the closed type, not
     ///      by the root that held it (`Program.storedConstantInstance`).
-    pub const CACHE_VERSION = 283;
+    /// 284: the reify fork on the nightly 2026-12-08 base, whose checked
+    ///      artifact has one more relocatable pointer than 283's.
+    /// 285: a checked module no longer records the literal arguments of
+    ///      canonical instantiations: upstream reads a forwarded instance
+    ///      at its decided variables (roc-lang/roc#13598).
+    /// 286: the reify fork on the nightly 2026-12-17 base, whose entries
+    ///      hold the upstream changes 214 and 215.
+    pub const CACHE_VERSION = 286;
 };
 
 /// Configuration for the Roc cache system.

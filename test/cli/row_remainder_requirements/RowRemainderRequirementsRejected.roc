@@ -4,7 +4,7 @@
 RowRemainderRequirementsRejected :: [].{}
 
 Table(row) := { name : Str }.{
-	create_new : Table({ id : Str, ..new }), new -> Str where [new.Encoding.Json.Encodable([])]
+	create_new : Table({ id : Str, ..new }), { ..new } -> Str where [new.Encoding.Json.Encodable([])]
 	create_new = |Table.({ name }), new| "${name} ${Encoding.Json.to_str(new)}"
 }
 
@@ -20,5 +20,5 @@ expect items.create_new({ id: "a", label: "Early", rank: 1 }) == ""
 
 # An encoder clause states no other method: comparing the new row is
 # reported against the annotation.
-same_new : Table({ id : Str, ..new }), new -> Bool where [new.Encoding.Json.Encodable([])]
+same_new : Table({ id : Str, ..new }), { ..new } -> Bool where [new.Encoding.Json.Encodable([])]
 same_new = |_table, new| new == new

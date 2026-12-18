@@ -1982,28 +1982,6 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 		(document
 			(source-region (file "fuzz_crash_028.md") (start 134 2) (end 134 7) (annotation error) (line-text "\tline!("))))
 	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 28 1) (end 31 2))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "fuzz_crash_028.md") (start 28 1) (end 31 2) (annotation error) (line-text "line : ( # Cpen\n\tBar, #\n\tBaz, #m\n) # Co"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 47 1) (end 47 21))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "fuzz_crash_028.md") (start 47 1) (end 47 21) (annotation error) (line-text "add_one : U64 -> U64"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
 		(severity runtime_error)
 		(title "Name Not Bound In Every Alternative")
 		(region (start 64 17) (end 64 20))
@@ -2143,17 +2121,6 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(line-break)
 			(reflow "These can never match! Either the pattern or expression has a problem.")))
 	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 95 1) (end 95 34))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "fuzz_crash_028.md") (start 95 1) (end 95 34) (annotation error) (line-text "main! : (String) -> Result({}, _)"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
 		(region (start 102 8) (end 102 11))
@@ -2227,40 +2194,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(reflow "Are there any missing commas?")))
-	(report
-		(severity runtime_error)
-		(title "Reference Has No Value")
-		(region (start 115 3) (end 115 10))
-		(headline
-			(reflow "This refers to a declaration that has a type annotation but no implementation, so there is no value here to use."))
-		(document
-			(source-region (file "fuzz_crash_028.md") (start 115 3) (end 115 10) (annotation error) (line-text "\t\tadd_one(dbg # Afist"))
-			(line-break)
-			(line-break)
-			(reflow "Give that declaration a value body, or stop referring to it here.")))
-	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 141 1) (end 141 7))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "fuzz_crash_028.md") (start 141 1) (end 141 7) (annotation error) (line-text "y : {}"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 144 1) (end 144 13))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "fuzz_crash_028.md") (start 144 1) (end 144 13) (annotation error) (line-text "t : V((a,c))"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary."))))
+			(reflow "Are there any missing commas?"))))
 ~~~
 # TOKENS
 ~~~zig
@@ -2876,7 +2810,7 @@ EndOfFile,
 					(e-num (value "5"))))))
 	(d-let
 		(p-assign (ident "add_one"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-lookup (name "U64") (builtin))
@@ -2965,7 +2899,7 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 1076) (dispatcher-var 282)
+						(e-interpolation (constraint-fn-var 1230) (dispatcher-var 282)
 							(first
 								(e-literal (string "H, ")))
 							(parts
@@ -2975,7 +2909,10 @@ EndOfFile,
 				(s-let
 					(p-assign (ident "t"))
 					(e-runtime-error (tag "erroneous_value_expr")
-						(e-runtime-error (tag "erroneous_value_expr"))))
+						(e-runtime-error (tag "erroneous_value_expr")
+							(e-lookup-local
+								(p-assign (ident "add_one")))
+							(e-runtime-error (tag "erroneous_value_expr")))))
 				(s-for
 					(p-assign (ident "n"))
 					(e-runtime-error (tag "ident_not_in_scope"))
@@ -3033,18 +2970,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 1147)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 1301)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 1145)
+															(e-dispatch-call (method "plus") (constraint-fn-var 1299)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 1150)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 1304)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 1148)
+															(e-dispatch-call (method "minus") (constraint-fn-var 1302)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3059,11 +2996,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 1160)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 1314)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 1158)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 1312)
 												(receiver
 													(e-num (value "3")))
 												(args
@@ -3074,7 +3011,7 @@ EndOfFile,
 				(e-runtime-error (tag "erroneous_value_expr")))))
 	(d-let
 		(p-assign (ident "y"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-record)))
 	(d-let
@@ -3085,11 +3022,11 @@ EndOfFile,
 		(e-runtime-error (tag "erroneous_value_expr"))
 		(annotation
 			(ty-malformed)))
-	(s-import (mod "pf.Stdout")
+	(s-import (mod "pf.Stdout") (alias "Stdout")
 		(exposes
 			(exposed (name "line!") (wildcard false))
 			(exposed (name "e!") (wildcard false))))
-	(s-import (mod "Stdot")
+	(s-import (mod "Stdot") (alias "Stdot")
 		(exposes))
 	(s-alias-decl
 		(ty-header (name "Some")

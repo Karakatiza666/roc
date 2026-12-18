@@ -850,7 +850,7 @@ pub const Evaluation = struct {
         for (order) |member| switch (self.source.get(member)) {
             .callable => |callable| self.words.items[@backingInt(member)] = .{ .callable = try static_descs.reserveCallable(program.worker(callable.entry).proc, @intCast(callable.captures.len)) },
             .desc, .table => {},
-            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
+            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => invariant("only callables, descriptors, and tables lead back to themselves"),
         };
         for (order) |member| switch (self.source.get(member)) {
             .desc => |desc| self.words.items[@backingInt(member)] = try self.descWord(desc.ty, desc.scoped, desc.substitute_inputs),

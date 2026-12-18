@@ -5708,7 +5708,8 @@ pub const DeferredConstraintCheck = struct {
     /// any types. Either wait may start a skippable prefix of the queue.
     retained: enum { none, unchanged_target, flex } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
-    /// built the plain record or tag union it calls a method on.
+    /// built the plain record or tag union it calls a method on, or of the
+    /// definition whose annotation names the row variable its value ends in.
     waiting_on_plain_decision: bool = false,
     /// The checker relation that queued this obligation; the problems its
     /// resolution records belong to that relation (`problem.RelationOwner`).

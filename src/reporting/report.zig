@@ -650,7 +650,7 @@ test "Report diagnostic location uses the underline rather than its context" {
 }
 
 test "Report primary location is the first highlighted region unless a builder names one" {
-    var report = try Report.init(testing.allocator, "Type Mismatch", "", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "", .runtime_error, .source);
     defer report.deinit();
     try testing.expectEqual(@as(?Location, null), report.primaryLocation());
 
@@ -678,7 +678,7 @@ test "Report primary location is the first highlighted region unless a builder n
 }
 
 test "Report related source location is data and renders as before" {
-    var report = try Report.init(testing.allocator, "Duplicate Tag", "", .runtime_error);
+    var report = try Report.init(testing.allocator, "Duplicate Tag", "", .runtime_error, .source);
     defer report.deinit();
     const region: RegionInfo = .{ .start_line_idx = 2, .start_col_idx = 6, .end_line_idx = 2, .end_col_idx = 9 };
     try report.document.addText("first defined in ");

@@ -18755,20 +18755,26 @@ const EvidencePass = struct {
         return span;
     }
 
-    /// Resolve one obligation of an instantiated scheme: the fresh dispatcher
-    /// var either settled to a concrete type (direct or structural evidence),
-    /// or is one of the *enclosing* callable's params (forwarded). The
-    /// enclosing params here are the ones of the template whose body contains
-    /// the instantiation site; the caller of `siteEvidence`/nested-node
-    /// construction passes them contextually via `current_site_params`.
-    fn evidenceForVar(
+    /// The variable a parameter's method is called on: its dispatcher, or the
+    /// record or tag union a row variable's requirement is about (design.md
+    /// "Methods On Open Rows").
+    fn evidenceParamReceiver(param: EvidenceParam) Var {
+        return param.constraint.openRowValue() orelse param.dispatcher_var;
+    }
+
+    /// Resolve one obligation of a scheme used at its own variables, with no
+    /// recorded substitution: its receiver either settled to a concrete type
+    /// (direct or structural evidence), or is one of the *enclosing*
+    /// callable's params (forwarded). The enclosing params here are the ones
+    /// of the template whose body contains the instantiation site; the caller
+    /// of `siteEvidence`/nested-node construction passes them contextually via
+    /// `current_site_params`.
+    fn evidenceForParam(
         self: *EvidencePass,
         param: EvidenceParam,
-        var_: Var,
-        fresh_fn_var: ?Var,
         policy: UnpinnedPolicy,
     ) Allocator.Error!?static_dispatch.CheckedEvidence {
-        const context = try self.evidenceContext(param, var_, fresh_fn_var);
+        const context = try self.evidenceContext(param, evidenceParamReceiver(param), param.constraint.fn_var);
         const resolution = (try self.resolveContextObligation(context, policy)) orelse return null;
         return self.evidenceFromResolution(context, resolution);
     }
@@ -18874,12 +18880,7 @@ const EvidencePass = struct {
         try entries.ensureTotalCapacity(self.allocator, params.len);
         self.current_chain = &.{};
         for (params) |param| {
-            const evidence = (try self.evidenceForVar(
-                param,
-                param.dispatcher_var,
-                param.constraint.fn_var,
-                .root_default,
-            )) orelse checkedArtifactInvariant(
+            const evidence = (try self.evidenceForParam(param, .root_default)) orelse checkedArtifactInvariant(
                 "root evidence remained unresolved after checking",
                 .{},
             );
@@ -19022,12 +19023,7 @@ const EvidencePass = struct {
         defer entries.deinit(self.allocator);
         try entries.ensureTotalCapacity(self.allocator, params.len);
         for (params) |param| {
-            const evidence = (try self.evidenceForVar(
-                param,
-                param.dispatcher_var,
-                param.constraint.fn_var,
-                .commit,
-            )) orelse checkedArtifactInvariant(
+            const evidence = (try self.evidenceForParam(param, .commit)) orelse checkedArtifactInvariant(
                 "monomorphic local procedure evidence remained unresolved after checking",
                 .{},
             );
@@ -19241,12 +19237,12 @@ const EvidencePass = struct {
                 // A callable-derived scope's type can also reach a receiver
                 // an enclosing scope binds, which forwards to that scope.
                 if (param.source != .scheme_requirement) {
-                    if (try self.evidenceForVar(param, param.dispatcher_var, param.constraint.fn_var, .defer_resolution)) |evidence| {
+                    if (try self.evidenceForParam(param, .defer_resolution)) |evidence| {
                         entries.appendAssumeCapacity(evidence);
                         continue;
                     }
                 }
-                const dispatcher_ty = self.checked_types.rootForSourceVar(self.module, param.dispatcher_var) orelse
+                const dispatcher_ty = self.checked_types.rootForSourceVar(self.module, evidenceParamReceiver(param)) orelse
                     checkedArtifactInvariant("checked nested-procedure evidence dispatcher type was not published", .{});
                 entries.appendAssumeCapacity(.{
                     .dispatcher_ty = dispatcher_ty,
@@ -19255,12 +19251,7 @@ const EvidencePass = struct {
                 });
                 continue;
             }
-            const evidence = (try self.evidenceForVar(
-                param,
-                param.dispatcher_var,
-                param.constraint.fn_var,
-                .commit,
-            )) orelse checkedArtifactInvariant(
+            const evidence = (try self.evidenceForParam(param, .commit)) orelse checkedArtifactInvariant(
                 "pathless nested procedure evidence remained unresolved after checking",
                 .{},
             );
@@ -20688,11 +20679,6 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The literal arguments of each contract call edge, by derivation and
     /// then evidence node, ascending.
     literal_derivation_edges: collections.SafeList(LiteralDerivationEdgeEntry) = .{},
-    /// The literal arguments of each polymorphic constant's canonical
-    /// instantiation, by its entry wrapper's template, ascending
-    /// (`canonicalEdgeArgs`). Boxy's canonical frame derives them from its
-    /// types; Monotype names them by this edge (roc-lang/roc#13598).
-    literal_canonical_edges: collections.SafeList(LiteralEdgeEntry) = .{},
     /// The edge of each platform requirement with a sealed solution, by
     /// requires index, ascending.
     literal_requirement_edges: collections.SafeList(LiteralRequirementEdge) = .{},
@@ -20734,7 +20720,6 @@ pub const CheckedProcedureTemplateTable = struct {
         literal_node_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_use_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_derivation_edges: SerializedSlice(LiteralDerivationEdgeEntry) = .{},
-        literal_canonical_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_requirement_edges: SerializedSlice(LiteralRequirementEdge) = .{},
         literal_implicit_edges: SerializedSlice(LiteralImplicitEdge) = .{},
         literal_requirement_subst_pool: SerializedSlice(CheckedTypeId) = .{},
@@ -21134,14 +21119,6 @@ pub const CheckedProcedureTemplateTable = struct {
             .literal, .canonical => return &.{},
         };
         const found = artifact_serialize.binarySearchByKey(LiteralEdgeEntry, u32, entries, key, literalEdgeEntryOrder) orelse return &.{};
-        return self.literal_edge_args_pool.items()[found.args.start .. found.args.start + found.args.len];
-    }
-
-    /// The literal arguments of the canonical instantiation of the
-    /// polymorphic constant whose entry wrapper is `template`, in its
-    /// literal requirement order.
-    pub fn canonicalEdgeArgs(self: *const CheckedProcedureTemplateTable, template: canonical.CheckedProcedureTemplateId) []const LiteralArgSource {
-        const found = artifact_serialize.binarySearchByKey(LiteralEdgeEntry, u32, self.literal_canonical_edges.items(), @backingInt(template), literalEdgeEntryOrder) orelse return &.{};
         return self.literal_edge_args_pool.items()[found.args.start .. found.args.start + found.args.len];
     }
 
@@ -26307,8 +26284,6 @@ fn publishLiteralArgumentRoots(
         errdefer use_edges.deinit(allocator);
         var derivation_edges = std.ArrayListUnmanaged(LiteralDerivationEdgeEntry).empty;
         errdefer derivation_edges.deinit(allocator);
-        var canonical_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
-        errdefer canonical_edges.deinit(allocator);
         var demand = try allocator.alloc(std.ArrayListUnmanaged(ComptimeRootId), template_count);
         defer {
             for (demand) |*list| list.deinit(allocator);
@@ -26320,6 +26295,9 @@ fn publishLiteralArgumentRoots(
         var requirement_subst_pool = std.ArrayListUnmanaged(CheckedTypeId).empty;
         errdefer requirement_subst_pool.deinit(allocator);
         for (edges.items, edge_args.items, edge_templates.items) |edge, args, holders| {
+            // A canonical instantiation is held by no template, and its
+            // frame derives its literal arguments from its types.
+            if (edge.key == .canonical) continue;
             // A requirement's invocation is held by no template. Only a
             // requirement whose solution was sealed records its edge, with
             // no arguments too: its presence says the solution was sealed
@@ -26400,13 +26378,12 @@ fn publishLiteralArgumentRoots(
                     implicit.args = arg_span;
                 },
                 .literal => checkedArtifactInvariant("a literal obligation's own literal is no edge", .{}),
-                .canonical => |template| try canonical_edges.append(allocator, .{ .key = @backingInt(template), .args = arg_span }),
+                .canonical => unreachable, // the loop skips canonical edges above
             }
         }
         std.sort.pdq(LiteralEdgeEntry, node_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralEdgeEntry, use_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralDerivationEdgeEntry, derivation_edges.items, {}, literalDerivationEdgeEntryLessThan);
-        std.sort.pdq(LiteralEdgeEntry, canonical_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralRequirementEdge, requirement_edges.items, {}, literalRequirementEdgeLessThan);
         templates.literal_requirement_edges.deinit(allocator);
         templates.literal_requirement_edges = .fromOwnedSlice(try requirement_edges.toOwnedSlice(allocator));
@@ -26422,8 +26399,6 @@ fn publishLiteralArgumentRoots(
         templates.literal_use_edges = .fromOwnedSlice(try use_edges.toOwnedSlice(allocator));
         templates.literal_derivation_edges.deinit(allocator);
         templates.literal_derivation_edges = .fromOwnedSlice(try derivation_edges.toOwnedSlice(allocator));
-        templates.literal_canonical_edges.deinit(allocator);
-        templates.literal_canonical_edges = .fromOwnedSlice(try canonical_edges.toOwnedSlice(allocator));
 
         var demand_pool = std.ArrayListUnmanaged(ComptimeRootId).empty;
         errdefer demand_pool.deinit(allocator);
@@ -37321,7 +37296,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 278);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 277);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -43781,8 +43756,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x86, 0x82, 0x2C, 0x66, 0xAD, 0x93, 0x0B, 0xDF, 0xEA, 0x24, 0x86, 0x59, 0x89, 0xFF, 0x3B, 0xFE,
-        0x23, 0x08, 0x8D, 0x66, 0xD4, 0x48, 0xC8, 0xC0, 0xB4, 0x96, 0xF8, 0xC4, 0xAA, 0x4C, 0x93, 0x57,
+        0x9F, 0x80, 0xDC, 0x44, 0x78, 0x42, 0x25, 0xA6, 0xEF, 0x41, 0x80, 0x61, 0x23, 0x99, 0x73, 0x25,
+        0xC0, 0x54, 0x1F, 0xBF, 0xAA, 0x51, 0x7C, 0x23, 0x64, 0xFC, 0x1C, 0xE2, 0x7B, 0x06, 0x9A, 0xFE,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

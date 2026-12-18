@@ -47,7 +47,6 @@ const MethodOwnerLookup = struct {
     type_name: []const u8,
     origin_module: base.ModuleIdentity.Idx,
     builtin_origin: bool,
-    origin_module: base.ModuleIdentity.Idx,
 };
 
 fn patternIdent(pattern: CIR.Pattern) ?base.Ident.Idx {
