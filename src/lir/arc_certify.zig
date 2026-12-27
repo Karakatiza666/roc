@@ -7250,7 +7250,7 @@ const Certifier = struct {
         const required = try self.requiredClaims(container) orelse return;
         if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
             self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return;
+            try self.parentUnit(state, container, try self.valueWalkScratch(), null, null, .observe)) return;
         const units: u32 = @intCast(@max(state.balanceOf(container), 1));
         var slot = first;
         while (slot < first + count) : (slot += 1) {

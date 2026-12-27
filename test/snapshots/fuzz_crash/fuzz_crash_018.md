@@ -94,7 +94,7 @@ b : S
 (can-ir
 	(d-let
 		(p-assign (ident "b"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-malformed))))
 ~~~

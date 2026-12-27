@@ -59,6 +59,7 @@ fn runProbe(lowered: *const lir.CheckedPipeline.LoweredProgram, n: u64) (eval.Li
         &program.layouts,
         static_strings.view(),
         host.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
     if (static_data) |*data| {

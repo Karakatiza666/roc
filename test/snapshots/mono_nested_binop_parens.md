@@ -88,42 +88,42 @@ EndOfFile,
 (can-ir
 	(d-let
 		(p-assign (ident "sub_nested"))
-		(e-dispatch-call (method "minus") (constraint-fn-var 232)
+		(e-dispatch-call (method "minus") (constraint-fn-var 386)
 			(receiver
 				(e-num (value "1")))
 			(args
-				(e-dispatch-call (method "minus") (constraint-fn-var 231)
+				(e-dispatch-call (method "minus") (constraint-fn-var 385)
 					(receiver
 						(e-num (value "2")))
 					(args
 						(e-num (value "3")))))))
 	(d-let
 		(p-assign (ident "div_nested"))
-		(e-dispatch-call (method "div_by") (constraint-fn-var 234)
+		(e-dispatch-call (method "div_by") (constraint-fn-var 388)
 			(receiver
 				(e-num (value "8")))
 			(args
-				(e-dispatch-call (method "div_by") (constraint-fn-var 233)
+				(e-dispatch-call (method "div_by") (constraint-fn-var 387)
 					(receiver
 						(e-num (value "4")))
 					(args
 						(e-num (value "2")))))))
 	(d-let
 		(p-assign (ident "mixed_nested"))
-		(e-dispatch-call (method "minus") (constraint-fn-var 236)
+		(e-dispatch-call (method "minus") (constraint-fn-var 390)
 			(receiver
 				(e-num (value "1")))
 			(args
-				(e-dispatch-call (method "plus") (constraint-fn-var 235)
+				(e-dispatch-call (method "plus") (constraint-fn-var 389)
 					(receiver
 						(e-num (value "2")))
 					(args
 						(e-num (value "3")))))))
 	(d-let
 		(p-assign (ident "neg_nested"))
-		(e-dispatch-call (method "negate") (constraint-fn-var 238)
+		(e-dispatch-call (method "negate") (constraint-fn-var 392)
 			(receiver
-				(e-dispatch-call (method "negate") (constraint-fn-var 237)
+				(e-dispatch-call (method "negate") (constraint-fn-var 391)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "sub_nested"))))

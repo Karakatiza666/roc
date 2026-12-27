@@ -58,7 +58,7 @@ fib = |n| if (n <= 1) n else fib(n - 1) + fib(n - 2)
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_lte") (constraint-fn-var 227)
+						(e-dispatch-call (method "is_lte") (constraint-fn-var 381)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -67,22 +67,22 @@ fib = |n| if (n <= 1) n else fib(n - 1) + fib(n - 2)
 						(e-lookup-local
 							(p-assign (ident "n")))))
 				(if-else
-					(e-dispatch-call (method "plus") (constraint-fn-var 232)
+					(e-dispatch-call (method "plus") (constraint-fn-var 386)
 						(receiver
-							(e-call (constraint-fn-var 229)
+							(e-call (constraint-fn-var 383)
 								(e-lookup-local
 									(p-assign (ident "fib")))
-								(e-dispatch-call (method "minus") (constraint-fn-var 228)
+								(e-dispatch-call (method "minus") (constraint-fn-var 382)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "n"))))
 									(args
 										(e-num (value "1"))))))
 						(args
-							(e-call (constraint-fn-var 231)
+							(e-call (constraint-fn-var 385)
 								(e-lookup-local
 									(p-assign (ident "fib")))
-								(e-dispatch-call (method "minus") (constraint-fn-var 230)
+								(e-dispatch-call (method "minus") (constraint-fn-var 384)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "n"))))

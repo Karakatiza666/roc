@@ -133,17 +133,9 @@ pub fn completionContext(
 ) ?struct { completion_context.CompletionContext, u32 } {
     const staged = staged_opt orelse return .{ context, cursor };
     const moved: completion_context.CompletionContext = switch (context) {
-        .after_module_dot, .after_colon, .expression => context,
+        .after_module_dot, .after_namespace_dot, .after_colon, .expression => context,
         .after_value_dot => |value_dot| .{ .after_value_dot = .{
-            .access_chain = value_dot.access_chain,
-            .chain_start = staged.editedTextOffset(value_dot.chain_start) orelse return null,
-            .receiver_segment_start = staged.editedTextOffset(value_dot.receiver_segment_start) orelse return null,
             .dot_offset = staged.editedTextOffset(value_dot.dot_offset) orelse return null,
-        } },
-        .after_receiver_dot => |receiver_dot| .{ .after_receiver_dot = .{
-            .dot_offset = staged.editedTextOffset(receiver_dot.dot_offset) orelse return null,
-            .call_chain = receiver_dot.call_chain,
-            .chain_start = staged.editedTextOffset(receiver_dot.chain_start) orelse return null,
         } },
     };
     return .{ moved, staged.editedTextOffset(cursor) orelse return null };

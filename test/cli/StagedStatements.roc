@@ -54,8 +54,8 @@ Stage := {}.{
 		Call(r) => "r${r.to_str()}(${Stage.all(args)})"
 		Closure(r) => "closure r${r.to_str()}(${Stage.all(args)})"
 		Record(names) => {
-			fields = List.map2(names, args, |name, arg| "${name}: ${Stage.tree(arg)}")
-			if fields.is_empty() "{}" else "{ ${Str.join_with(fields, ", ")} }"
+			members = List.map2(names, args, |name, arg| "${name}: ${Stage.tree(arg)}")
+			if members.is_empty() "{}" else "{ ${Str.join_with(members, ", ")} }"
 		}
 		Tuple => "(${Stage.all(args)})"
 		List => "[${Stage.all(args)}]"

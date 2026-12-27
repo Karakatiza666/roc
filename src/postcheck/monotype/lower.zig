@@ -2030,10 +2030,9 @@ const ExprData = union(enum) {
     interpolation: Interpolation,
     structural_eq: SourceExprData(.structural_eq),
     structural_hash: SourceExprData(.structural_hash),
-    /// The equality plan (`CheckedBodies.dispatchPlan` of the node).
+    /// The equality plan keyed by the node.
     method_eq: ?static_dispatch.StaticDispatchPlanId,
-    /// The dispatch plan: `CheckedBodies.dispatchPlan` of the node, or a
-    /// bound capture plan.
+    /// The dispatch plan keyed by the node, or a bound capture plan.
     type_dispatch_call: ?static_dispatch.StaticDispatchPlanId,
     tuple_access: SourceExprData(.tuple_access),
     runtime_error: SourceExprData(.runtime_error),
@@ -2079,8 +2078,8 @@ const ExprData = union(enum) {
             } },
             .call => |call| .{ .call = .{ .node = id, .func = call.func, .args = call.args, .called_via = call.called_via } },
             .dispatch_call => .{ .dispatch_call = raw },
-            .method_eq => .{ .method_eq = view.bodies.dispatchPlan(raw) },
-            .type_dispatch_call => .{ .type_dispatch_call = view.bodies.dispatchPlan(raw) },
+            .method_eq => .{ .method_eq = view.resolved_ref_index.dispatchPlan(raw) },
+            .type_dispatch_call => .{ .type_dispatch_call = view.resolved_ref_index.dispatchPlan(raw) },
             .for_ => |for_| .{ .for_ = .{ .node = raw, .pattern = for_.pattern, .expr = for_.expr, .body = for_.body } },
             .code_site => .code_site,
             inline .str_segment,
@@ -2343,22 +2342,14 @@ fn patternRegion(view: ModuleView, pattern: CIR.Pattern.Idx) base.Region {
 /// evidence included, reads it as a runtime error, so no specialization
 /// serves the use.
 fn isRefusedClosingUse(view: ModuleView, node: CIR.Expr.Idx, data: checked_bodies.ExprData) bool {
-    const closing = view.code_output.edgeTable(useEdge(view, if (data == .call) data.call.func else node)) orelse return false;
-    return closing == .refused;
+    return isRefusedUse(view, if (data == .call) data.call.func else node);
 }
 
-/// The edge that keys the Code instance table of the use `use` (design.md
-/// "Code Instance Tables"): the node a static dispatch targets directly, or
-/// the use itself.
-/// Literal argument `index` of edge `edge` of `view`, or null where the edge
-/// supplies none. A canonical instantiation's arguments are recorded apart
-/// (`canonicalEdgeArgs`), as Boxy derives them from the frame's types.
-fn edgeLiteralArg(view: ModuleView, edge: checked.LiteralEdge, index: u32) ?checked.LiteralArgSource {
-    const args = switch (edge) {
-        .canonical => |template| view.templates.canonicalEdgeArgs(template),
-        .literal, .node, .use, .requirement, .derivation_call, .implicit => view.templates.literalEdgeArgs(edge),
-    };
-    return if (index < args.len) args[index] else null;
+/// Whether the description step refused the closing use `use`.
+fn isRefusedUse(view: ModuleView, use: CIR.Expr.Idx) bool {
+    if (!view.code_output.refusesAnyEdge()) return false;
+    const closing = view.code_output.edgeTable(codeUseEdge(view, use)) orelse return false;
+    return closing == .refused;
 }
 
 /// The generalized local scope a use of `view` instantiates: the scope of
@@ -2375,7 +2366,7 @@ fn localScopeOfUse(view: ModuleView, expr: CIR.Expr.Idx) ?*const checked.Dispatc
     return null;
 }
 
-fn useEdge(view: ModuleView, use: CIR.Expr.Idx) code_output.CodeEdge {
+fn codeUseEdge(view: ModuleView, use: CIR.Expr.Idx) code_output.CodeEdge {
     return if (view.bodies.directDispatchNode(use)) |node| .{ .node = node } else .{ .use = use };
 }
 
@@ -2453,7 +2444,7 @@ fn checkedExpr(view: ModuleView, ref: ExprSite) CheckedExpr {
         .literal_guard => {
             const pattern = ref.literalPattern();
             const guard = view.bodies.literalPatternGuard(pattern) orelse Common.invariant("a literal guard belonged to a pattern compared directly");
-            return .{ .id = ref, .ty = guard.equality_ty, .source_region = patternRegion(view, pattern), .data = .{ .method_eq = view.bodies.dispatchPlan(@backingInt(pattern)) } };
+            return .{ .id = ref, .ty = guard.equality_ty, .source_region = patternRegion(view, pattern), .data = .{ .method_eq = view.resolved_ref_index.dispatchPlan(@backingInt(pattern)) } };
         },
         .literal_value => {
             const pattern = ref.literalPattern();
@@ -3476,9 +3467,6 @@ const EdgeEvidence = struct {
     /// closing use, or the entry of the table in force that a forward use
     /// names. Null for a template with no inventory.
     instances: OptionalInstanceTableId = .none,
-    /// The use the edge is, when its literal arguments can name an instance
-    /// that the specialization's types do not (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
 };
 
 /// The Code instance table a use of a binding gives (see
@@ -3655,15 +3643,8 @@ const DestructuredAliasUse = struct {
 /// was lowered in, whose literal requirements the edge's forwarded
 /// arguments name.
 const ScopeEntry = struct {
-    /// The module whose literal edges `edge` names.
-    view: ModuleView,
     edge: checked.LiteralEdge,
     use_frame: EvidenceChain,
-    /// Whether the entry is the use that requested a specialization
-    /// (`BodyContext.enteredAtUse`). Uses of one specialization can be in
-    /// different modules, so a read follows such an entry only where its
-    /// type cannot name the instance.
-    specialization: bool = false,
 };
 
 fn rootEvidence(owner: names.ProcTemplate, vector: []const SpecEvidence) EvidenceChain {
@@ -3686,7 +3667,6 @@ fn rootEvidenceWithSubstitution(
         .schema = schema,
         .subst = edge.subst,
         .instances = edge.instances,
-        .entered_by = edge.entered_by,
     };
 }
 
@@ -6033,8 +6013,6 @@ const PendingSpecJob = struct {
     codec_contract: ?SealedCodecContractContext,
     /// The Code instance table of the request (D1), or null.
     instances: OptionalInstanceTableId = .none,
-    /// The use that entered the specialization (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
     /// Why the body is lowered. The coordinator restates it when it hands the
     /// job to a lane, since an upgrade may arrive while the job is queued.
     demand: Demand = .evaluation,
@@ -6952,7 +6930,7 @@ fn inlineLiteralHasParts(view: ModuleView, expr: CIR.Expr.Idx) bool {
         .block => current = view.bodies.exprDataOf(current, .block).final_expr,
         .list, .empty_list => return false,
         .nominal, .tuple, .record, .tag => return true,
-        .numeral, .str, .str_segment, .zero_argument_tag, .empty_record, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .match_, .if_, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => Common.invariant("a value-form expression read from static data is not a list or construction"),
+        .numeral, .str, .str_segment, .zero_argument_tag, .empty_record, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .match_, .if_, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level, .code_site => Common.invariant("a value-form expression read from static data is not a list or construction"),
     };
 }
 
@@ -10131,7 +10109,6 @@ const Builder = struct {
             null,
             self.root_demand,
             null,
-            null,
         );
     }
 
@@ -10543,8 +10520,6 @@ const Builder = struct {
         demand: Demand,
         /// The Code instance table of the request (D1), or null.
         instances: ?InstanceTableId,
-        /// The use that entered the specialization, or null.
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!Ast.DefId {
         var lookup_timing_scope = ProcedureTimingScope.begin(self.timing, .lookup_reservation);
         defer lookup_timing_scope.end();
@@ -10637,7 +10612,6 @@ const Builder = struct {
                                 null,
                                 job.codec_contract,
                                 job.instances.get(),
-                                job.entered_by,
                             );
                             return existing.def;
                         },
@@ -10765,7 +10739,6 @@ const Builder = struct {
                     .subst = subst,
                     .codec_contract = codec_contract,
                     .instances = .of(instances),
-                    .entered_by = entered_by,
                     .demand = demand,
                 };
                 resolution_profile.enter(.discovery_dispatch);
@@ -10814,7 +10787,6 @@ const Builder = struct {
             retained_topology,
             codec_contract,
             instances,
-            entered_by,
         );
         return reservation.def;
     }
@@ -10981,7 +10953,6 @@ const Builder = struct {
         retained_topology: ?EvidenceChain,
         codec_contract: ?SealedCodecContractContext,
         instances: ?InstanceTableId,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!void {
         const view = self.moduleForDigest(names.procTemplateModuleDigest(template_ref));
         const template = view.templates.get(template_ref.template);
@@ -11075,7 +11046,6 @@ const Builder = struct {
             retained_topology,
             codec_contract,
             instances,
-            entered_by,
         );
         const draft_end = draft.end(self);
         const sealed = try self.sealActiveBodyDraft(
@@ -11813,6 +11783,7 @@ const Builder = struct {
             std.mem.eql(u8, &lowered.source_fn_key.bytes, &job.source_fn_key.bytes) and
             subst.len == candidate.request.subst_digests.len and
             self.substitutionDigestsEql(subst, candidate.request.subst_digests) and
+            instanceTablesEql(lowered.instances.get(), job.instances.get()) and
             try specEvidenceVectorEql(self.allocator, lowered.evidence, job.evidence);
         // Whether or not it matches, no later job can want this body more.
         _ = early.by_key.remove(key);
@@ -11981,6 +11952,10 @@ const Builder = struct {
         else
             (try self.completeRootTemplateEvidence(view, spec.template_ref, template, .{ .subst = &.{}, .vector = evidence })).vector;
 
+        // The body reads the Code instance table its request names, as an
+        // ordered body does (`lowerTemplateWithMono`).
+        var fn_template = self.fnDefForTemplate(view, spec.template_ref, template.checked_fn_root, spec.source_fn_key, request_fn_ty);
+        fn_template.const_instances = InstanceTableId.stored(spec.instances.get());
         job.key = key;
         job.task = .{
             .inputs = undefined,
@@ -11990,7 +11965,7 @@ const Builder = struct {
                     .dispatch_index = 0,
                     .spec = undefined,
                     .reservation = .{ .def = undefined, .fn_id = early_root_fn_id, .symbol = undefined },
-                    .fn_template = self.fnDefForTemplate(view, spec.template_ref, template.checked_fn_root, spec.source_fn_key, request_fn_ty),
+                    .fn_template = fn_template,
                     .template_ref = spec.template_ref,
                     .source_fn_ty = template.checked_fn_root,
                     .source_fn_key = spec.source_fn_key,
@@ -11998,6 +11973,7 @@ const Builder = struct {
                     .evidence = spec_evidence,
                     .subst = request_subst,
                     .codec_contract = null,
+                    .instances = spec.instances,
                     .demand = demand,
                 },
                 .view = view,
@@ -12280,7 +12256,6 @@ const Builder = struct {
                 null,
                 job.codec_contract,
                 job.instances.get(),
-                job.entered_by,
             );
             self.acceptSpecDispatch(job.dispatch_index);
             return;
@@ -12457,7 +12432,6 @@ const Builder = struct {
             null,
             job.codec_contract,
             job.instances.get(),
-            job.entered_by,
         );
         const final_end = final_guard.end(self);
         try self.finalizeBodyDraftGraph(graph, &body_draft, final_guard, final_end);
@@ -12618,7 +12592,6 @@ const Builder = struct {
         retained_topology: ?EvidenceChain,
         codec_contract: ?SealedCodecContractContext,
         instances: ?InstanceTableId,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!PendingTemplateBody {
         var graph_setup_timing_scope = ProcedureTimingScope.begin(self.timing, .body_graph_setup);
         defer graph_setup_timing_scope.end();
@@ -12658,10 +12631,6 @@ const Builder = struct {
             // root frame holds the table it was stored with (Q16).
             if (retained_topology != null) Common.invariant("a retained evidence topology received a second Code instance table");
             body_ctx.evidence.instances = .of(instances);
-        }
-        if (entered_by != null) {
-            std.debug.assert(retained_topology == null); // a stored compile-time function's frame is entered at no use
-            body_ctx.evidence.entered_by = entered_by;
         }
 
         const graph_fn_ty = try body_ctx.importRequestType(lower_fn_ty);
@@ -12785,7 +12754,6 @@ const Builder = struct {
         else
             try self.completeRootTemplateEvidence(view, template_ref, template, partial_edge);
         edge.instances = partial_edge.instances;
-        edge.entered_by = partial_edge.entered_by;
         // A template with a Code instance inventory (D1) is reached only by
         // a closing or forward use, which carries its table.
         if (edge.instances.get() == null and codeInventories(view).inventoryOf(template_ref.template) != null) {
@@ -13092,7 +13060,6 @@ const Builder = struct {
             .evidence = evidence,
             .subst = edge.subst,
             .instances = edge.instances,
-            .entered_by = edge.entered_by,
             .runtime_demand_guard_frames = try source_ctx.runtimeDemandGuardFrameAddresses(),
             .demand_start = demand_boundary,
             .demand_end = demand_boundary,
@@ -15611,7 +15578,6 @@ const Builder = struct {
             null,
             self.root_demand,
             null,
-            null,
         );
         return .{ .local = self.defFnId(def) };
     }
@@ -17279,7 +17245,6 @@ const Builder = struct {
                 codec_contract,
                 demand,
                 spec.instances.get(),
-                spec.entered_by,
             );
             break :blk .{ .local = self.defFnId(def) };
         };
@@ -17945,7 +17910,6 @@ const Builder = struct {
                 .request_fn_ty = request_ty,
                 .evidence = if (spec.local_context_dependent and spec.state == .lowered) null else spec.evidence,
                 .instances = spec.instances,
-                .entered_by = spec.entered_by,
                 .codec_contract = if (spec.codec_contract) |contract| .{
                     .anchor = contract.anchor,
                     .constructor_ty = try sealer.sealNode(contract.constructor_node),
@@ -20016,8 +19980,6 @@ const DraftTemplateSpec = struct {
     subst: SpecSubstitution,
     /// The instance table the request handed the template (D1), or null.
     instances: OptionalInstanceTableId = .none,
-    /// The use that entered the request (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
     runtime_demand_guard_frames: []const RuntimeDemandGuardFrameAddress,
     /// Runtime-value demands recorded while this specialization's body (and
     /// any explicitly lexical-context-dependent procedure bodies it owns)
@@ -20049,7 +20011,7 @@ const DraftTemplateSpec = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftTemplateSpec) == 800);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftTemplateSpec) == 792);
 }
 
 /// Coordinator intent retained after the request graph is destroyed.
@@ -20068,8 +20030,6 @@ const SealedTemplateSpec = struct {
     evidence: ?[]const SpecEvidence,
     /// The Code instance table of the request (D1), or null.
     instances: OptionalInstanceTableId = .none,
-    /// The use that entered the request (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
     /// The request's substitution sealed in the shard's store epoch.
     subst: SealedSubstitution,
     codec_contract: ?SealedCodecContractContext,
@@ -20092,7 +20052,7 @@ const SealedTemplateSpec = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SealedTemplateSpec) == 336);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SealedTemplateSpec) == 328);
 }
 
 /// Seal a draft request's substitution with the graph sealer that seals its
@@ -34524,7 +34484,7 @@ const BodyContext = struct {
             // constant's value at the root's type (design.md "Polymorphic
             // Constants").
             .literal_argument => if (root.isConstantInstance())
-                try self.lowerConstantInstanceRoot(root.literal_argument.?, try ret_cell.toGraphNode(self.graph))
+                try self.lowerConstantInstanceRoot(wrapper.root, root.literal_argument.?, try ret_cell.toGraphNode(self.graph))
             else
                 Common.invariant("a literal argument root reached Monotype"),
             .constant,
@@ -35802,9 +35762,11 @@ const BodyContext = struct {
                 .ty = cell,
             };
         }
+        const body = try self.addExprWithTypeCell(ret_cell, try self.refusedCodeData());
         return .{
+            .decl_loc = self.exprLoc(body),
             .args = try self.draft.addTypedLocalSpan(args),
-            .body = try self.addExprWithTypeCell(ret_cell, try self.refusedCodeData()),
+            .body = body,
             .ret = ret_cell,
         };
     }
@@ -44402,7 +44364,7 @@ const BodyContext = struct {
         const body = try self.codeValueBody(arg, def.value_ty, v, pending);
         self.draft.setDef(def.def_id, .{
             .symbol = self.builder.symbols.fresh(),
-            .fn_def = null,
+            .decl_loc = self.exprLoc(body),
             .identity_seed = .{ .kind = "code-value-helper", .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(v.value), null, null } },
             .args = try self.addTypedLocalSpan(&.{.{ .local = def.arg_local, .ty = def.value_ty }}),
             .body = .{ .roc = body },
@@ -45441,7 +45403,7 @@ const BodyContext = struct {
             // place.
             .pending, .unevaluated => {
                 if (try self.restoredConstantInstance(view, template.root, request_fn_node, use_edge, read)) |restored| return restored;
-                return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, root, request_fn_node, evidence, null);
+                return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, root, request_fn_node, evidence);
             },
             .discarded, .expect, .runtime => Common.invariant("callable eval binding root output a non-callable payload"),
         };
@@ -45456,7 +45418,6 @@ const BodyContext = struct {
         root: checked.CompileTimeRoot,
         request_fn_node: NodeId,
         evidence: []const SpecEvidence,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(template.root) orelse
             Common.invariant("callable eval template root had no checked entry wrapper");
@@ -45482,7 +45443,6 @@ const BodyContext = struct {
             .vector = evidence,
             .instances = .of(wrapper_instances),
         });
-        body_ctx.evidence.entered_by = entered_by;
         try body_ctx.seedSubstitution(schema, subst);
         body_ctx.frozen_sealed_emission = self.frozen_sealed_emission;
         body_ctx.frozen_type_finals = self.frozen_type_finals;
@@ -52403,7 +52363,7 @@ const BodyContext = struct {
                     proc,
                     source_fn_key,
                     request_fn_node,
-                    try self.enteredAtUse(try self.evidenceForProcedureUseAtNode(proc, record.expr, null, request_fn_node, .body_lowering), record.expr),
+                    try self.evidenceForProcedureUseAtNode(proc, record.expr, null, request_fn_node, .body_lowering),
                     instances,
                     record.recursive_reference,
                 ),
@@ -52414,7 +52374,7 @@ const BodyContext = struct {
                     proc.procedure,
                     source_fn_key,
                     request_fn_node,
-                    try self.enteredAtUse(try self.evidenceForProcedureUseAtNode(proc.procedure, record.expr, proc.root_evidence, request_fn_node, .body_lowering), record.expr),
+                    try self.evidenceForProcedureUseAtNode(proc.procedure, record.expr, proc.root_evidence, request_fn_node, .body_lowering),
                     instances,
                     record.recursive_reference,
                 ),
@@ -53594,7 +53554,7 @@ const BodyContext = struct {
         const edge = try self.evidenceForUseSiteAtNode(task.use_expr, task.expected_node);
         var evidence = try enterEvidenceScope(self.builder, self.evidence, scope_id, alias.expr, edge);
         const entry = try self.builder.evidence_arena.allocator().create(ScopeEntry);
-        entry.* = .{ .view = self.view, .edge = .{ .use = task.use_expr }, .use_frame = self.evidence };
+        entry.* = .{ .edge = .{ .use = task.use_expr }, .use_frame = self.evidence };
         evidence.entered_by = entry;
         const scope = self.view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
         const saved = try self.allocator.create(SchemeAliasSavedScope);
@@ -53901,7 +53861,7 @@ const BodyContext = struct {
                 .named,
             );
         }
-        const edge = try self.enteredAtUse(try self.evidenceForProcedureUseAtNode(proc, site_expr, root_evidence, request_fn_node, .body_lowering), site_expr);
+        const edge = try self.evidenceForProcedureUseAtNode(proc, site_expr, root_evidence, request_fn_node, .body_lowering);
         const slot = try self.draftFnSlotForProcedureUseAtNode(
             proc,
             try procedureUseSourceFnKey(self.view, proc),
@@ -54328,7 +54288,7 @@ const BodyContext = struct {
     /// The value of the polymorphic constant `site` names, its compile-time
     /// root's, at the type of `request_node`: the constant's body lowered at
     /// that instance. This is the instance root's own evaluation.
-    fn lowerConstantInstanceRoot(self: *BodyContext, argument: checked.LiteralArgumentRoot, request_node: NodeId) Allocator.Error!DraftExprId {
+    fn lowerConstantInstanceRoot(self: *BodyContext, root_id: checked.ComptimeRootId, argument: checked.LiteralArgumentRoot, request_node: NodeId) Allocator.Error!DraftExprId {
         const site = argument.site;
         // The entry wrapper's evidence at the instance: the instance's type
         // is closed, so the wrapper's requirements there resolve from its
@@ -54350,9 +54310,9 @@ const BodyContext = struct {
                 const evidence = try self.deriveEdgeAtRequest(templateSchemaIn(view, &entry_template), try self.graphFunctionNode(&.{}, request_node), .body_lowering);
                 // The root's Code sites read the table of its instance
                 // (design.md "Code Instance Tables").
-                const instances = self.constantInstanceRootTable(argument);
+                const instances = self.constantInstanceRootTable(root_id, argument);
                 if (instances) |table| if (table.refused()) return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), try self.refusedCodeData());
-                return try self.lowerConstBodyAtNode(view, eval, const_ref, request_node, null, null, evidence.vector, instances, try self.instanceRootEntry(argument));
+                return try self.lowerConstBodyAtNode(view, eval, const_ref, request_node, null, null, evidence.vector, instances);
             },
             .callable_binding => {
                 for (view.callable_eval_templates.templates) |template| {
@@ -54364,7 +54324,7 @@ const BodyContext = struct {
                     // reads the table of the root's instance, as a use of
                     // the binding hands its own (design.md "Code Instance
                     // Tables").
-                    const instances = self.constantInstanceRootTable(argument);
+                    const instances = self.constantInstanceRootTable(root_id, argument);
                     if (instances) |table| if (table.refused()) return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), try self.refusedCodeData());
                     const saved_binding = self.binding_instances;
                     defer self.binding_instances = saved_binding;
@@ -54372,7 +54332,7 @@ const BodyContext = struct {
                         .table = table,
                         .forwarded_lookup = template.forwarded_lookup.get(),
                     } else null;
-                    return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, constant, request_node, evidence.vector, try self.instanceRootEntry(argument));
+                    return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, constant, request_node, evidence.vector);
                 }
                 Common.invariant("a polymorphic callable binding's root has no callable-eval template");
             },
@@ -54387,11 +54347,17 @@ const BodyContext = struct {
     /// names, until the requirement is the constant's own value. This is
     /// the chain of the root's literal argument, as Boxy enters it
     /// (`lowerLiteralChain`) and as the description step reads it
-    /// (`TableBuilder.requirementEntry`). Null where the constant's entry
-    /// wrapper has no inventory; `code_output.refused_table` where the
-    /// description step refused a table of the chain.
-    fn constantInstanceRootTable(self: *BodyContext, argument: checked.LiteralArgumentRoot) ?InstanceTableId {
+    /// (`TableBuilder.requirementEntry`). A root at a forward edge reads
+    /// its own table, its constant's at the root's type
+    /// (`CodeOutput.rootTable`). Null where the constant's entry wrapper
+    /// has no inventory; `code_output.refused_table` where the description
+    /// step refused a table of the chain.
+    fn constantInstanceRootTable(self: *BodyContext, root_id: checked.ComptimeRootId, argument: checked.LiteralArgumentRoot) ?InstanceTableId {
         const output = self.view.code_output;
+        if (output.rootTable(root_id)) |root_table| return switch (root_table) {
+            .table => |table| .{ .view = self.view, .table = table },
+            .refused => .{ .view = self.view, .table = code_output.refused_table },
+        };
         var table: code_output.TableId = switch (output.edgeTable(code_output.CodeEdge.ofLiteralEdge(argument.edge)) orelse return null) {
             .table => |table| table,
             .refused => return .{ .view = self.view, .table = code_output.refused_table },
@@ -54409,11 +54375,20 @@ const BodyContext = struct {
                     std.debug.assert(requirement.site.kind == .constant_instance); // a constant instance root's chain ends at the constant's own value
                     return .{ .view = self.view, .table = table };
                 },
-                .use, .node => code_output.CodeEdge.ofLiteralEdge(requirement.edge),
+                .use, .node, .pattern_base => code_output.CodeEdge.ofLiteralEdge(requirement.edge),
+                // An implicit edge that a scheme holds forwards as a use
+                // does: through its entry of the holder's table where its
+                // entry wrapper has an inventory (design.md "Code Instance
+                // Tables").
+                .implicit => |edge_index| blk: {
+                    std.debug.assert(template_view.templates.literalImplicitEdge(edge_index).holder != .none); // a requirement forwards only through a held edge
+                    std.debug.assert(template_view.code_output.edgeTable(.{ .implicit = edge_index }) == null); // a held edge has no table of its own (`closeImplicitEdges`)
+                    break :blk code_output.CodeEdge.ofLiteralEdge(requirement.edge);
+                },
                 // A platform requirement, a contract call and a canonical
                 // instantiation are held by no template, so no requirement
                 // forwards through them.
-                .requirement, .derivation_call, .canonical, .implicit => Common.invariant("an instance root's chain forwards through an edge no template holds"),
+                .requirement, .derivation_call, .canonical => Common.invariant("an instance root's chain forwards through an edge no template holds"),
             };
             if (codeInventories(template_view).forwardIndex(edge)) |forward| {
                 table = switch (output.entry(table, forward)) {
@@ -54431,8 +54406,11 @@ const BodyContext = struct {
             // the template whose body holds the function.
             const local_scope = switch (edge) {
                 .use => |use| localScopeOfUse(template_view, use),
-                .node => null,
-                .requirement, .derivation_call, .canonical, .implicit, .literal => Common.invariant("an instance root's chain forwards through an edge no template holds"),
+                .pattern_base => |root| localScopeOfUse(template_view, template_view.compile_time_roots.root(root).rootExpr()),
+                // A held implicit edge with no entry reaches an entry
+                // wrapper with no inventory.
+                .node, .implicit => null,
+                .requirement, .derivation_call, .canonical, .literal => Common.invariant("an instance root's chain forwards through an edge no template holds"),
             };
             if (local_scope) |scope| {
                 requirements = template_view.templates.scopeLiteralRequirements(scope);
@@ -54454,130 +54432,6 @@ const BodyContext = struct {
         const wrapper = view.entry_wrappers.lookupByRoot(argument.site.constantRoot()) orelse
             Common.invariant("a polymorphic constant's root has no entry wrapper");
         std.debug.assert(codeInventories(view).inventoryOf(wrapper.template.template) == null); // a chain with no table ends at a constant with no inventory
-    }
-
-    /// The scope entry of instance root `argument`'s evaluation (design.md
-    /// "Polymorphic Constants"): the chain of edges its literal argument
-    /// takes from the root's edge to the use of the constant, innermost
-    /// last. A use in the constant's body at the constant's own variables
-    /// forwards its instance, and this chain names it, as a use of a scheme
-    /// alias names it. The body's types cannot: a variable of the scheme
-    /// that the instance's type does not reach is fixed only when the
-    /// graph is sealed (roc-lang/roc#13598).
-    fn instanceRootEntry(self: *BodyContext, argument: checked.LiteralArgumentRoot) Allocator.Error!*const ScopeEntry {
-        const arena = self.builder.evidence_arena.allocator();
-        const first = try arena.create(ScopeEntry);
-        first.* = .{ .view = self.view, .edge = argument.edge, .use_frame = .{ .scope = self.evidence.scope } };
-        var entry: *const ScopeEntry = first;
-        var index = argument.callee_requirement;
-        var scheme = self.edgeScheme(self.view, argument.edge);
-        while (true) {
-            if (index >= scheme.requirements.len) Common.invariant("an instance root's chain names a literal requirement its scheme does not have");
-            const requirement = scheme.requirements[index];
-            if (requirement.edge == .literal) {
-                std.debug.assert(requirement.site.kind == .constant_instance); // a constant instance root's chain ends at the constant's own value
-                return entry;
-            }
-            const next = try arena.create(ScopeEntry);
-            next.* = .{ .view = scheme.view, .edge = requirement.edge, .use_frame = .{ .scope = self.evidence.scope, .entered_by = entry } };
-            entry = next;
-            index = requirement.callee_requirement;
-            scheme = self.edgeScheme(scheme.view, requirement.edge);
-        }
-    }
-
-    /// `edge`, entered at use `use_expr` of this body when the use's
-    /// literal edge has arguments: the specialization it requests then
-    /// names a forwarded instance through them, as an instance root's
-    /// evaluation does (`instanceRootEntry`). The specialization's types
-    /// cannot name it where the instance has a variable that the
-    /// procedure's type does not reach (roc-lang/roc#13598).
-    fn enteredAtUse(self: *BodyContext, edge: EdgeEvidence, use_expr: CIR.Expr.Idx) Allocator.Error!EdgeEvidence {
-        if (self.view.templates.literalEdgeArgs(.{ .use = use_expr }).len == 0) return edge;
-        const entry = try self.builder.evidence_arena.allocator().create(ScopeEntry);
-        entry.* = .{ .view = self.view, .edge = .{ .use = use_expr }, .use_frame = .{ .scope = self.evidence.scope, .entered_by = self.evidence.entered_by }, .specialization = true };
-        var entered = edge;
-        entered.entered_by = entry;
-        return entered;
-    }
-
-    const EdgeScheme = struct { view: ModuleView, requirements: []const checked.LiteralRequirement };
-
-    /// The literal requirements of the scheme that literal edge `edge` of
-    /// `view` instantiates, as the edge's literal arguments are ordered.
-    fn edgeScheme(self: *BodyContext, view: ModuleView, edge: checked.LiteralEdge) EdgeScheme {
-        return switch (edge) {
-            .literal => Common.invariant("a literal requirement's own literal is no edge"),
-            .canonical => |template| templateEdgeScheme(view, template),
-            .requirement => |requirement| templateEdgeScheme(view, requirement.template),
-            // The entry wrapper an implicit edge instantiates can be in
-            // another module.
-            .implicit => |index| self.refEdgeScheme(view.templates.literalImplicitEdge(index).template),
-            .node => |node| self.evidenceTargetScheme(view, node),
-            .derivation_call => |call| self.evidenceTargetScheme(view, call.node),
-            .use => |expr| blk: {
-                // The construction of a local function whose scheme it
-                // fixes is an edge at the function expression, which names
-                // no value.
-                const ref_id = view.resolved_refs.lookupIdByExpr(expr) orelse {
-                    const scope = localScopeOfUse(view, expr) orelse Common.invariant("a literal edge's use instantiates no scheme");
-                    break :blk .{ .view = view, .requirements = view.templates.scopeLiteralRequirements(scope) };
-                };
-                break :blk switch (resolvedRecord(view, .{ .source = ref_id }).ref) {
-                    .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |proc| self.procedureEdgeScheme(proc),
-                    .platform_required_proc => |proc| self.procedureEdgeScheme(proc.procedure),
-                    .local_proc => |local| .{
-                        .view = view,
-                        .requirements = view.templates.scopeLiteralRequirements(&view.templates.dispatch_scopes.items()[@backingInt(local.dispatch_scope orelse Common.invariant("a literal edge uses a local procedure with no scheme"))]),
-                    },
-                    .top_level_const, .imported_const => |const_use| self.constEdgeScheme(const_use),
-                    .platform_required_const => |required| self.constEdgeScheme(required.const_use),
-                    // A use of a name a destructuring scheme alias binds
-                    // instantiates the declaration's lookup at the use.
-                    .local_param, .local_value, .local_mutable_version, .pattern_binder => |local| {
-                        const declaration = view.bodies.index().destructuredAliasDecl(local.binder) orelse Common.invariant("a literal edge's use instantiates no scheme");
-                        break :blk switch (view.bodies.statementData(declaration)) {
-                            .decl => |decl| self.edgeScheme(view, .{ .use = decl.expr }),
-                            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => Common.invariant("a destructured alias binder's declaration is not a declaration"),
-                        };
-                    },
-                    .selected_hoisted_const, .platform_required_declaration, .platform_required_checked_error => Common.invariant("a literal edge's use instantiates no scheme"),
-                };
-            },
-        };
-    }
-
-    fn templateEdgeScheme(view: ModuleView, template: @FieldType(checked.LiteralEdge, "canonical")) EdgeScheme {
-        return .{ .view = view, .requirements = view.templates.templateLiteralRequirements(&view.templates.get(template)) };
-    }
-
-    fn refEdgeScheme(self: *BodyContext, template_ref: names.ProcTemplate) EdgeScheme {
-        return templateEdgeScheme(self.builder.moduleForDigest(names.procTemplateModuleDigest(template_ref)), template_ref.template);
-    }
-
-    fn procedureEdgeScheme(self: *BodyContext, proc: checked.ProcedureUseTemplate) EdgeScheme {
-        if (self.builder.callableEvalForProcedureUse(proc)) |callable_eval| {
-            return self.refEdgeScheme(callableBindingOwnerTemplate(callable_eval.view, callable_eval.template));
-        }
-        return self.refEdgeScheme(self.builder.templateRefForProcedureUse(proc));
-    }
-
-    fn constEdgeScheme(self: *BodyContext, const_use: checked.ConstUseTemplate) EdgeScheme {
-        const store_view = self.builder.moduleForId(checked.constModuleId(const_use.const_ref));
-        return switch (store_view.const_templates.get(const_use.const_ref).state) {
-            .eval_template => |eval| self.refEdgeScheme(eval.entry_template),
-            .stored_const, .reserved, .unimplemented => Common.invariant("a literal edge uses a constant with no entry procedure"),
-        };
-    }
-
-    fn evidenceTargetScheme(self: *BodyContext, view: ModuleView, node_id: static_dispatch.EvidenceNodeId) EdgeScheme {
-        const node = view.static_dispatch_plans.evidenceNode(node_id);
-        if (node.instantiation == .alias) Common.invariant("an instance root's chain enters an alias instantiation");
-        return switch (node.target.kind) {
-            .procedure => |procedure| self.refEdgeScheme(procedure.template),
-            .callable_binding => |binding| self.refEdgeScheme(callableBindingOwnerTemplate(self.builder.moduleForDigest(binding.module), binding.template)),
-            .local_proc, .structural => Common.invariant("a literal edge's evidence instantiates no procedure template"),
-        };
     }
 
     /// The stored value of the constant whose compile-time root is
@@ -54684,39 +54538,37 @@ const BodyContext = struct {
     fn restoredEdgeConstantInstance(self: *BodyContext, view: ModuleView, constant: checked.ComptimeRootId, request_node: NodeId, edge: checked.LiteralEdge) Allocator.Error!?DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(constant) orelse return null;
         const own = view.templates.constantInstanceRequirement(&view.templates.get(wrapper.template.template)) orelse return null;
+        const args = self.view.templates.literalEdgeArgs(edge);
+        if (own >= args.len) return null;
         // A forwarded instance is the literal requirement of the scope the
-        // edge is in; where that scope was entered at a use (a scheme
-        // alias's use, or the use that requested a specialization,
-        // `enteredAtUse`), or is an instance root's evaluation
-        // (`instanceRootEntry`), the entering edge names it, outward until
-        // an edge names a root. Any other scope names it by its closed type.
-        var arg_view = self.view;
-        var arg = edgeLiteralArg(self.view, edge, own) orelse return null;
+        // edge is in; where that scope was entered at a use, the use's edge
+        // names it, outward until an edge names a root. A scope a
+        // specialization entered names it by its closed type instead.
+        var arg = args[own];
         var frame = self.evidence;
         const root_id = named: {
             while (true) switch (arg) {
                 .root => |root_id| break :named root_id,
                 .forwarded => |requirement| {
                     const entry = frame.entered_by orelse return null;
-                    if (entry.specialization and try self.graph.typeIsResolved(request_node)) return null;
-                    arg = edgeLiteralArg(entry.view, entry.edge, requirement) orelse
-                        Common.invariant("a scope's use supplies fewer literal arguments than the scope forwards");
-                    arg_view = entry.view;
+                    const entry_args = self.view.templates.literalEdgeArgs(entry.edge);
+                    if (requirement >= entry_args.len) Common.invariant("a scope's use supplies fewer literal arguments than the scope forwards");
+                    arg = entry_args[requirement];
                     frame = entry.use_frame;
                 },
                 .unbound => Common.invariant("a polymorphic constant's use names an unbound instance"),
             };
         };
-        const root = arg_view.compile_time_roots.root(root_id);
+        const root = self.view.compile_time_roots.root(root_id);
         const argument = root.literal_argument orelse Common.invariant("a use's constant instance names a root that is no instance");
         const readable = switch (root.payload) {
             .fn_value, .const_node => true,
-            .pending, .unevaluated => self.builder.comptimeValueReadDeclared(arg_view, root_id),
+            .pending, .unevaluated => self.builder.comptimeValueReadDeclared(self.view, root_id),
             .discarded, .expect, .runtime => false,
         };
         if (!readable) return null;
-        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(arg_view, argument)));
-        return try self.readConstantInstanceRoot(arg_view, root_id, request_node);
+        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(self.view, argument)));
+        return try self.readConstantInstanceRoot(self.view, root_id, request_node);
     }
 
     fn lowerConstEvalTemplateUse(
@@ -54760,7 +54612,7 @@ const BodyContext = struct {
             return self.declaredComptimeValueRead(store_view, body.root, DraftTypeCell.fromGraphNode(request_node), const_use);
         }
         if (try self.restoredConstantInstance(store_view, body.root, request_node, use_edge, .named)) |restored| return restored;
-        return try self.lowerConstBodyAtNode(store_view, eval, const_use, request_node, source_region_override, current_entry_root, evidence, instances, null);
+        return try self.lowerConstBodyAtNode(store_view, eval, const_use, request_node, source_region_override, current_entry_root, evidence, instances);
     }
 
     /// The constant's body lowered at `request_node`, with `evidence` for its
@@ -54777,7 +54629,6 @@ const BodyContext = struct {
         current_entry_root: ?EntryRoot,
         evidence: []const SpecEvidence,
         instances: ?InstanceTableId,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!DraftExprId {
         const body = store_view.checked_const_bodies.get(eval.body);
         const entry_template = store_view.templates.get(eval.entry_template.template);
@@ -54802,7 +54653,6 @@ const BodyContext = struct {
         // own variables, which the use's table closes (D1, Q16).
         if (instances) |table| root_evidence.instances = .of(table);
         body_ctx.evidence = rootEvidenceWithSubstitution(eval.entry_template, schema, root_evidence);
-        body_ctx.evidence.entered_by = entered_by;
         try body_ctx.seedSubstitution(schema, root_evidence.subst);
         body_ctx.source_region_override = source_region_override;
         body_ctx.current_entry_root = current_entry_root orelse .{
@@ -55267,7 +55117,7 @@ const BodyContext = struct {
     }
 
     fn useRefusedAt(self: *BodyContext, use: CIR.Expr.Idx) bool {
-        if (self.view.code_output.edgeTable(useEdge(self.view, use))) |closing| return closing == .refused;
+        if (self.view.code_output.edgeTable(codeUseEdge(self.view, use))) |closing| return closing == .refused;
         const id = self.view.resolved_refs.lookupIdByExpr(use) orelse return false;
         return switch (self.view.resolved_refs.ref(id)) {
             .platform_required_proc => |required| self.builder.requirementUseRefused(required.instances.get()),
@@ -59404,7 +59254,7 @@ const BodyContext = struct {
         return switch (checkedExpr(self.view, expr_id).data) {
             .numeral => |node| self.view.bodies.numeralPlan(node),
             .str_from_quote => |node| self.view.bodies.quotePlan(node),
-            .interpolation => |interpolation| self.view.bodies.dispatchPlan(@backingInt(interpolation.node)),
+            .interpolation => |interpolation| self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)),
             .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("literal conversion did not point at a conversion expression"),
         };
     }
@@ -60238,13 +60088,46 @@ const BodyContext = struct {
         // that dispatch's graph-free classification does not describe the
         // restored value's type cell.
         if (self.restoredHoistedConstEntry(expr_id) != null) return null;
-        const expr = checkedExpr(self.view, expr_id);
-        const plan_id = switch (expr.data) {
-            .dispatch_call => |plan_node| self.view.bodies.dispatchPlan(plan_node),
-            .type_dispatch_call, .method_eq => |plan| plan,
-            // An interpolation's value is its conversion result's `Ok` payload.
-            .numeral, .str_from_quote, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return null,
-        } orelse return null;
+        const plan_node: u32 = switch (expr_id.kind()) {
+            .read => blk: {
+                const source = expr_id.node();
+                if (self.view.resolved_ref_index.rowCoercion(source) != null) return null;
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => {
+                        // `checkedExpr` reads a refused closing use as a runtime error.
+                        if (isRefusedUse(self.view, source)) return null;
+                        break :blk @backingInt(source);
+                    },
+                    .numeral, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .coerced_value => blk: {
+                const source = expr_id.node();
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .value_site => blk: {
+                const source = expr_id.node();
+                switch (self.view.bodies.openingValueSite(source).exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .literal_guard => @backingInt(expr_id.literalPattern()),
+            // A bound capture plan is not keyed by its node (`boundCaptureCall`).
+            .bound_default => return try self.closedDirectGraphFreeResultType(self.view.static_dispatch_plans.plans.items()[
+                @backingInt(self.view.static_dispatch_plans.boundCaptureDefaultPlan(expr_id.boundNode()) orelse
+                    Common.invariant("a Code.Binds site had no default plan"))
+            ]),
+            .bound_encoder => return try self.closedDirectGraphFreeResultType(self.view.static_dispatch_plans.plans.items()[
+                @backingInt(self.view.static_dispatch_plans.boundCaptureEncoderPlan(expr_id.boundNode()) orelse
+                    Common.invariant("a bound capture read had no encoder plan"))
+            ]),
+            .hoisted_root, .hoisted_result, .literal_value, .literal_conversion => return null,
+        };
+        const plan_id = self.view.resolved_ref_index.dispatchPlan(plan_node) orelse return null;
         const plan = self.view.static_dispatch_plans.plans.items()[@backingInt(plan_id)];
         return try self.closedDirectGraphFreeResultType(plan);
     }

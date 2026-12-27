@@ -362,6 +362,7 @@ pub const Digests = struct {
         hashTag(hasher, "code_bindings");
         hasher.update(std.mem.sliceAsBytes(output.bindings.items()));
         hasher.update(std.mem.sliceAsBytes(output.root_bounds.items()));
+        hasher.update(std.mem.sliceAsBytes(output.root_tables.items()));
         hasher.update(std.mem.sliceAsBytes(output.bound_entries.items()));
         hasher.update(std.mem.sliceAsBytes(output.first_slots.items()));
         hasher.update(std.mem.sliceAsBytes(output.slots.items()));

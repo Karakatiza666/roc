@@ -10,6 +10,7 @@ const types = @import("types");
 const collections = @import("collections");
 const dependencies = @import("checking_dependencies.zig");
 const copy_import = @import("copy_import.zig");
+const reify_interface = @import("reify_interface.zig");
 const canonical_type_keys = @import("canonical_type_keys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -129,6 +130,7 @@ pub fn complete(env: *ModuleEnv, scope: *const dependencies.Scope, published: *c
     const dependency = &env.checking_dependency;
     if (env.module_role == .builtin) {
         // Its complete content identity is its checking contract.
+        reify_interface.assertBuiltinHasNoReifyFacts(env);
         dependency.owners.deinit(env.gpa);
         dependency.owners = .{};
         dependency.owners = try scope.copyOwners(env.gpa);
@@ -145,6 +147,7 @@ pub fn complete(env: *ModuleEnv, scope: *const dependencies.Scope, published: *c
         dependencies.hashU32(&hasher, @intFromBool(env.defInvokes(def)));
         dependencies.hashU32(&hasher, @intFromBool(env.callableAllowsStoredConst(def)));
         try dependencies.hashBytes(&hasher, if (env.diagnosticHostedReturn(def)) |origin| env.getIdent(origin) else "");
+        try reify_interface.hashDefinition(&hasher, env, def);
     }
     dependencies.hashU32(&hasher, @intCast(published.defaults.items.len));
     if (published.defaults.items.len != 0) {

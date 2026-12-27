@@ -24665,7 +24665,7 @@ Builtin :: [].{
 		prim : _f -> PrimId
 
 		## The identity of `t`, which must be a nominal type that the call
-		## fixes. The id is a constant the compiler computes, and an `Opaque`
+		## fixes. The id is a constant the compiler computes, and an `Abstract`
 		## [Code.Ty] of `t` carries the same id. In a generic function the
 		## call is computed at each use of the function that fixes `t`.
 		type_id : Proxy(_t) -> TypeId
@@ -24813,9 +24813,18 @@ CodeTy := [
 	## name is always the type meant.
 	##
 	## A type has one description. A nominal is `Recursive` exactly
-	## where the nearest enclosing `Named` of its name is the same type,
-	## so two equal types are equal `Ty` values, wherever a cycle
-	## through two nominals is entered.
+	## where the nearest enclosing `Named` of its name is the same type.
+	## So two descriptions of one type that each start at that type are
+	## equal `Ty` values: `Code.ty_of`, and the type of a node, a
+	## parameter or a result. A part of a description is not always the
+	## description of its type from its own root, because a `Recursive`
+	## in it can refer to a `Named` around it. With `L(row) := row` and
+	## `P := { s : List(L(P)) }`, `L(P)` from its own root is
+	## `Named("L", [Named("P", [], { s : List(Recursive("L")) })], ..)`,
+	## but inside the description of `P` it is
+	## `Named("L", [Recursive("P")], Recursive("P"))`. To compare a part
+	## with a type from another place, resolve each `Recursive` against
+	## the `Named` nodes around it.
 	Recursive(Str),
 
 	## A tag union, each variant by name with the types of its payloads.
@@ -24840,7 +24849,7 @@ CodeTy := [
 	## [Code.type_id] gives the same id for the type itself. A
 	## translator that owns the type recognises it; every other
 	## translator rejects it by name.
-	Opaque(Str, Code.TypeId, List(Code.Ty)),
+	Abstract(Str, Code.TypeId, List(Code.Ty)),
 ].{
 	is_eq : _
 	to_hash : _
@@ -24865,7 +24874,7 @@ CodeTy := [
 		Fn(params, result) => params.append(result)
 		Named(_, args, backing) => args.append(backing)
 		TagUnion(variants) => variants.join_map(|variant| variant.payloads)
-		Opaque(_, _, args) => args
+		Abstract(_, _, args) => args
 		I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64 | I128 | U128 => []
 		F32 | F64 | Dec | Bool | Str | Recursive(_) => []
 	}
@@ -24897,7 +24906,7 @@ CodeTy := [
 		F64 => Ok({ bits: 64, kind: Frac, signed: Bool.True })
 		Dec => Ok({ bits: 128, kind: Fixed, signed: Bool.True })
 		Bool | Str | ListOf(_) | Record(_) | Tuple(_) => Err(NotNumeric)
-		Fn(_, _) | Named(_, _, _) | Recursive(_) | TagUnion(_) | Opaque(_, _, _) => Err(NotNumeric)
+		Fn(_, _) | Named(_, _, _) | Recursive(_) | TagUnion(_) | Abstract(_, _, _) => Err(NotNumeric)
 	}
 
 	## This type, spelled the way Roc spells it, so a translator that
@@ -24906,7 +24915,7 @@ CodeTy := [
 	## A `Named` is its nominal's name as the compiler holds it, with
 	## the module in front (`Builtin.Try`, `Math.Vec2`), so a nominal is
 	## never printed as the shape it was declared over. A `Named` and an
-	## `Opaque` carry their type arguments, so they are spelled with
+	## `Abstract` carry their type arguments, so they are spelled with
 	## them: a `Try` of an `I64` and a `Str` is `Builtin.Try(I64, Str)`.
 	## A `Recursive` is the name it refers back to.
 	name : Code.Ty -> Str
@@ -24957,7 +24966,7 @@ CodeTy := [
 			)
 			"[${Str.join_with(rendered, ", ")}]"
 		}
-		Opaque(nominal, _, args) => {
+		Abstract(nominal, _, args) => {
 			if args.is_empty() {
 				nominal
 			} else {
@@ -25460,7 +25469,7 @@ CodeTarget := [
 }
 
 ## The identity of a nominal type, without its type arguments.
-## [Code.type_id] gives the id of a type, and an `Opaque` [Code.Ty]
+## [Code.type_id] gives the id of a type, and an `Abstract` [Code.Ty]
 ## carries the id of its type.
 CodeTypeId :: { bits : U128 }.{
 	is_eq : Code.TypeId, Code.TypeId -> Bool
@@ -25703,7 +25712,7 @@ code_record_fields = |ty| match ty {
 	Record(fields) => fields.map(|field| { name: field.name, ty: field.ty })
 	Named(_, _, backing) => code_record_fields(backing)
 	I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64 | I128 | U128 => []
-	F32 | F64 | Dec | Bool | Str | ListOf(_) | Tuple(_) | Fn(_, _) | Recursive(_) | TagUnion(_) | Opaque(_, _, _) => []
+	F32 | F64 | Dec | Bool | Str | ListOf(_) | Tuple(_) | Fn(_, _) | Recursive(_) | TagUnion(_) | Abstract(_, _, _) => []
 }
 
 # One read of `val` by `user`, or by a region's end when `user` is null.

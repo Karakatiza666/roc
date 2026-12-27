@@ -120,7 +120,7 @@ EndOfFile,
 									(e-lambda
 										(args
 											(p-assign (ident "x")))
-										(e-dispatch-call (method "plus") (constraint-fn-var 241)
+										(e-dispatch-call (method "plus") (constraint-fn-var 395)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "x"))))
@@ -131,19 +131,19 @@ EndOfFile,
 							(e-lambda
 								(args
 									(p-assign (ident "x")))
-								(e-dispatch-call (method "times") (constraint-fn-var 242)
+								(e-dispatch-call (method "times") (constraint-fn-var 396)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "x"))))
 									(args
 										(e-num (value "2"))))))))
-				(e-call (constraint-fn-var 243)
+				(e-call (constraint-fn-var 397)
 					(e-lookup-local
 						(p-assign (ident "f")))
 					(e-num (value "10"))))))
 	(d-let
 		(p-assign (ident "result"))
-		(e-call (constraint-fn-var 258)
+		(e-call (constraint-fn-var 412)
 			(e-lookup-local
 				(p-assign (ident "func")))
 			(e-num (value "1")))))

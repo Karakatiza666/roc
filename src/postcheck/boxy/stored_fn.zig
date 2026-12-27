@@ -2583,6 +2583,9 @@ pub fn recordExportedLinkTemplates(program: *Program) Allocator.Error!void {
         const record = program.workers.items[index];
         if (record.imported or !record.lowered or !Program.exportableKind(record.key)) continue;
         if (std.debug.runtime_safety and !program.result.store.getProcSpecImmediate(record.proc).exported) invariant("an exportable worker the unit lowered is not exported");
+        // An importer calls a description thunk through its table's entries
+        // (`instanceEntryWord`), so no link's encoding names one.
+        if (record.key == .code_description) continue;
         encoder.bytes.clearRetainingCapacity();
         try encoder.worker(@fromBackingInt(@intCast(index)));
     }

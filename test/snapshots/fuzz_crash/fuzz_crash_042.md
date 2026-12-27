@@ -77,7 +77,7 @@ g : r -> R.a.E
 (can-ir
 	(d-let
 		(p-assign (ident "g"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "r"))

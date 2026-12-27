@@ -3297,11 +3297,40 @@ const Unifier = struct {
 
         // Open the declaration: instantiate its backing template with this
         // application's actual args.
-        const opened_backing = switch (try self.openNominalBacking(vars, nominal_type)) {
+        var opened_backing = switch (try self.openNominalBacking(vars, nominal_type)) {
             .opened => |v| v,
             .no_decl => return error.TypeMismatch,
         };
-        const nominal_backing_resolved = self.types_store.resolveVar(opened_backing);
+
+        // Fork difference (upstream RFC roc-lang/roc#14884): a use's open row
+        // reads through a chain of nominal backings to the first record. A
+        // construction's uncommitted row lifts one level only (design.md
+        // "Uncommitted Record Tails"). The value keeps the outer nominal type.
+        var chain_last: ?NominalType = null;
+        var chain_guard = types_mod.debug.IterationGuard.init("unifyRecordWithNominal chain");
+        while (true) {
+            chain_guard.tick();
+            const backing_content = self.types_store.resolveThroughAliases(opened_backing).desc.content;
+            if (backing_content != .structure or backing_content.structure != .nominal_type) break;
+            const inner = backing_content.structure.nominal_type;
+            if (self.rowEndsUncommitted(anon_record_ext)) return error.TypeMismatch;
+            const holder = chain_last orelse nominal_type;
+            if (!inner.canLiftInner(self.self_module_identity)) {
+                self.refuseNominalChain(nominal_type, holder, .{ .nominal = inner.ident.ident_idx });
+                return error.TypeMismatch;
+            }
+            opened_backing = switch (try self.openNominalBacking(vars, inner)) {
+                .opened => |v| v,
+                .no_decl => {
+                    self.refuseNominalChain(nominal_type, holder, .{ .nominal = inner.ident.ident_idx });
+                    return error.TypeMismatch;
+                },
+            };
+            chain_last = inner;
+        }
+        // An alias is transparent: a backing that is an alias of a record
+        // (`Wrap(Site)` with `Site : { name : Str }`) is that record.
+        const nominal_backing_resolved = self.types_store.resolveThroughAliases(opened_backing);
 
         // Check if the nominal's backing type is a record (including empty)
         const nominal_backing_content = nominal_backing_resolved.desc.content;
@@ -3310,6 +3339,7 @@ const Unifier = struct {
             return;
         }
         if (nominal_backing_content != .structure) {
+            if (chain_last) |last| self.refuseNominalChain(nominal_type, last, .type_variable);
             return error.TypeMismatch;
         }
 
@@ -3336,6 +3366,7 @@ const Unifier = struct {
         if (nominal_backing_flat != .record) {
             // Nominal's backing is not a record (could be tag union, tuple, etc.)
             // Cannot unify anonymous record with non-record nominal
+            if (chain_last) |last| self.refuseNominalChain(nominal_type, last, .not_record);
             return error.TypeMismatch;
         }
 
@@ -3687,6 +3718,38 @@ const Unifier = struct {
                 .rigid, .field_presence, .err => return null,
             }
         }
+    }
+
+    /// Whether a record row ends, through record segments and aliases, in an
+    /// uncommitted record tail: the row of a construction or of a use of a
+    /// binding that quantified one (design.md "Uncommitted Record Tails").
+    fn rowEndsUncommitted(self: *Self, ext: Var) bool {
+        var current = ext;
+        var guard = types_mod.debug.IterationGuard.init("rowEndsUncommitted");
+        while (true) {
+            guard.tick();
+            const resolved = self.types_store.resolveVar(current);
+            switch (resolved.desc.content) {
+                .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
+                .structure => |flat_type| switch (flat_type) {
+                    .record => |record| current = record.ext,
+                    .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union, .empty_tag_union => return false,
+                },
+                .flex => return resolved.desc.flags.uncommitted_record_tail or resolved.desc.flags.uncommitted_copy,
+                .rigid, .field_presence, .err => return false,
+            }
+        }
+    }
+
+    /// Record where a chain of nominal backings that a use's open row read
+    /// through stopped before it got to a record (fork difference, upstream
+    /// RFC roc-lang/roc#14884).
+    fn refuseNominalChain(self: *Self, outer: NominalType, last: NominalType, end: problem_mod.RecordTailRefusal.NominalChainEnd.End) void {
+        self.refuseRecordTail(.{ .nominal_chain_end = .{
+            .outer = outer.ident.ident_idx,
+            .last = last.ident.ident_idx,
+            .end = end,
+        } });
     }
 
     /// Whether a field is optional or defaulted: one a construction may omit.
@@ -5988,7 +6051,8 @@ pub const DeferredConstraintCheck = struct {
         plain_decision: PlainWait,
     } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
-    /// built the plain record or tag union it calls a method on.
+    /// built the plain record or tag union it calls a method on, or of the
+    /// definition whose annotation names the row variable its value ends in.
     waiting_on_plain_decision: bool = false,
     /// The checker relation that queued this obligation; the problems its
     /// resolution records belong to that relation (`problem.RelationOwner`).

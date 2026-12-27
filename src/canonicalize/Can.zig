@@ -32,6 +32,8 @@ const Token = tokenize.Token;
 const DataSpan = base.DataSpan;
 const StringLiteral = base.StringLiteral;
 const ModuleEnv = @import("ModuleEnv.zig");
+const BuiltinLowLevel = @import("BuiltinLowLevel.zig");
+const NodeStore = @import("NodeStore.zig");
 const Node = @import("Node.zig");
 
 /// The canonical dependency identity used to create an `Import.Idx` for an
@@ -271,6 +273,9 @@ expect_scope_floor: u32 = 0,
 expect_capture: ?*ExpectCapture = null,
 /// Numbers the temporaries a diagrammed `expect` binds.
 expect_capture_tmp_counter: u32 = 0,
+/// The Builtin module, for a module that is not the Builtin module itself.
+/// Canonicalization reads its producer table to find Code identity calls.
+builtin_module_env: ?*const ModuleEnv = null,
 scopes: std.ArrayList(Scope) = .empty,
 /// Identifier bindings of every open scope, each scope's listed from its
 /// `Scope.ident_head`.
@@ -527,6 +532,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .expect_scope_floor = .lexical,
     .expect_capture = .lexical,
     .expect_capture_tmp_counter = .keyed,
+    .builtin_module_env = .input,
     .scopes = .lexical,
     .ident_bindings = .lexical,
     .alias_bindings = .lexical,
@@ -1149,6 +1155,7 @@ fn initInternal(
 
     if (maybe_context) |context| {
         if (env.module_role != .builtin) {
+            result.builtin_module_env = context.builtin_types.builtin_module_env;
             try result.populateBuiltinAutoImportedTypes(
                 env,
                 context.builtin_types.builtin_module_env,
@@ -4602,7 +4609,7 @@ fn expectCaptureCalleeAnchor(self: *Self, callee: AST.Expr.Idx) Region {
     switch (ast_callee) {
         .ident => |ident| return self.expectCaptureNameAnchor(ident.token),
         .tag => |tag| return self.expectCaptureNameAnchor(tag.token),
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
             const region = self.parse_ir.tokenizedRegionToRegion(ast_callee.to_tokenized_region());
             return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
         },
@@ -4660,7 +4667,7 @@ fn enterExpectCapturePosition(
                     }
                     break :value null;
                 },
-                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .var_update_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .var_update_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
             }
         }
         break :value try self.planExpectValueCapture(capture, expr, source_region);
@@ -4748,7 +4755,7 @@ fn planExpectValueCapture(
                     for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
                     return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
                 },
-                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
             }
         },
         .bin_op => |bin_op| {
@@ -4817,6 +4824,7 @@ fn planExpectValueCapture(
         .block,
         .for_expr,
         .incomplete_access,
+        .unclosed,
         .malformed,
         => return null,
     }
@@ -4962,7 +4970,7 @@ fn addStrInspectCall(self: *Self, operand: Expr.Idx, region: Region) std.mem.All
         const qualified = try self.insertQualifiedIdent("Builtin.Str", "inspect");
         const pattern = (try self.lookupOrCreateAssocValuePattern(owner_path, inspect_ident, qualified, region)) orelse
             base.invariant("compiler invariant violated: Builtin.roc has no Builtin.Str.inspect value", .{});
-        break :blk try self.canonicalizedAssociatedLookup(owner_path, inspect_ident, pattern, region);
+        break :blk try self.canonicalizedAssociatedLookup(owner_path, inspect_ident, pattern, region, null);
     };
     const args_start = self.env.store.scratchExprTop();
     try self.env.store.addScratchExpr(operand);
@@ -9413,6 +9421,69 @@ fn canonicalizedExternalLookup(
     return CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false };
 }
 
+/// The kind of Code identity call that a call of `callee` with one argument
+/// makes: `callee` is the lookup of `Code.prim`, `Code.type_id` or
+/// `Code.ty_of` through the compiler builtin import (design.md "Code
+/// Reification"). Null for any other callee.
+fn codeIdentityOfCallee(self: *const Self, callee: Expr.Idx) ?NodeStore.CodeIdentityUse.Kind {
+    const builtin_env = self.builtin_module_env orelse return null;
+    const expr = self.env.store.getExpr(callee);
+    if (expr != .e_lookup_external) return null;
+    const ext = expr.e_lookup_external;
+    if (!self.importIsCompilerBuiltin(ext.module_idx)) return null;
+    const intrinsic = BuiltinLowLevel.codeIdentityOfDef(builtin_env, ext.target_node_idx) orelse return null;
+    return switch (intrinsic) {
+        .code_prim => .prim,
+        .code_type_id => .type_id,
+        .code_ty_of => .ty_of,
+        .str_inspect, .structural_eq, .parse_tag_union, .field_names_rename_fields, .field_names_shortest_name, .field_names_longest_name, .field_names_iter, .field_names_for_size, .field_name => unreachable, // codeIdentityOfDef gives only the three identity intrinsics
+    };
+}
+
+/// The argument of a Code identity call never runs, so a diagrammed `expect`
+/// does not capture it (design.md "Expect Failure Diagrams"). When the call
+/// of `callee` is one, withdraw the capture position of its argument before
+/// canonicalization reaches it. A position is consumed only when its node is
+/// canonicalized, so nothing inside the argument is planned either.
+fn withdrawIdentityArgPosition(self: *Self, callee: Expr.Idx, arg_count: usize, first_arg: AST.Expr.Idx) void {
+    const capture = self.expect_capture orelse return;
+    if (arg_count != 1 or self.codeIdentityOfCallee(callee) == null) return;
+    _ = capture.positions.remove(first_arg);
+}
+
+/// Record `call` in `NodeStore.code_identity_calls` when it is a Code
+/// identity call. Capture planning and checking read this one record.
+fn recordCodeIdentityCall(self: *Self, call: Expr.Idx, callee: Expr.Idx, args: Expr.Span) std.mem.Allocator.Error!void {
+    const arg_slice = self.env.store.sliceExpr(args);
+    if (arg_slice.len != 1) return;
+    const kind = self.codeIdentityOfCallee(callee) orelse return;
+    const arg = arg_slice[0];
+    // Only a name canonicalizes to the callee of an identity call, and every
+    // path makes such a callee before the argument, so the argument's
+    // position was withdrawn before it was reached.
+    if (std.debug.runtime_safety) {
+        if (self.expect_capture) |capture| {
+            for (capture.records.items) |record| {
+                std.debug.assert(!(record.kind == @backingInt(ModuleEnv.ExpectCapture.Kind.value) and record.node_idx == @backingInt(arg)));
+            }
+        }
+    }
+    try self.env.store.recordCodeIdentityCall(ModuleEnv.nodeIdxFrom(call), ModuleEnv.nodeIdxFrom(arg), kind);
+}
+
+/// `expr` without the parentheses around it. Parentheses around one item
+/// are not an expression of their own.
+fn unwrapParens(self: *const Self, expr: AST.Expr.Idx) AST.Expr.Idx {
+    var current = expr;
+    while (true) {
+        const node = self.parse_ir.store.getExpr(current);
+        if (node != .tuple) return current;
+        const items = self.parse_ir.store.exprSlice(node.tuple.items);
+        if (items.len != 1) return current;
+        current = items[0];
+    }
+}
+
 fn canonicalizedLocalAssociatedLookup(
     self: *Self,
     type_node_idx: u32,
@@ -11715,7 +11786,7 @@ fn varUpdateCallSyntax(self: *const Self, expr_idx: AST.Expr.Idx) ?VarUpdateCall
                 .try_ = .suffix,
                 .region = self.parse_ir.tokenizedRegionToRegion(question.region),
             },
-            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
         },
         .bin_op => |bin_op| if (self.parse_ir.tokens.tokens.items(.tag)[bin_op.operator] != .OpQuestion)
             null
@@ -11725,9 +11796,9 @@ fn varUpdateCallSyntax(self: *const Self, expr_idx: AST.Expr.Idx) ?VarUpdateCall
                 .try_ = .{ .handler = bin_op },
                 .region = self.parse_ir.tokenizedRegionToRegion(bin_op.region),
             },
-            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
         },
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
     };
 }
 
@@ -11775,7 +11846,7 @@ fn resolveVarUpdateTarget(self: *Self, target: AST.Expr.Idx) std.mem.Allocator.E
             };
         },
         .field_access => return .{ .not_var = Diagnostic{ .var_update_call_target_field = .{ .region = region } } },
-        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } },
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } },
     }
 }
 
@@ -13645,11 +13716,25 @@ fn runExprKernel(
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
                 },
                 .incomplete_access => |e| {
-                    try stacks.push(.finish_incomplete_access, frame_allocator, .{
+                    try stacks.push(.finish_syntax_error, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
                         .free_vars_start = self.scratch_free_vars.top(),
+                        .operand_count = 1,
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
+                },
+                .unclosed => |e| {
+                    const items = self.parse_ir.store.exprSlice(e.items);
+                    try stacks.push(.finish_syntax_error, frame_allocator, .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                        .free_vars_start = self.scratch_free_vars.top(),
+                        .operand_count = items.len,
+                    });
+                    var i = items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        try stacks.push(.parse, frame_allocator, .{ .idx = items[i], .target = .scratch });
+                    }
                 },
                 .dbg => |e| {
                     try stacks.push(.finish_dbg, frame_allocator, .{
@@ -13828,13 +13913,64 @@ fn runExprKernel(
                             }
                             try stacks.push(.parse, frame_allocator, .{ .idx = e.left, .target = .scratch });
                         } else if (ast_fn == .ident) {
-                            try stacks.push(.arrow_ident_callee, frame_allocator, .{
+                            // The callee is canonicalized first, as in a
+                            // plain call: it selects a call or a method call,
+                            // and it decides whether the piped value is the
+                            // argument of a Code identity call.
+                            switch (try self.resolveIdentExpr(ast_fn.ident)) {
+                                .tag_member => |access| {
+                                    // A method call's receiver precedes its piped argument.
+                                    try child_slots.append(frame_allocator, .{ .expr = access.receiver });
+                                    try stacks.push(.finish_method_call, frame_allocator, .{
+                                        .region = region,
+                                        .free_vars_start = free_vars_start,
+                                        .method_name = access.member,
+                                        .method_name_region = access.member_region,
+                                        .arg_count = additional_args.len + 1,
+                                    });
+                                },
+                                .expr => |callee| {
+                                    try stacks.push(.finish_apply, frame_allocator, .{
+                                        .region = region,
+                                        .free_vars_start = free_vars_start,
+                                        .arg_count = additional_args.len + 1,
+                                    });
+                                    try child_slots.append(frame_allocator, .{ .expr = callee });
+                                    self.withdrawIdentityArgPosition(callee.idx, additional_args.len + 1, e.left);
+                                },
+                                .deferred_tag_member => |deferred| {
+                                    try stacks.push(.finish_apply, frame_allocator, .{
+                                        .region = region,
+                                        .free_vars_start = free_vars_start,
+                                        .arg_count = additional_args.len + 1,
+                                        .tag_member_ref = deferred.ref,
+                                    });
+                                    try child_slots.append(frame_allocator, .{ .expr = deferred.expr });
+                                    self.withdrawIdentityArgPosition(deferred.expr.idx, additional_args.len + 1, e.left);
+                                },
+                            }
+                            var i = additional_args.len;
+                            while (i > 0) {
+                                i -= 1;
+                                try stacks.push(.parse, frame_allocator, .{ .idx = additional_args[i], .target = .scratch });
+                            }
+                            try stacks.push(.parse, frame_allocator, .{ .idx = e.left, .target = .scratch });
+                        } else if (self.parse_ir.store.getExpr(self.unwrapParens(apply.@"fn")) == .ident) {
+                            // A parenthesized name: the callee first, as in
+                            // a plain call.
+                            try stacks.push(.finish_apply, frame_allocator, .{
                                 .region = region,
                                 .free_vars_start = free_vars_start,
-                                .callee = ast_fn.ident,
-                                .args = apply.args,
+                                .arg_count = additional_args.len + 1,
                             });
+                            var i = additional_args.len;
+                            while (i > 0) {
+                                i -= 1;
+                                try stacks.push(.parse, frame_allocator, .{ .idx = additional_args[i], .target = .scratch });
+                            }
                             try stacks.push(.parse, frame_allocator, .{ .idx = e.left, .target = .scratch });
+                            try stacks.push(.apply_callee_done, frame_allocator, .{ .arg_count = additional_args.len + 1, .first_arg = e.left });
+                            try stacks.push(.parse, frame_allocator, .{ .idx = apply.@"fn", .target = .scratch });
                         } else {
                             try stacks.push(.finish_arrow_apply, frame_allocator, .{
                                 .region = region,
@@ -13856,6 +13992,19 @@ fn runExprKernel(
                             .tag = right_expr.tag,
                         });
                         try stacks.push(.parse, frame_allocator, .{ .idx = e.left, .target = .scratch });
+                    } else if (self.parse_ir.store.getExpr(self.unwrapParens(e.right)) == .ident) {
+                        // A name, with or without parentheses: the callee
+                        // first, as in a plain call, so it decides whether
+                        // the piped value is the argument of a Code identity
+                        // call before that value is reached.
+                        try stacks.push(.finish_apply, frame_allocator, .{
+                            .region = region,
+                            .free_vars_start = free_vars_start,
+                            .arg_count = 1,
+                        });
+                        try stacks.push(.parse, frame_allocator, .{ .idx = e.left, .target = .scratch });
+                        try stacks.push(.apply_callee_done, frame_allocator, .{ .arg_count = 1, .first_arg = e.left });
+                        try stacks.push(.parse, frame_allocator, .{ .idx = e.right, .target = .scratch });
                     } else {
                         try stacks.push(.finish_arrow_call, frame_allocator, .{
                             .region = region,
@@ -13945,6 +14094,7 @@ fn runExprKernel(
                                     .arg_count = args_slice.len,
                                 });
                                 try child_slots.append(frame_allocator, .{ .expr = callee });
+                                if (args_slice.len != 0) self.withdrawIdentityArgPosition(callee.idx, args_slice.len, args_slice[0]);
                             },
                             .deferred_tag_member => |deferred| {
                                 try stacks.push(.finish_apply, frame_allocator, .{
@@ -13954,6 +14104,7 @@ fn runExprKernel(
                                     .tag_member_ref = deferred.ref,
                                 });
                                 try child_slots.append(frame_allocator, .{ .expr = deferred.expr });
+                                if (args_slice.len != 0) self.withdrawIdentityArgPosition(deferred.expr.idx, args_slice.len, args_slice[0]);
                             },
                         }
                         var i = args_slice.len;
@@ -13973,6 +14124,9 @@ fn runExprKernel(
                     while (i > 0) {
                         i -= 1;
                         try stacks.push(.parse, frame_allocator, .{ .idx = args_slice[i], .target = .scratch });
+                    }
+                    if (args_slice.len != 0) {
+                        try stacks.push(.apply_callee_done, frame_allocator, .{ .arg_count = args_slice.len, .first_arg = args_slice[0] });
                     }
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.@"fn", .target = .scratch });
                 },
@@ -15210,20 +15364,26 @@ fn runExprKernel(
 
             continue :expr_kernel_loop .dispatch;
         },
-        .finish_incomplete_access => {
-            const state = stacks.take(.finish_incomplete_access);
-            const result_start = child_slots.items.len - 1;
-            const can_receiver = child_slots.items[result_start].expr;
+        .finish_syntax_error => {
+            const state = stacks.take(.finish_syntax_error);
+            const result_start = child_slots.items.len - state.operand_count;
+            const child_slice = child_slots.items[result_start..];
 
-            // The parser already reported the access. Its receiver is a
-            // complete expression, evaluated before the access crashes.
+            // The parser already reported the error. The operands it kept are
+            // complete expressions, evaluated before the error crashes.
+            const scratch_top = self.env.store.scratchExprTop();
+            for (child_slice) |operand| {
+                try self.env.store.addScratchExpr(operand.expr.idx);
+            }
+            const operands = try self.env.store.exprSpanFrom(scratch_top);
             const expr_idx = try self.env.pushRuntimeErrorExprAfter(Diagnostic{ .expr_syntax_error = .{
                 .region = state.region,
-            } }, &.{can_receiver.idx});
+            } }, operands);
 
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
+            const diverges = anyChildDiverges(child_slice);
             child_slots.shrinkRetainingCapacity(result_start);
-            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_receiver.diverges });
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = diverges });
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -15435,48 +15595,13 @@ fn runExprKernel(
 
             continue :expr_kernel_loop .dispatch;
         },
-        .arrow_ident_callee => {
-            // The piped argument is canonicalized; the callee comes next, as
-            // it would as a child, and selects a call or a method call.
-            const state = stacks.take(.arrow_ident_callee);
-            const additional_args = self.parse_ir.store.exprSlice(state.args);
-            switch (try self.resolveIdentExpr(state.callee)) {
-                .tag_member => |access| {
-                    // A method call's receiver precedes its piped argument.
-                    const piped = child_slots.pop() orelse unreachable; // arrow_ident_callee runs after the piped argument pushed above it stored its result slot
-                    try child_slots.append(frame_allocator, .{ .expr = access.receiver });
-                    try child_slots.append(frame_allocator, piped);
-                    try stacks.push(.finish_method_call, frame_allocator, .{
-                        .region = state.region,
-                        .free_vars_start = state.free_vars_start,
-                        .method_name = access.member,
-                        .method_name_region = access.member_region,
-                        .arg_count = additional_args.len + 1,
-                    });
-                },
-                .expr => |callee| {
-                    try stacks.push(.finish_arrow_apply, frame_allocator, .{
-                        .region = state.region,
-                        .free_vars_start = state.free_vars_start,
-                        .arg_count = additional_args.len,
-                    });
-                    try child_slots.append(frame_allocator, .{ .expr = callee });
-                },
-                .deferred_tag_member => |deferred| {
-                    try stacks.push(.finish_arrow_apply, frame_allocator, .{
-                        .region = state.region,
-                        .free_vars_start = state.free_vars_start,
-                        .arg_count = additional_args.len,
-                        .tag_member_ref = deferred.ref,
-                    });
-                    try child_slots.append(frame_allocator, .{ .expr = deferred.expr });
-                },
-            }
-            var i = additional_args.len;
-            while (i > 0) {
-                i -= 1;
-                try stacks.push(.parse, frame_allocator, .{ .idx = additional_args[i], .target = .scratch });
-            }
+        .apply_callee_done => {
+            // The callee of a call is canonicalized and its arguments are
+            // next: withdraw the argument's capture position when the call is
+            // a Code identity call.
+            const state = stacks.take(.apply_callee_done);
+            const callee = child_slots.items[child_slots.items.len - 1].expr;
+            self.withdrawIdentityArgPosition(callee.idx, state.arg_count, state.first_arg);
             continue :expr_kernel_loop .dispatch;
         },
         .finish_arrow_apply => {
@@ -15502,6 +15627,7 @@ fn runExprKernel(
                     .called_via = CalledVia.apply,
                 },
             }, state.region);
+            try self.recordCodeIdentityCall(expr_idx, can_fn_expr.idx, args_span);
             if (state.tag_member_ref) |ref| self.setDeferredTagMemberAccessNode(ref, expr_idx);
 
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
@@ -15565,6 +15691,7 @@ fn runExprKernel(
                     .called_via = CalledVia.apply,
                 },
             }, state.region);
+            try self.recordCodeIdentityCall(expr_idx, can_fn_expr.idx, args_span);
 
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
             const diverges = anyChildDiverges(child_slots.items[result_start..]);
@@ -15665,6 +15792,7 @@ fn runExprKernel(
                     .called_via = CalledVia.apply,
                 },
             }, state.region);
+            try self.recordCodeIdentityCall(expr_idx, can_fn_expr.idx, args_span);
             if (state.tag_member_ref) |ref| self.setDeferredTagMemberAccessNode(ref, expr_idx);
 
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
@@ -18440,13 +18568,13 @@ const ExprKernelLabel = enum {
     finish_crash,
     finish_return,
     finish_tuple_access,
-    finish_incomplete_access,
+    finish_syntax_error,
     finish_unary,
     finish_suffix_single_question,
     finish_bin_op,
     finish_single_question_binop,
     finish_method_call,
-    arrow_ident_callee,
+    apply_callee_done,
     finish_arrow_apply,
     finish_arrow_tag_apply,
     finish_arrow_call,
@@ -18741,9 +18869,11 @@ const ExprFinishUnaryWork = struct {
     operator: Token.Idx,
 };
 
-const ExprFinishIncompleteAccessWork = struct {
+/// A syntax error that keeps the complete expressions inside it.
+const ExprFinishSyntaxErrorWork = struct {
     region: Region,
     free_vars_start: u32,
+    operand_count: usize,
 };
 
 const ExprFinishSuffixSingleQuestionWork = struct {
@@ -18780,11 +18910,10 @@ const ExprFinishArrowApplyWork = struct {
     tag_member_ref: ?ModuleEnv.DeferredImportRef.Idx = null,
 };
 
-const ExprArrowIdentCalleeWork = struct {
-    region: Region,
-    free_vars_start: u32,
-    callee: @TypeOf(@as(AST.Expr, undefined).ident),
-    args: AST.Expr.Span,
+const ExprApplyCalleeDoneWork = struct {
+    arg_count: usize,
+    /// The first argument as written: the piped value in a `|>` step.
+    first_arg: AST.Expr.Idx,
 };
 
 const ExprFinishArrowTagApplyWork = struct {
@@ -19004,13 +19133,13 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_crash => ExprFinishCrashWork,
         .finish_return => ExprFinishReturnWork,
         .finish_tuple_access => ExprFinishTupleAccessWork,
-        .finish_incomplete_access => ExprFinishIncompleteAccessWork,
+        .finish_syntax_error => ExprFinishSyntaxErrorWork,
         .finish_unary => ExprFinishUnaryWork,
         .finish_suffix_single_question => ExprFinishSuffixSingleQuestionWork,
         .finish_bin_op => ExprFinishBinOpWork,
         .finish_single_question_binop => ExprFinishSingleQuestionBinopWork,
         .finish_method_call => ExprFinishMethodCallWork,
-        .arrow_ident_callee => ExprArrowIdentCalleeWork,
+        .apply_callee_done => ExprApplyCalleeDoneWork,
         .finish_arrow_apply => ExprFinishArrowApplyWork,
         .finish_arrow_tag_apply => ExprFinishArrowTagApplyWork,
         .finish_arrow_call => ExprFinishArrowCallWork,
@@ -19101,13 +19230,13 @@ const ExprKernelWork = struct {
                 .finish_crash,
                 .finish_return,
                 .finish_tuple_access,
-                .finish_incomplete_access,
+                .finish_syntax_error,
                 .finish_unary,
                 .finish_suffix_single_question,
                 .finish_bin_op,
                 .finish_single_question_binop,
                 .finish_method_call,
-                .arrow_ident_callee,
+                .apply_callee_done,
                 .finish_arrow_apply,
                 .finish_arrow_tag_apply,
                 .finish_arrow_call,

@@ -1165,7 +1165,7 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
             const resolved: Resolved = switch (call.resolution) {
                 .pending => invariant("a generated codec contract retained an unlinked call"),
                 .checked_error => .{ .checked_error = try convertIn(program, env, call.callable_ty) },
-                .callable => |node| .{ .callable = .{ .derivation = id, .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty, .env = env } },
+                .callable => |node| .{ .callable = .{ .derivation = entry_task.id, .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty, .env = env } },
                 .forwarded => |ref| .{ .forwarded = .{
                     .local = @intCast(std.mem.findScalar(u32, forwarded_refs, ref) orelse invariant("a forwarded generated codec call is outside its family's forwarded calls")),
                     .fn_ty = try convertIn(program, env, call.callable_ty),

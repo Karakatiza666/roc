@@ -1020,7 +1020,7 @@ pub const NominalOverride = union(enum) {
 
 /// A descriptor method's table at an owner type in one module's code output
 /// (Q17, `Program.implicitTable`).
-pub const ImplicitKey = struct { module: ModuleIndex, method: DescriptorMethod, owner: TypeId };
+pub const ImplicitKey = struct { method: DescriptorMethod, owner: TypeId };
 
 /// `is_eq`, `to_hash` or `to_inspect`: a method the compiler calls by the
 /// type of a value (Q17).
@@ -1160,10 +1160,8 @@ pub const Program = struct {
     static_descs: StaticDescs,
     workers: std.ArrayList(Worker) = .empty,
     worker_ids: std.AutoHashMapUnmanaged(WorkerKey, WorkerId) = .empty,
-    /// The restore thunk of each identity (`rootRestoreWorker`). Different
-    /// roots can store the same value at the same type, also the roots of
-    /// one constant in two modules: their thunks have one identity, so they
-    /// are one procedure.
+    /// Different roots can store the same value at the same type. In a
+    /// module unit those restores name one procedure, not one per root.
     restores_by_identity: std.AutoHashMapUnmanaged(LIR.ProcIdentity, WorkerId) = .empty,
     worklist: std.ArrayList(WorkerId) = .empty,
     /// The step slots loops hand to slot variants, whose capacities are
@@ -1247,11 +1245,12 @@ pub const Program = struct {
     nominal_overrides: collections.DenseMapUnmanaged(TypeId, NominalOverrides) = .empty,
     /// `composedInBody` of each type asked about.
     composed_in_body: collections.DenseMapUnmanaged(TypeId, bool) = .empty,
-    /// The table each module's description step recorded for a descriptor
-    /// method at an owner type (Q17), by module, method and the owner's
-    /// type (`implicitTable`). A module's records are indexed on first use.
-    implicit_tables: std.AutoHashMapUnmanaged(ImplicitKey, check.CodeOutput.TableId) = .empty,
-    implicit_indexed: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty,
+    /// The table some module's description step recorded for a descriptor
+    /// method at an owner type (Q17), by method and the owner's type
+    /// (`implicitTable`). The records of all modules are indexed on first
+    /// use.
+    implicit_tables: std.AutoHashMapUnmanaged(ImplicitKey, ImplicitRecord) = .empty,
+    implicit_indexed: bool = false,
     /// The Code instance table each static callable word that is one names
     /// (`instanceEntryWord`), noted where the word is evaluated.
     instance_table_words: std.AutoHashMapUnmanaged(u32, InstanceTableWord) = .empty,
@@ -1378,6 +1377,32 @@ pub const Program = struct {
         base.dev_diagnostics.countTestWork(.boxy_body_index_rows, view.view.checked_procedure_templates.dispatch_scopes.items().len +
             view.view.nested_proc_sites.sites.items().len + bodies.recordOmittedDefaults().len +
             view.view.method_registry.entries.items().len + view.view.resolved_value_refs.len());
+    }
+
+    /// A scheme whose literal requirements a worker reads as its own
+    /// scope's literals: a template's, or a generalized local scope's, of
+    /// `module`.
+    pub const LiteralHolder = struct { module: ModuleIndex, holder: checked.LiteralImplicitEdge.Holder };
+
+    /// The scheme whose literal requirements are the depth-0 literal scope
+    /// of worker `worker_id`: its template's, its own generalized scope's,
+    /// or for a lambda with no scope of its own, its outer worker's. A
+    /// method entry's is its target's, and a computed callable's entry's is
+    /// its wrapper's. Other workers have no literal scope.
+    pub fn literalHolder(self: *Program, worker_id: WorkerId) Allocator.Error!LiteralHolder {
+        var current = worker_id;
+        while (true) {
+            switch (self.worker(current).key) {
+                .template => |key| return .{ .module = key.module, .holder = .{ .template = key.template } },
+                .lambda => |lambda| {
+                    if (try self.localScope(lambda.module, lambda.expr)) |scope| return .{ .module = lambda.module, .holder = .{ .scope = scope } };
+                    current = lambda.outer;
+                },
+                .method_entry => |target| current = target,
+                .callable_eval_entry => |binding| current = self.callableEvalWrapperId(binding),
+                .adapter, .default, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .code_value, .literal_thunk, .root_slot, .root_restore, .code_bound, .bound_call, .code_instances, .code_description => invariant("a worker with no literal scope was asked for its literal holder"),
+            }
+        }
     }
 
     pub fn localScope(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!?checked.DispatchScopeId {
@@ -2108,7 +2133,6 @@ pub const Program = struct {
         self.nominal_overrides.deinit(self.allocator);
         self.composed_in_body.deinit(self.allocator);
         self.implicit_tables.deinit(self.allocator);
-        self.implicit_indexed.deinit(self.allocator);
         self.instance_table_words.deinit(self.allocator);
         self.imported_tables.deinit(self.allocator);
         self.omitted_defaults.deinit(self.allocator);
@@ -2175,22 +2199,34 @@ pub const Program = struct {
         return if (input_count == typed_inputs + 1) inventory else null;
     }
 
-    /// The table module `module_index`'s description step recorded for
-    /// `method` at the closed owner type `owner` (Q17, design.md "Code
-    /// Instance Tables"): `check.CodeOutput.refused_table` where it refused
-    /// the table. A body composes a descriptor of a closed type only where
-    /// its module's bodies hold that type, and the description step records
-    /// each such type.
-    pub fn implicitTable(self: *Program, module_index: ModuleIndex, method: DescriptorMethod, owner: TypeId) Allocator.Error!check.CodeOutput.TableId {
-        if (!(try self.implicit_indexed.getOrPut(self.allocator, module_index)).found_existing) {
-            const output = self.module(module_index).code();
-            for (output.implicit_instances.items()) |record| {
-                const owner_ty = try self.ownerTermType(output, record.owner);
-                try self.implicit_tables.put(self.allocator, .{ .module = module_index, .method = record.method, .owner = owner_ty }, record.table);
+    /// A table some module's description step recorded for a descriptor
+    /// method at a closed owner type (Q17): the module, and the table, or
+    /// `check.CodeOutput.refused_table` where it refused the table.
+    pub const ImplicitRecord = struct { module: ModuleIndex, table: check.CodeOutput.TableId };
+
+    /// The table of `method` at the closed owner type `owner` that the
+    /// description step of some module of the program recorded (Q17,
+    /// design.md "Code Instance Tables"). Every table of one method at one
+    /// owner type holds the same entries, so any module's record serves, as
+    /// any root of one constant at one type does (`constantInstance`). A
+    /// body composes a descriptor of a closed type only where some module
+    /// recorded that type: its own module's bodies hold it, or a table that
+    /// a chain reaching the body passes through holds it as an implicit
+    /// entry, which the description step records too (`recordImplicit`).
+    pub fn implicitTable(self: *Program, method: DescriptorMethod, owner: TypeId) Allocator.Error!ImplicitRecord {
+        if (!self.implicit_indexed) {
+            self.implicit_indexed = true;
+            for (self.modules.views.items) |*view| {
+                const output = view.code();
+                for (output.implicit_instances.items()) |record| {
+                    const owner_ty = try self.ownerTermType(output, record.owner);
+                    const entry = try self.implicit_tables.getOrPut(self.allocator, .{ .method = record.method, .owner = owner_ty });
+                    if (!entry.found_existing) entry.value_ptr.* = .{ .module = view.index, .table = record.table };
+                }
             }
         }
-        return self.implicit_tables.get(.{ .module = module_index, .method = method, .owner = owner }) orelse
-            invariant("a body composes a descriptor method with an inventory at an owner type its module recorded no table for");
+        return self.implicit_tables.get(.{ .method = method, .owner = owner }) orelse
+            invariant("a body composes a descriptor method with an inventory at an owner type no module recorded a table for");
     }
 
     /// The type of owner term `term_index` of `output` (Q17): its checked
@@ -3055,7 +3091,7 @@ pub const Program = struct {
                 if (template.reuse == .none) return id;
                 template.reuse = .none;
             },
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return id,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_instances, .code_description, .code_bound, .bound_call => return id,
         }
         return self.worker_ids.get(original) orelse invariant("a reuse variant's original worker is missing");
     }
@@ -3069,7 +3105,7 @@ pub const Program = struct {
         return switch (callee_worker.key) {
             .lambda => callee_worker.direct,
             .template => !callee_worker.imported,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_instances, .code_description, .code_bound, .bound_call => false,
         };
     }
 
@@ -3089,7 +3125,7 @@ pub const Program = struct {
                 lambda.reuse = reuse;
             },
             .template => |*template| template.reuse = reuse,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a reuse variant was asked of a worker that is no local procedure"),
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_instances, .code_description, .code_bound, .bound_call => invariant("a reuse variant was asked of a worker that is no local procedure"),
         }
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
@@ -3137,7 +3173,7 @@ pub const Program = struct {
         var key = original.key;
         switch (key) {
             .template => |*template| template.reuse = .slot,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return null,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_instances, .code_description => return null,
         }
         if (self.worker_ids.get(key)) |existing| return existing;
         const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
@@ -5305,15 +5341,14 @@ pub const Program = struct {
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{ty});
-        // The identity is the value and the type (`generatedWorkerIdentity`).
-        // The roots of one constant in two modules hold one value, and so can
-        // two constants. A program has one procedure for each identity.
-        const restore = try self.restores_by_identity.getOrPut(self.allocator, identity);
-        if (restore.found_existing) {
-            try self.worker_ids.put(self.allocator, key, restore.value_ptr.*);
-            return restore.value_ptr.*;
+        if (self.moduleUnit() != null) {
+            const entry = try self.restores_by_identity.getOrPut(self.allocator, identity);
+            if (entry.found_existing) {
+                try self.worker_ids.put(self.allocator, key, entry.value_ptr.*);
+                return entry.value_ptr.*;
+            }
+            entry.value_ptr.* = id;
         }
-        restore.value_ptr.* = id;
         return try self.addErasedWorkerWithIdentity(key, module_index, &.{}, &.{}, ty, identity, .isolated);
     }
 
@@ -5692,6 +5727,8 @@ pub const Program = struct {
             .pending, .unevaluated => self.evaluatesRoot(key.module, key.root),
             .fn_value, .discarded, .expect, .runtime => false,
         };
+    }
+
     /// Whether this program evaluates compile-time root `root` of module
     /// `module_index`: the root is one of the program's requests. A pending
     /// root no program evaluates (a literal in a branch, whose conversion
@@ -6157,7 +6194,7 @@ pub const Program = struct {
                     @memcpy(bound[0..outer_bound.len], outer_bound);
                     @memcpy(bound[outer_bound.len..][0..target.own_bound.len], target.own_bound);
                 },
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_instances, .code_description => {},
             }
             const positions = try arena.create(types.VarPositions);
             positions.* = try types.VarPositions.init(arena, target.scheme_vars);

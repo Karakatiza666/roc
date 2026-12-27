@@ -499,7 +499,7 @@ Dbsp :: {}.{
 		Record(_) => Err(BadType("an anonymous record has no Rust struct; declare the row as a nominal, `Row := { .. }`"))
 		Named(name, _, _) => Err(BadType("`${name}` is a nominal over something other than a record, and only a record becomes a Rust struct"))
 		ListOf(_) => Err(BadType("a List column has no `dbsp` row type in this translator"))
-		TagUnion(_) | Fn(_, _) | Recursive(_) | Opaque(_, _, _) => Err(BadType("`${ty.name()}` has no `dbsp` column type"))
+		TagUnion(_) | Fn(_, _) | Recursive(_) | Abstract(_, _, _) => Err(BadType("`${ty.name()}` has no `dbsp` column type"))
 	}
 
 	is_copy : Code.Ty -> Bool

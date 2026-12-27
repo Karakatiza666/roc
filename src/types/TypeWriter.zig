@@ -39,17 +39,15 @@ const TypeContext = enum {
 };
 
 /// Where a type stands in a comma-separated run: the arguments of an alias or a
-/// nominal, the payloads of a tag, or the elements of a tuple. The parser reads
-/// a comma before `->` as one more parameter of a function, so a function that
-/// stands in a run needs parentheses wherever its own parameters would merge
-/// with the run.
+/// nominal, the payloads of a tag, or the elements of a tuple. A comma ends a
+/// member of an argument or payload run, so only a function with several
+/// parameters needs parentheses there. In a tuple, `(a, b -> c)` is one function
+/// with two parameters, so every function element needs them.
 const ListSlot = enum {
     /// Not in a run.
     alone,
-    /// The first member of an argument or payload run.
-    first,
-    /// A member after the first.
-    later,
+    /// A member of an argument or payload run.
+    run_member,
     /// An element of a tuple, where `(a -> b, c)` does not parse at all.
     tuple_element,
 };
@@ -889,9 +887,10 @@ fn functionNeedsParens(context: TypeContext, slot: ListSlot, func: Func) bool {
     if (context == .FunctionArgument or context == .FunctionReturn) return true;
     return switch (slot) {
         .alone => false,
-        // A lone parameter before the arrow parses as the whole run's member.
-        .first => func.args.len() > 1,
-        .later, .tuple_element => true,
+        // A comma ends a run member, so only a function whose own parameters
+        // hold a comma would split into several members.
+        .run_member => func.args.len() > 1,
+        .tuple_element => true,
     };
 }
 
@@ -1097,7 +1096,7 @@ fn stepArgs(self: *TypeWriter, writer: *ByteWrite, frame: *ArgsFrame, root_var: 
             if (frame.idx > 0) try writer.writeAll(", ");
             const child = self.varAt(frame.vars, frame.idx);
             const context = frame.context;
-            const slot: ListSlot = if (context == .TupleFieldContent) .tuple_element else if (frame.idx == 0) .first else .later;
+            const slot: ListSlot = if (context == .TupleFieldContent) .tuple_element else .run_member;
             frame.idx += 1;
             if (!try self.requestVar(writer, child, context, slot, root_var)) return false;
             continue;
@@ -1350,9 +1349,8 @@ fn stepTag(self: *TypeWriter, writer: *ByteWrite, frame: *TagFrame, root_var: Va
         if (frame.idx < frame.args.len()) {
             if (frame.idx > 0) try writer.writeAll(", ");
             const arg = self.varAt(frame.args, frame.idx);
-            const slot: ListSlot = if (frame.idx == 0) .first else .later;
             frame.idx += 1;
-            if (!try self.requestVar(writer, arg, .General, slot, root_var)) return false;
+            if (!try self.requestVar(writer, arg, .General, .run_member, root_var)) return false;
             continue;
         }
         try writer.writeAll(")");
@@ -2188,8 +2186,9 @@ test "TypeWriter parenthesises a function where it stands in a comma-separated r
     try env.expectRender(try env.types.freshFromContent(try env.types.mkNominal(.{ .ident_idx = box }, &.{two_params}, origin, false)), "Box(({}, {} -> []))");
     try env.expectRender(try env.types.freshFromContent(try env.types.mkNominal(.{ .ident_idx = box }, &.{effectful}, origin, false)), "Box(({}, {} => {}))");
 
-    // After the first argument, even a lone parameter would merge with the run.
-    try env.expectRender(try env.types.freshFromContent(try env.types.mkNominal(.{ .ident_idx = box }, &.{ unit, one_param }, origin, false)), "Box({}, ({} -> []))");
+    // After the first argument too, only a function with several parameters is wrapped.
+    try env.expectRender(try env.types.freshFromContent(try env.types.mkNominal(.{ .ident_idx = box }, &.{ unit, one_param }, origin, false)), "Box({}, {} -> [])");
+    try env.expectRender(try env.types.freshFromContent(try env.types.mkNominal(.{ .ident_idx = box }, &.{ unit, two_params }, origin, false)), "Box({}, ({}, {} -> []))");
     try env.expectRender(try env.types.freshFromContent(try env.types.mkNominal(.{ .ident_idx = box }, &.{ one_param, unit }, origin, false)), "Box({} -> [], {})");
 
     // An alias argument run follows the same rule.
@@ -2204,6 +2203,12 @@ test "TypeWriter parenthesises a function where it stands in a comma-separated r
     const tags = try env.types.appendTags(&.{.{ .name = tag_name, .args = try env.types.appendVars(&.{two_params}) }});
     const tag_union = try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{ .tags = tags, .ext = empty_tag_union } } });
     try env.expectRender(tag_union, "[Foo(({}, {} -> []))]");
+
+    // After the first payload too, only a function with several parameters is wrapped.
+    const later_one_tags = try env.types.appendTags(&.{.{ .name = tag_name, .args = try env.types.appendVars(&.{ unit, one_param }) }});
+    try env.expectRender(try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{ .tags = later_one_tags, .ext = empty_tag_union } } }), "[Foo({}, {} -> [])]");
+    const later_two_tags = try env.types.appendTags(&.{.{ .name = tag_name, .args = try env.types.appendVars(&.{ unit, two_params }) }});
+    try env.expectRender(try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{ .tags = later_two_tags, .ext = empty_tag_union } } }), "[Foo({}, ({}, {} -> []))]");
 }
 
 test "TypeWriter names a flex var consistently once it occurs more than once" {

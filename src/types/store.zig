@@ -6344,7 +6344,7 @@ test "sealing keeps the classes a reader can reach and drops the solver's own" {
         .ret = elem,
         .effect_deps = try store.appendVars(&.{effect_dep}),
     } } });
-    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = constraint_fn, .origin = .method_call }});
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = constraint_fn, .origin = .method_call, .runs = true }});
 
     var holders = TestSealHolders{ .raw = @backingInt(row), .typed = node, .constraint_index = @backingInt(constraints.start) };
     try store.canonicalizeAndSeal(&idents, canonical_vars, &holders);

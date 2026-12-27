@@ -14,7 +14,6 @@ const base = @import("base");
 const can = @import("can");
 const types = @import("types");
 const compile = @import("compile");
-const Check = @import("check").Check;
 
 const completion_handler = @import("../handlers/completion.zig");
 const builtin_completion = @import("builtins.zig");
@@ -47,7 +46,6 @@ const MethodOwnerLookup = struct {
     type_name: []const u8,
     origin_module: base.ModuleIdentity.Idx,
     builtin_origin: bool,
-    origin_module: base.ModuleIdentity.Idx,
 };
 
 fn patternIdent(pattern: CIR.Pattern) ?base.Ident.Idx {

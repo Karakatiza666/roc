@@ -427,6 +427,12 @@ pub const Reifier = struct {
     /// was selected for: `x` in `|x| x * 2.U8`, whose default `Dec` has no
     /// `times` that takes a `U8`. Such a variable has no type to seal to.
     unfit: RowVars = .empty,
+    /// Every variable that a scheme of this module quantifies: the schemes of
+    /// its templates and of its generalized local scopes. A use instantiates
+    /// a scheme at fresh variables, so a body holds a quantified variable only
+    /// inside its scheme, and this set answers for the schemes around any
+    /// place. Built on first ask (`isDecided`).
+    quantified: ?RowVars = null,
     /// What this reader shares with every other module's reader: the site's
     /// rows, who calls whom, and the first refusal.
     walk: *Walk,
@@ -684,6 +690,9 @@ pub const Reifier = struct {
         /// The bodies of the constants the compiler fixes, which the walk
         /// folds where a name reads one.
         const_bodies: *const checked.CheckedConstBodyTable,
+        /// The compile-time roots, whose pattern roots name the base lookup
+        /// each one matches (`checked.LiteralEdge.pattern_base`).
+        compile_time_roots: *const checked.CompileTimeRootTable,
         /// The definition each top-level value's pattern binds, which names a
         /// constant the walk reaches by its template (D1).
         top_level_values: *const checked.TopLevelValueTable,
@@ -704,6 +713,7 @@ pub const Reifier = struct {
             .callable_eval_templates = artifact.callable_eval_templates.view(),
             .entry_wrappers = &artifact.entry_wrappers,
             .const_bodies = &artifact.checked_const_bodies,
+            .compile_time_roots = &artifact.compile_time_roots,
             .top_level_values = &artifact.top_level_values,
             .method_registry = &artifact.method_registry,
         };
@@ -765,6 +775,7 @@ pub const Reifier = struct {
         self.nominal_args.deinit(self.gpa);
         self.related.deinit(self.gpa);
         self.unfit.deinit(self.gpa);
+        if (self.quantified) |*quantified| quantified.deinit(self.gpa);
         self.folding.deinit(self.gpa);
         if (self.iter_loops) |*loops| loops.deinit(self.gpa);
         if (self.defining_statements) |*defining| defining.deinit();
@@ -7188,10 +7199,11 @@ pub const Reifier = struct {
 
     /// The canonical instantiation of the polymorphic constant whose entry
     /// wrapper is `template`, at the closed type `ty` of its canonical
-    /// instance root: a closing use with no use expression.
-    fn canonicalTarget(self: *Reifier, template: canonical.CheckedProcedureTemplateId, ty: CheckedTypeId, region: base.Region) Error!CalleeTarget {
+    /// instance root: a closing use with no use expression. `ty` is in the
+    /// store of `ty_reader`.
+    fn canonicalTarget(self: *Reifier, ty_reader: *Reifier, template: canonical.CheckedProcedureTemplateId, ty: CheckedTypeId, region: base.Region) Error!CalleeTarget {
         const constant = self.canonicalConstant(template, ty) orelse invariant("a canonical instantiation names no constant of its module");
-        return self.constantTarget(constant, region);
+        return ty_reader.constantTarget(constant, region);
     }
 
     fn constantTarget(self: *Reifier, constant: UsedConstant, region: base.Region) Error!CalleeTarget {
@@ -9057,7 +9069,12 @@ pub const Reifier = struct {
             // stage, as every derivation the walk does not expand is.
             .empty_tag_union => self.derivedEq(lhs, rhs, resolved.id, region),
             .flex, .rigid => |variable| blk: {
-                const sealed = try self.sealedVariable(resolved.id, variable, region) orelse break :blk self.rejectOpen(type_id, region);
+                const sealed = try self.sealedVariable(resolved.id, variable, region) orelse {
+                    // No value exists at a decided variable, so it compares
+                    // as the empty tag union does.
+                    if (try self.isDecided(resolved.id)) break :blk self.derivedEq(lhs, rhs, resolved.id, region);
+                    break :blk self.rejectOpen(type_id, region);
+                };
                 break :blk b.primOf(try b.namedPrim(primitiveOwnerText(defaultBuiltin(sealed)).?, "is_eq"), &.{ lhs, rhs }, try self.rt().boolTy());
             },
             .pending, .err => self.rejectError(.unresolved_type, region, "an unresolved type"),
@@ -9512,7 +9529,7 @@ pub const Reifier = struct {
     /// and `List` are the normal form's own; `Bool` is `Bool`; a nominal is
     /// `Nominal(name, backing)`, and a reference back to a nominal the walk
     /// is inside is `Recursive(name)`; a builtin the normal form has no shape
-    /// for, and an opaque nominal, is `Opaque(name, args)`.
+    /// for, and an opaque nominal, is `Abstract(name, id, args)`.
     /// `tyOf` read in `frame`: the frame a type reference names its variables
     /// in, which need not be the frame the walk is in (D2).
     fn tyOfIn(self: *Reifier, frame: FrameId, type_id: CheckedTypeId, region: base.Region) Error!TyId {
@@ -9578,11 +9595,12 @@ pub const Reifier = struct {
                 // A row variable nothing pins is the row default lowering
                 // seals it to (design.md "Row Coercion Primitive": a value
                 // keeps its own row, so a tag built before its widening holds
-                // the variable in its own type).
-                if (payload == .flex and payload.variableSealsToRowDefault()) break :blk switch (checked.sealedVariable(variable)) {
+                // the variable in its own type). A decided variable is its
+                // one instantiation.
+                if (payload.variableSealsToRowDefault() or try self.isDecided(type_id)) break :blk switch (checked.sealedVariable(variable)) {
                     .empty_record => types.recordTy(&.{}),
                     .empty_tag_union => types.tagUnionTy(&.{}),
-                    .dec, .str => unreachable, // a variable that seals to its row default has no numeric default
+                    .dec, .str => unreachable, // a variable with a numeric default is sealed above
                 };
                 break :blk self.rejectOpen(type_id, region);
             },
@@ -9918,7 +9936,7 @@ pub const Reifier = struct {
         return self.rt().opaqueTy(self.opaqueName(nominal), try self.nominalOrigin(nominal), args);
     }
 
-    /// The name an `Opaque` gives a nominal (Q10): a builtin's is the owner
+    /// The name an `Abstract` gives a nominal (Q10): a builtin's is the owner
     /// its functions' `Prim`s have (`Dict`, `Box`, `Num.U8x16`), and any
     /// other nominal's is its name as the checker holds it.
     fn opaqueName(self: *Reifier, nominal: checked.CheckedNominalType) []const u8 {
@@ -10140,7 +10158,7 @@ pub const Reifier = struct {
         };
     }
 
-    /// The bits of the `Code.TypeId` of a nominal, as an `Opaque` of it
+    /// The bits of the `Code.TypeId` of a nominal, as an `Abstract` of it
     /// carries them (`code_emit`).
     fn typeIdentity(self: *Reifier, nominal: checked.CheckedNominalType) u128 {
         if (self.isBuiltinNominal(nominal)) return reify.identity.builtinType(self.opaqueName(nominal));
@@ -10755,6 +10773,30 @@ pub const Reifier = struct {
         return sealed;
     }
 
+    /// Whether the variable `type_id`, which no substitution fixed, is a
+    /// decided variable where the walk reads it (design.md "Decided
+    /// Variables"): it seals without specialization, and no scheme quantifies
+    /// it. Lowering gives such a variable one instantiation, so a description
+    /// names that one. A variable that a scheme quantifies, and that no use
+    /// fixed, is an input of the definition, and stays open.
+    ///
+    /// The signature of the site's root row is the `f` of its `Code(f)`. What
+    /// stands open there is for the place that receives the description to
+    /// decide, so nothing in it is decided here. The walk reads that
+    /// signature, and the proxy type of a `Code.ty_of`, before it is inside
+    /// any row.
+    fn isDecided(self: *Reifier, type_id: CheckedTypeId) Allocator.Error!bool {
+        if (self.walk.rows.items.len == 0) return false;
+        if (!self.types.payload(type_id).variableSealsWithoutSpecialization()) return false;
+        if (self.quantified == null) {
+            var quantified: RowVars = .empty;
+            errdefer quantified.deinit(self.gpa);
+            for (self.procedure_templates.scheme_vars_pool.items()) |variable| try quantified.put(self.gpa, variable, {});
+            self.quantified = quantified;
+        }
+        return !self.quantified.?.contains(type_id);
+    }
+
     /// Build a signature type with the walk told where in the signature it
     /// stands, so a refusal at a type variable names the place.
     fn placedTy(self: *Reifier, type_id: CheckedTypeId, region: base.Region, place: TypePlace) Error!TyId {
@@ -10880,19 +10922,33 @@ pub const Reifier = struct {
 
         var substitution: Substitution = .empty;
         errdefer substitution.deinit(self.gpa);
+        const copied: ?[]const CheckedTypeId = if (use_expr) |expr| caller.plans.siteSubstitution(expr) else null;
+        if (copied) |copies| {
+            if (copies.len != scheme_vars.len) invariant("a use's recorded substitution disagrees with its scheme's variables");
+            // A row variable stands for the rest of its row only: the members
+            // that the links nearer the front of the row do not name. The
+            // match can bind it only to the whole row of the use
+            // (`matchRecord`), and that row holds the named members too. The
+            // checker recorded the copy of the variable at this use, and that
+            // copy is exactly the rest. Thus the copy comes first, and a read
+            // of the variable alone, as `Code.Proxy(new)` reads `new` of
+            // `{ id : k, ..new }`, gets the rest and not the whole row.
+            var rows = try self.rowVars(scheme.root);
+            defer rows.deinit(self.gpa);
+            for (scheme_vars, copies) |scheme_var, copy| {
+                if (rows.contains(scheme_var)) try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
+            }
+        }
         if (fixed) |payload| try self.matchType(&substitution, scheme_vars, scheme.root, caller.resolvedType(payload));
 
         // A variable only a `where` obligation names, such as the literal's
         // in `f = |x| x * 2`, is not in `f`'s type, so the match cannot reach
         // it. The checker recorded what the use copied every variable to, and
         // the dispatch that obligation selected fixed the copy.
-        if (use_expr) |expr| {
-            if (caller.plans.siteSubstitution(expr)) |copied| {
-                if (copied.len != scheme_vars.len) invariant("a use's recorded substitution disagrees with its scheme's variables");
-                for (scheme_vars, copied) |scheme_var, copy| {
-                    if (substitution.contains(scheme_var)) continue;
-                    try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
-                }
+        if (copied) |copies| {
+            for (scheme_vars, copies) |scheme_var, copy| {
+                if (substitution.contains(scheme_var)) continue;
+                try substitution.put(self.gpa, scheme_var, caller.resolvedType(copy));
             }
         }
 
@@ -11172,7 +11228,9 @@ pub const Reifier = struct {
         // needs them. The use's whole record is what it binds to: the residual
         // is no type the artifact holds. A walk drops a field a nearer link
         // already named, and an owner term binds the variable to exactly the
-        // rest (`TableBuilder.ownerTerm`).
+        // rest (`TableBuilder.ownerTerm`). A use that recorded its copy of
+        // the variable binds it to that copy, which is exactly the rest,
+        // before the match (`instantiationOf`).
         const row = self.recordRowTail(ext) orelse return;
         for (scheme_vars) |scheme_var| {
             if (scheme_var != row) continue;
@@ -11371,7 +11429,8 @@ pub const Reifier = struct {
         // ones the scheme named, bound to the use's whole union as a record's
         // row is (`matchRecord`): `collectVariants` drops a variant a nearer
         // link already named, and an owner term binds the variable to
-        // exactly the rest (`TableBuilder.ownerTerm`).
+        // exactly the rest (`TableBuilder.ownerTerm`). A recorded copy comes
+        // first, as for a record (`instantiationOf`).
         const row = self.tagRowTail(ext) orelse return;
         for (scheme_vars) |scheme_var| {
             if (scheme_var != row) continue;
@@ -11759,7 +11818,7 @@ pub const Reifier = struct {
                 .procedure => |procedure| procedure,
                 .local_proc, .structural, .callable_binding => continue,
             };
-            const target = try self.targetTemplate(procedure.template, try self.methodTargetDef(procedure, node.target) orelse continue) orelse continue;
+            const target = try self.targetTemplate(procedure.template, try self.methodTargetDef(procedure, node.target.resolve(self.plans.method_aliases.items())) orelse continue) orelse continue;
             if (target.reader.schemeVars(target.template).len != 0) continue;
             const target_fn: FramedType = .{ .reader = target.reader, .id = target.template.checked_fn_root, .frame = empty_frame };
             if (!self.fitsTarget(callable, target_fn)) {
@@ -11963,7 +12022,8 @@ const TypePlace = union(enum) {
 /// still open after that is sealed by the default checking published on it,
 /// by the rule `lowerCheckedTypeVariable` seals it by. So `x` in `|x| x * 2`
 /// describes at `Dec`, and `x` in `same = |x| x`, which carries no default,
-/// stays open and is refused.
+/// stays open and is refused. A decided variable carries no numeric default
+/// either, and `Reifier.isDecided` answers for it.
 fn defaultedVariable(variable: checked.CheckedTypeVariable) ?checked.literal_defaulting.DefaultTarget {
     const phase = variable.numeric_default_phase orelse return null;
     return checked.literal_defaulting.defaultTargetForPhase(phase) orelse
@@ -13131,6 +13191,10 @@ pub const Walk = struct {
         /// The digests of the nodes of an `inline` view (V5a); null for `graph`.
         digests: ?code_emit.TreeId,
         origins: reify.provenance.Emitted,
+        /// The site's slots after normalization, which `slot_order` names.
+        /// Normalization makes a slot for each projection of a slot it
+        /// exposes (N18b), so these can be more than the slots the walk made.
+        slots: []ir.Slot,
         slot_order: []ir.SlotId,
         /// The root row delivers a data literal (`rootDeliversDataLiteral`).
         data_literal: bool,
@@ -13200,6 +13264,7 @@ pub const Walk = struct {
         var memo = self.normalized.valueIterator();
         while (memo.next()) |m| {
             m.origins.deinit(self.gpa);
+            self.gpa.free(m.slots);
             self.gpa.free(m.slot_order);
         }
         self.normalized.deinit(self.gpa);
@@ -13486,6 +13551,17 @@ pub const Walk = struct {
         const memo_key = .{ self.view, walked ^ slotsDigest(&site.store), reify.provenance.digest(&site.store) };
         if (self.normalized.get(memo_key)) |memo| {
             if (self.value_literal and !memo.data_literal) return self.refuseValueLiteral(region);
+            // The key holds `slotsDigest`, so the walk made the slots the
+            // memo's site had before normalization. Take the slots its
+            // normalization made too, which `slot_order` can name.
+            if (std.debug.runtime_safety) {
+                std.debug.assert(site.store.slots.items.len <= memo.slots.len);
+                for (site.store.slots.items, memo.slots[0..site.store.slots.items.len]) |walked_slot, memo_slot| {
+                    std.debug.assert(walked_slot.ty == memo_slot.ty and std.meta.eql(walked_slot.source, memo_slot.source));
+                }
+            }
+            site.store.slots.clearRetainingCapacity();
+            try site.store.slots.appendSlice(site.store.gpa, memo.slots);
             try self.bindSlots(memo.slot_order, region);
             try self.publish(site_key, &memo.origins);
             var emitter = try code_emit.Emitter.init(self.gpa, self.valueTree(), &site.store, &site.types);
@@ -13509,10 +13585,12 @@ pub const Walk = struct {
         try self.bindSlots(emitter.slot_order, region);
         var origins = try reify.provenance.emitted(self.gpa, &site.store, root);
         errdefer origins.deinit(self.gpa);
+        const slots = try self.gpa.dupe(ir.Slot, site.store.slots.items);
+        errdefer self.gpa.free(slots);
         const slot_order = try self.gpa.dupe(ir.SlotId, emitter.slot_order);
         errdefer self.gpa.free(slot_order);
         try self.publish(site_key, &origins);
-        try self.normalized.put(self.gpa, memo_key, .{ .graph = graph, .digests = digests, .origins = origins, .slot_order = slot_order, .data_literal = data_literal });
+        try self.normalized.put(self.gpa, memo_key, .{ .graph = graph, .digests = digests, .origins = origins, .slots = slots, .slot_order = slot_order, .data_literal = data_literal });
         if (digests) |d| return self.writeValue(try emitter.inlinedOf(graph, d, self.first_slot, site_key));
         return self.writeValue(try emitter.siteOf(graph, self.first_slot, site_key));
     }
@@ -13864,7 +13942,7 @@ pub const IdentityOutcome = struct {
 /// this module computes, written through `sink` as the value of a
 /// `Code.PrimId`, a `Code.TypeId` or a `Code.Ty`, in node order. A
 /// `Code.prim` id is the id a `Prim` node carries for the same definition
-/// (`reify.identity.prim`), a `Code.type_id` id the one an `Opaque` of the
+/// (`reify.identity.prim`), a `Code.type_id` id the one an `Abstract` of the
 /// same nominal carries, and a `Code.ty_of` description the `result` of
 /// `|x| x` at the proxy's type. A call of a template's inventory is
 /// described at each closing use instead (D1, Q8): it has no outcome here.
@@ -14096,6 +14174,7 @@ pub const Description = struct {
         try closeEvidenceEdges(&tables, &self.scan, self.inputs.roots, &edges, &refused);
         try closeCanonicals(&tables, self.inputs.roots, &edges, &refused);
         try closeImplicitEdges(&tables, self.inputs.roots, &edges);
+        try closeRootTables(&tables, self.inputs.roots);
         // Each root of a generic bound call has its closing use, a written
         // use or a platform requirement, which either binds the call's
         // inputs or is refused, so checking fails.
@@ -14282,6 +14361,10 @@ const BoundMember = struct {
     }
 };
 
+fn rootTableLessThan(_: void, a: InstanceTables.RootTable, b: InstanceTables.RootTable) bool {
+    return @backingInt(a.root) < @backingInt(b.root);
+}
+
 fn rootBoundLessThan(_: void, a: InstanceTables.RootBound, b: InstanceTables.RootBound) bool {
     return @backingInt(a.root) < @backingInt(b.root);
 }
@@ -14417,12 +14500,12 @@ const ModuleScan = struct {
                 var entry_vars: Reifier.RowVars = .empty;
                 defer entry_vars.deinit(gpa);
                 for (reifier.schemeVars(reifier.procedure_templates.templates.items()[@backingInt(entry)])) |scheme_var| try entry_vars.put(gpa, scheme_var, {});
-                var body_scan = OccurrenceScan{ .r = reifier, .sites = &scan.site_map, .identities = &scan.identity_map, .template = entry, .template_vars = &entry_vars, .out = &scan.occurrences, .implicit = &implicit_scan, .edges = &edge_scan };
+                var body_scan = OccurrenceScan{ .r = reifier, .sites = &scan.site_map, .identities = &scan.identity_map, .template = entry, .template_vars = &entry_vars, .out = &scan.occurrences, .implicit = &implicit_scan, .edges = &edge_scan, .root = const_body.root };
                 defer body_scan.local_vars.deinit(gpa);
                 try body_scan.expr(const_body.body_expr, null);
                 continue;
             }
-            try scanBinding(gpa, reifier, &scan.site_map, &scan.identity_map, &scan.occurrences, &implicit_scan, &edge_scan, const_body.checked_type, const_body.body_expr);
+            try scanBinding(gpa, reifier, &scan.site_map, &scan.identity_map, &scan.occurrences, &implicit_scan, &edge_scan, const_body.checked_type, const_body.body_expr, const_body.root);
         }
         for (reifier.callable_eval_templates.templates) |eval_template| {
             // A binding that computes a function is computed by its entry
@@ -14442,7 +14525,7 @@ const ModuleScan = struct {
                 try body_scan.expr(eval_template.body, null);
                 continue;
             }
-            try scanBinding(gpa, reifier, &scan.site_map, &scan.identity_map, &scan.occurrences, &implicit_scan, &edge_scan, eval_template.checked_fn_root, eval_template.body);
+            try scanBinding(gpa, reifier, &scan.site_map, &scan.identity_map, &scan.occurrences, &implicit_scan, &edge_scan, eval_template.checked_fn_root, eval_template.body, null);
         }
         // A top-level `expect` is a compile-time root that no use reaches and
         // that quantifies no variable, so each use in it is a closing use.
@@ -14562,6 +14645,18 @@ fn planInstances(
             const holder = occurrence.template orelse continue;
             if (holders.contains(holder)) continue;
             if (!try implicitTargetHasInventory(reifier, &holders, occurrence.target)) continue;
+            try holders.put(gpa, holder, {});
+            grew = true;
+        }
+        // So is an implicit edge a template holds whose entry wrapper has
+        // an inventory: the edge forwards its instance through an entry.
+        for (reifier.procedure_templates.literal_implicit_edges.items()) |implicit| {
+            const holder = switch (implicit.holder) {
+                .template => |template| template,
+                .none, .scope => continue,
+            };
+            if (holders.contains(holder)) continue;
+            if (!try heldEdgeHasInventory(reifier, &holders, implicit)) continue;
             try holders.put(gpa, holder, {});
             grew = true;
         }
@@ -14692,6 +14787,16 @@ fn planInstances(
             if (!try implicitTargetHasInventory(reifier, &holders, occurrence.target)) continue;
             try entries.append(gpa, .{ .kind = .implicit, .node = occurrence.expr, .recipe = @intCast(implicits.items.len) });
             try implicits.append(gpa, .{ .method = occurrence.method, .owner = occurrence.owner });
+        }
+        // Each implicit edge the template holds whose entry wrapper has an
+        // inventory: its own entry, at the edge's owner type, which the edge
+        // forwards its instance through (design.md "Code Instance Tables").
+        for (reifier.procedure_templates.literal_implicit_edges.items(), 0..) |implicit, edge_index| {
+            if (implicit.holder != .template or implicit.holder.template != template_id) continue;
+            if (!try heldEdgeHasInventory(reifier, &holders, implicit)) continue;
+            try forwards.append(gpa, .{ .edge = .{ .implicit = @intCast(edge_index) }, .index = @as(u32, @intCast(entries.items.len)) - start });
+            try entries.append(gpa, .{ .kind = .implicit, .node = implicit.expr, .recipe = @intCast(implicits.items.len) });
+            try implicits.append(gpa, .{ .method = implicit.method, .owner = try scan.terms.intern(gpa, implicit.owner, &.{}) });
         }
         // The template's generic bound calls, each with its sites in site
         // order (node order, as the site loop counts first slots).
@@ -14854,7 +14959,7 @@ fn edgeTemplate(reifier: *Reifier, edge: CodeEdge) Allocator.Error!?Reifier.Used
     const node = reifier.plans.evidenceNode(switch (edge) {
         .node => |id| id,
         .derivation_call => |call| call.node,
-        .use, .requirement, .canonical, .implicit, .literal => unreachable, // an edge of a use's evidence is a node or a contract call
+        .use, .pattern_base, .requirement, .canonical, .implicit, .literal => unreachable, // an edge of a use's evidence is a node or a contract call
     });
     const procedure = switch (node.target.kind) {
         .procedure => |procedure| procedure,
@@ -14896,6 +15001,22 @@ fn implicitTargetHasInventory(
     return (try reader.codeInventories()).inventoryOf(target.template) != null;
 }
 
+/// Whether the entry wrapper of implicit edge `implicit`, an edge a
+/// template of this module holds, has an inventory.
+fn heldEdgeHasInventory(
+    reifier: *Reifier,
+    holders: ?*const collections.DenseMapUnmanaged(canonical.CheckedProcedureTemplateId, void),
+    implicit: checked.LiteralImplicitEdge,
+) Allocator.Error!bool {
+    if (std.meta.eql(implicit.template.artifact.bytes, reifier.artifact.bytes)) {
+        if (holders) |planned| return planned.contains(implicit.template.template);
+        return (try reifier.codeInventories()).inventoryOf(implicit.template.template) != null;
+    }
+    const reader = try reifier.templateReader(implicit.template.artifact) orelse
+        invariant("an implicit edge's entry wrapper is a template of a module the walk cannot read");
+    return (try reader.codeInventories()).inventoryOf(implicit.template.template) != null;
+}
+
 /// The descriptor methods of this module that a generic bound call makes
 /// refused (Q17), read from the module's method registry.
 fn refusedMethods(gpa: Allocator, reifier: *Reifier, scan: *ModuleScan) Allocator.Error!void {
@@ -14904,7 +15025,7 @@ fn refusedMethods(gpa: Allocator, reifier: *Reifier, scan: *ModuleScan) Allocato
     // such a call, and the compiler's own calls of the method have none
     // (Q17, design.md "Bound Instance Roots").
     for (reifier.sources.method_registry.entries.items()) |entry| {
-        const target = entry.target orelse continue;
+        const target = reifier.sources.method_registry.entryTarget(entry) orelse continue;
         const method = DescriptorMethod.fromMethodName(reifier.names, entry.key.method) orelse continue;
         // Inspection calls only an eligible `to_inspect`.
         if (method == .to_inspect and entry.inspect_override.get() == null) continue;
@@ -14940,6 +15061,7 @@ fn boundCallRegion(reifier: *Reifier, holder: *Reifier, target: static_dispatch.
     }
     return switch (requirement.edge) {
         .use => |use| reifier.env.store.getExprRegion(use),
+        .pattern_base => |root| reifier.env.store.getExprRegion(reifier.sources.compile_time_roots.root(root).rootExpr()),
         .literal => reifier.env.store.getExprRegion(@fromBackingInt(requirement.site.node)),
         .node, .requirement, .derivation_call, .canonical, .implicit => reifier.bodies.expr(implicit.body).source_region,
     };
@@ -15134,23 +15256,26 @@ fn scanBinding(
     edges: *EdgeScan,
     ty: CheckedTypeId,
     body: ExprId,
+    root: ?checked.ComptimeRootId,
 ) Allocator.Error!void {
     var vars: Reifier.RowVars = .empty;
     defer vars.deinit(gpa);
     try reifier.collectVars(ty, &vars);
-    var scan = OccurrenceScan{ .r = reifier, .sites = site_map, .identities = identity_map, .template = null, .template_vars = &vars, .out = out, .implicit = implicit, .edges = edges };
+    var scan = OccurrenceScan{ .r = reifier, .sites = site_map, .identities = identity_map, .template = null, .template_vars = &vars, .out = out, .implicit = implicit, .edges = edges, .root = root };
     defer scan.local_vars.deinit(gpa);
     try scan.expr(body, null);
 }
 
-/// Keep the first record of each expression: a lambda a constant holds may
-/// also be a body of its own.
+/// Keep the first record of each edge: a lambda a constant holds may also
+/// be a body of its own. The base lookup of the pattern roots of one
+/// destructuring is an edge of each root (`checked.LiteralEdge.forUse`), so
+/// each root keeps its own record of it.
 fn dedupeOccurrences(gpa: Allocator, occurrences: *std.ArrayList(Occurrence)) Allocator.Error!void {
-    var seen: collections.DenseMapUnmanaged(ExprId, void) = .empty;
+    var seen: std.AutoHashMapUnmanaged(CodeEdgeKey, void) = .empty;
     defer seen.deinit(gpa);
     var kept: usize = 0;
     for (occurrences.items) |occurrence| {
-        if ((try seen.getOrPut(gpa, occurrence.expr)).found_existing) continue;
+        if ((try seen.getOrPut(gpa, CodeEdgeKey.of(occurrence.edge))).found_existing) continue;
         occurrences.items[kept] = occurrence;
         kept += 1;
     }
@@ -15307,6 +15432,10 @@ const OccurrenceScan = struct {
     implicit: *ImplicitScan,
     /// The scan of the edges of the uses' evidence.
     edges: *EdgeScan,
+    /// The compile-time root whose body the walk is in, for a constant's
+    /// body: a pattern root's base lookup is an edge of that root alone
+    /// (`checked.LiteralEdge.forUse`).
+    root: ?checked.ComptimeRootId = null,
 
     /// The edge scan, in this body at the use `at`.
     fn edgesAt(s: *OccurrenceScan, at: ExprId, poison: ExprId) *EdgeScan {
@@ -15377,7 +15506,7 @@ const OccurrenceScan = struct {
             .template = s.template,
             .template_vars = template_vars,
             .local_vars = local_vars,
-            .edge = .{ .use = id },
+            .edge = if (s.root) |root| CodeEdge.ofLiteralEdge(checked.LiteralEdge.forUse(s.r.sources.compile_time_roots, root, id)) else .{ .use = id },
         });
     }
 
@@ -16096,6 +16225,36 @@ fn closeChain(
     if (base.dev_diagnostics.isSet(.reify_instances)) tables.printTable(place.region, table, 0);
 }
 
+/// Build the table of each instance root of this module whose edge is a
+/// forward edge, where the constant's entry wrapper has an inventory
+/// (design.md "Code Instance Tables"). The root's type is closed but the
+/// edge's own substitution is open, so the edge has an entry in its
+/// holder's inventory and no table of its own. The root reads the table of
+/// its constant at the root's type: the table a chain from a closing use
+/// reaches, as a table is a function of its template and its instance. A
+/// closing use that reaches the table reports its refusal, so a refused
+/// table is recorded on the root and is not reported again.
+fn closeRootTables(tables: *TableBuilder, roots: []const checked.CompileTimeRoot) Allocator.Error!void {
+    const reifier = tables.reifier;
+    for (roots) |root| {
+        const argument = root.literal_argument orelse continue;
+        if (argument.site.kind != .constant_instance) continue;
+        if ((try reifier.codeInventories()).forwardIndex(CodeEdge.ofLiteralEdge(argument.edge)) == null) continue;
+        const owner = try reifier.templateReader(argument.site.module) orelse
+            invariant("an instance root's constant is in a module the walk cannot read");
+        const wrapper = owner.entry_wrappers.lookupByRoot(argument.site.constantRoot()) orelse
+            invariant("a polymorphic constant's root has no entry wrapper");
+        const template = wrapper.template.template;
+        if ((try owner.codeInventories()).inventoryOf(template) == null) continue;
+        const constant = owner.canonicalConstant(template, argument.ty) orelse invariant("an instance root names no constant of its constant's module");
+        // The root's type is in this module's store.
+        const steps = [_]ChainStep{.{ .reader = owner, .edge = .{ .canonical = template }, .at = constant.body, .canonical_ty = argument.ty, .canonical_ty_reader = reifier }};
+        const table = try tables.build(&steps);
+        try tables.root_tables.append(tables.gpa, .{ .root = root.id, .table = table, .refused = try tables.firstRejection(table) != null });
+        if (base.dev_diagnostics.isSet(.reify_instances)) tables.printTable(owner.bodies.expr(constant.body).source_region, table, 0);
+    }
+}
+
 /// Build the table of the canonical instantiation of each polymorphic
 /// constant of this module whose entry wrapper has an inventory (design.md
 /// "Polymorphic Constants"): the canonical instance root evaluates the
@@ -16113,7 +16272,7 @@ fn closeCanonicals(
         if (!argument.canonical) continue;
         const template = switch (argument.edge) {
             .canonical => |template| template,
-            .literal, .node, .use, .requirement, .derivation_call, .implicit => invariant("a canonical instance root's edge is no canonical instantiation"),
+            .literal, .node, .use, .pattern_base, .requirement, .derivation_call, .implicit => invariant("a canonical instance root's edge is no canonical instantiation"),
         };
         if ((try reifier.codeInventories()).inventoryOf(template) == null) continue;
         const constant = reifier.canonicalConstant(template, argument.ty) orelse invariant("a canonical instantiation names no constant of its module");
@@ -16128,7 +16287,10 @@ fn closeCanonicals(
 /// instance root at the owner type evaluates the binding there, and its Code
 /// sites read this table. It is the table the type occurrence describes the
 /// method with (`closeImplicits`), which reports its refusal, so a refused
-/// table is recorded on the edge and is not reported again.
+/// table is recorded on the edge and is not reported again. An edge that a
+/// scheme holds is at an open owner: it forwards its instance, and its
+/// table is the holder's inventory entry (`ImplicitScan`), so it is not
+/// closed here.
 fn closeImplicitEdges(
     tables: *TableBuilder,
     roots: []const checked.CompileTimeRoot,
@@ -16136,6 +16298,7 @@ fn closeImplicitEdges(
 ) Allocator.Error!void {
     const reifier = tables.reifier;
     for (reifier.procedure_templates.literal_implicit_edges.items(), 0..) |implicit, index| {
+        if (implicit.holder != .none) continue;
         const holder = try reifier.templateReader(implicit.template.artifact) orelse
             invariant("an implicit edge's binding is in a module the walk cannot read");
         if ((try holder.codeInventories()).inventoryOf(implicit.template.template) == null) continue;
@@ -16423,6 +16586,10 @@ const ChainStep = struct {
     /// variables of the constant's entry wrapper; `at` is then the
     /// constant's body.
     canonical_ty: ?CheckedTypeId = null,
+    /// The reader whose store holds `canonical_ty`: the module of the
+    /// instance root at a forward edge whose table the step builds
+    /// (`closeRootTables`). Null for the step's own reader.
+    canonical_ty_reader: ?*Reifier = null,
 };
 
 /// A type occurrence of a descriptor method as a step of a chain (Q17): the
@@ -16506,6 +16673,7 @@ const TableBuilder = struct {
     /// null for a refused table.
     readers: std.ArrayList(?*Reifier) = .empty,
     root_bounds: std.ArrayList(InstanceTables.RootBound) = .empty,
+    root_tables: std.ArrayList(InstanceTables.RootTable) = .empty,
     slots: std.ArrayList(checked.CheckedCodeSlot) = .empty,
     slot_steps: std.ArrayList(checked.CheckedCodeSlotStep) = .empty,
     slot_shapes: std.ArrayList(u32) = .empty,
@@ -16584,6 +16752,7 @@ const TableBuilder = struct {
         self.bound_entries.deinit(self.gpa);
         self.readers.deinit(self.gpa);
         self.root_bounds.deinit(self.gpa);
+        self.root_tables.deinit(self.gpa);
         self.slots.deinit(self.gpa);
         self.slot_steps.deinit(self.gpa);
         self.slot_shapes.deinit(self.gpa);
@@ -16607,7 +16776,7 @@ const TableBuilder = struct {
     /// The owner term of `framed`: its type in its store, with the term of
     /// what its frame fixes each variable it mentions to (Q17).
     ///
-    /// A frame binds a row variable to the whole row a use matched
+    /// A frame can bind a row variable to the whole row a use matched
     /// (`Reifier.matchRecord`), but the variable stands for the rest of that
     /// row only. So a variable that ends a row whose nearer links name labels
     /// is bound to a row term of exactly the rest: the members of the bound
@@ -16683,10 +16852,16 @@ const TableBuilder = struct {
         defer fields.deinit(self.gpa);
         var current = fixed;
         while (true) {
+            // A binding can be the copy that the use recorded
+            // (`Reifier.instantiationOf`), which is exactly the rest. Such a
+            // copy can be a variable that the frame of the use fixes, and it
+            // can be empty.
+            current = Reifier.settledType(current);
             const reader = current.reader;
             const record = switch (reader.types.payload(current.id)) {
                 .record => |record| record,
-                .field_kind, .alias, .function, .nominal, .tuple, .tag_union, .empty_record, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a record row to no record"),
+                .empty_record => break,
+                .field_kind, .alias, .function, .nominal, .tuple, .tag_union, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a record row to no record"),
             };
             fields.clearRetainingCapacity();
             try reader.recordFields(&fields, record.fields, record.ext);
@@ -16735,10 +16910,14 @@ const TableBuilder = struct {
         defer tags.deinit(self.gpa);
         var current = fixed;
         while (true) {
+            // A binding can be the copy that the use recorded, as in
+            // `ownerRecordRest`.
+            current = Reifier.settledType(current);
             const reader = current.reader;
             const union_ty = switch (reader.types.payload(current.id)) {
                 .tag_union => |union_ty| union_ty,
-                .field_kind, .alias, .function, .nominal, .tuple, .record, .empty_record, .empty_tag_union, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a tag row to no tag union"),
+                .empty_tag_union => break,
+                .field_kind, .alias, .function, .nominal, .tuple, .record, .empty_record, .flex, .rigid, .pending, .err => invariant("a frame binds a row variable that ends a tag row to no tag union"),
             };
             tags.clearRetainingCapacity();
             try reader.unionTags(&tags, union_ty.tags, union_ty.ext);
@@ -16865,9 +17044,11 @@ const TableBuilder = struct {
             var target = switch (step.edge) {
                 .use => |use| (try step.reader.useTarget(use, region)) orelse
                     invariant("a use an inventory or a closing use names reaches no template"),
+                .pattern_base => |root| (try step.reader.useTarget(step.reader.sources.compile_time_roots.root(root).rootExpr(), region)) orelse
+                    invariant("a pattern root's base lookup reaches no template"),
                 .requirement => |requires_idx| try step.reader.requirementTarget(self.requirementAt(requires_idx), region),
                 .node, .derivation_call => try self.evidenceEdgeTarget(step, saved, region),
-                .canonical => |template| try step.reader.canonicalTarget(template, step.canonical_ty orelse invariant("a canonical chain step has no root type"), region),
+                .canonical => |template| try step.reader.canonicalTarget(step.canonical_ty_reader orelse step.reader, template, step.canonical_ty orelse invariant("a canonical chain step has no root type"), region),
                 .implicit => unreachable, // the branch above takes an implicit edge
                 .literal => invariant("a chain step is a use, a platform requirement, an evidence edge or a canonical instantiation"),
             };
@@ -16905,7 +17086,7 @@ const TableBuilder = struct {
                 try saved.set(reader, try reader.walk.pushFrame(bound), reader.evidence, reader.instance_key);
                 break :blk call.node;
             },
-            .use, .requirement, .canonical, .implicit, .literal => unreachable, // the caller passes an evidence edge
+            .use, .pattern_base, .requirement, .canonical, .implicit, .literal => unreachable, // the caller passes an evidence edge
         };
         const node = reader.plans.evidenceNode(node_id);
         const edge: Reifier.DispatchEdge = .{ .reader = reader, .node = node, .scope = reader.evidence };
@@ -17210,7 +17391,7 @@ const TableBuilder = struct {
                     }
                     invariant("a table has no bound entry for a generic bound call of its template");
                 },
-                .use, .node => CodeEdge.ofLiteralEdge(requirement.edge),
+                .use, .node, .pattern_base => CodeEdge.ofLiteralEdge(requirement.edge),
                 .requirement => invariant("a scheme's requirement forwards through a platform requirement"),
                 // A contract call is never at a template's variables
                 // (`EdgeScan.record`), so no requirement forwards through it.
@@ -17218,9 +17399,13 @@ const TableBuilder = struct {
                 // A canonical instantiation is held by no template, so no
                 // requirement forwards through it.
                 .canonical => invariant("a bound requirement forwards through a canonical instantiation"),
-                // The call the compiler makes of a descriptor method is held
-                // by no template either.
-                .implicit => invariant("a bound requirement forwards through an implicit edge"),
+                // An implicit edge a template holds forwards through its
+                // entry (`planInstances`); one at a closed owner is held by
+                // no template.
+                .implicit => |edge_index| blk: {
+                    std.debug.assert(reader.procedure_templates.literalImplicitEdge(edge_index).holder == .template); // a requirement forwards only through a held edge
+                    break :blk CodeEdge.ofLiteralEdge(requirement.edge);
+                },
             };
             if (inventories.forwardIndex(edge)) |forward| {
                 const entry = self.entries.items[self.tables.items[table].start + forward];
@@ -17235,11 +17420,31 @@ const TableBuilder = struct {
             // the template whose body holds the function.
             const local_use = switch (edge) {
                 .use => |use| use,
-                .node, .requirement, .derivation_call, .canonical, .implicit, .literal => invariant("a bound requirement's evidence edge is no forward entry"),
+                .node, .pattern_base, .requirement, .derivation_call, .canonical, .implicit, .literal => invariant("a bound requirement's evidence edge is no forward entry"),
             };
             const scope = localScopeOfEdge(reader, local_use) orelse
                 invariant("a bound requirement's edge is neither a forward entry nor a local function's");
             requirements = reader.procedure_templates.scopeLiteralRequirements(scope);
+        }
+    }
+
+    /// Refuse each table that reaches a refused table through its forward
+    /// entries, so that it records no template and no entry. No use passes
+    /// such a table, because `firstRejection` refuses the use. Lowering
+    /// emits a worker for each table that serves a template, and that worker
+    /// reads the table of each forward entry. So a table that serves a
+    /// template must reach only tables that serve a template. Example: the
+    /// table of `xs = table({})`, where the use of `xs` leaves open the
+    /// proxy that `table` gives to `Code.ty_of`.
+    fn refuseTablesReachingRefusals(self: *TableBuilder) Allocator.Error!void {
+        for (0..self.tables.items.len) |table| {
+            if (self.rejections.items[table] != null) continue;
+            const rejection = try self.firstRejection(@intCast(table)) orelse continue;
+            self.rejections.items[table] = rejection;
+            self.tables.items[table] = .{};
+            self.table_bounds.items[table] = .{};
+            self.templates.items[table] = .{ .module = .{}, .template = InstanceTables.none };
+            self.readers.items[table] = null;
         }
     }
 
@@ -17427,11 +17632,13 @@ const TableBuilder = struct {
         }
     }
 
-    /// The table half of the closing uses built: `root_bounds` sorted by
-    /// root. Takes the builder's lists.
+    /// The table half of the closing uses built: `root_bounds` and
+    /// `root_tables` sorted by root. Takes the builder's lists.
     fn finish(self: *TableBuilder) Allocator.Error!InstanceTables {
         const gpa = self.gpa;
+        try self.refuseTablesReachingRefusals();
         std.mem.sort(InstanceTables.RootBound, self.root_bounds.items, {}, rootBoundLessThan);
+        std.mem.sort(InstanceTables.RootTable, self.root_tables.items, {}, rootTableLessThan);
         var result: InstanceTables = .{};
         errdefer result.deinit(gpa);
         result.tables = try self.tables.toOwnedSlice(gpa);
@@ -17445,6 +17652,7 @@ const TableBuilder = struct {
         result.slot_shapes = try self.slot_shapes.toOwnedSlice(gpa);
         result.first_slots = try self.first_slots.toOwnedSlice(gpa);
         result.root_bounds = try self.root_bounds.toOwnedSlice(gpa);
+        result.root_tables = try self.root_tables.toOwnedSlice(gpa);
         result.implicit_instances = try self.implicit_instances.toOwnedSlice(gpa);
         result.owner_terms = try self.owner_terms.toOwnedSlice(gpa);
         result.owner_bindings = try self.owner_bindings.toOwnedSlice(gpa);
@@ -17582,6 +17790,7 @@ fn freeSlotSources(gpa: Allocator, slots: []SlotSource) void {
 /// | `bound_entries` | generic bound call of a table's template | its slots and each site's first slot |
 /// | `slots`, `slot_steps`, `slot_shapes`, `first_slots` | slot of a bound entry | its leaf, projections, shape, and first slot |
 /// | `root_bounds` | `literal_argument` root of a generic bound call, ascending by root | its bound entry |
+/// | `root_tables` | instance root at a forward edge whose constant has an inventory, ascending by root | its constant's table at the root's type, and whether it is refused |
 /// | `implicit_instances` | table of a descriptor method at an owner type (Q17), in build order | the method, the owner, the table |
 /// | `owner_terms`, `owner_bindings`, `owner_modules` | owner type of an implicit instance | a type of a module's store and what its variables stand for |
 /// | `owner_members`, `owner_member_terms` | field or tag of a row term | its label, kind and terms |
@@ -17598,6 +17807,11 @@ pub const InstanceTables = struct {
     pub const RootBound = extern struct {
         root: checked.ComptimeRootId,
         entry: u32,
+    };
+    pub const RootTable = struct {
+        root: checked.ComptimeRootId,
+        table: u32,
+        refused: bool,
     };
     pub const TableTemplate = extern struct {
         module: checked.CheckedModuleArtifactKey,
@@ -17660,6 +17874,7 @@ pub const InstanceTables = struct {
     slot_shapes: []const u32 = &.{},
     first_slots: []const u32 = &.{},
     root_bounds: []const RootBound = &.{},
+    root_tables: []const RootTable = &.{},
     implicit_instances: []const ImplicitInstance = &.{},
     owner_terms: []const OwnerTerm = &.{},
     owner_bindings: []const OwnerBinding = &.{},
@@ -17685,6 +17900,7 @@ pub const InstanceTables = struct {
         gpa.free(self.slot_shapes);
         gpa.free(self.first_slots);
         gpa.free(self.root_bounds);
+        gpa.free(self.root_tables);
         self.* = .{};
     }
 };

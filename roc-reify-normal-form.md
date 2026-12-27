@@ -2414,7 +2414,7 @@ the rest of this document writes `Prim("Num.F32.sin")` for
 `Prim({ owner: "Num.F32", method: "sin", id })`. The names are for messages:
 `id` is the definition's `Code.PrimId` (`src/reify/identity.zig`), the value
 `Code.prim(f)` gives, so two packages' `Time.is_before` are two ids. In the
-same way an opaque type is `Opaque(name, type_id, args)`, whose `TypeId` is
+same way an opaque type is `Abstract(name, type_id, args)`, whose `TypeId` is
 the value `Code.type_id` gives, and a builtin opaque type is named as the
 owner of its primitives (`Dict`, not `Builtin.Dict`). Neither id is part of
 the rules: an id is a function of the definition the node already names.

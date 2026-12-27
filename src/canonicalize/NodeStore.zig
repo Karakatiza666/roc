@@ -1146,6 +1146,7 @@ literal_dispatch_plans: collections.SafeList(LiteralDispatchPlan), // Checked li
 literal_pattern_contexts: collections.SafeList(LiteralPatternContext),
 code_reification_sites: collections.SafeList(CodeReificationSite), // Function expressions the checker reified into a `Code`
 code_identity_uses: collections.SafeList(CodeIdentityUse), // Calls of `Code.prim`, `Code.type_id` and `Code.ty_of` the checker accepted
+code_identity_calls: collections.SafeList(CodeIdentityCall), // Identity calls canonicalization found, in node order
 interpolation_data: collections.SafeList(InterpolationData), // Canonical and checked data owned by interpolation expressions
 span2_data: collections.SafeList(Span2), // Typed storage for (start, len) span pairs
 span_with_node_data: collections.SafeList(SpanWithNode), // Typed storage for (start, len, node) triples
@@ -1421,6 +1422,22 @@ pub const CodeIdentityUse = extern struct {
     kind_padding: [3]u8 = .{ 0, 0, 0 },
 
     pub const Kind = enum(u8) { prim, type_id, ty_of };
+};
+
+/// A call that canonicalization found to be a Code identity call: one
+/// argument, and a callee that is the lookup of `Code.prim`, `Code.type_id`
+/// or `Code.ty_of` through the builtin import (design.md "Code
+/// Reification"). Capture planning and checking read this record, so they
+/// agree on which calls are identity calls.
+pub const CodeIdentityCall = extern struct {
+    /// The call.
+    call: u32,
+    /// Its one argument.
+    arg: u32,
+    kind: CodeIdentityUse.Kind,
+    /// Written so the record's tail bytes are the same on every build: this
+    /// list is serialized into the module cache.
+    kind_padding: [3]u8 = .{ 0, 0, 0 },
 };
 
 comptime {
@@ -2100,6 +2117,47 @@ pub fn recordCodeIdentityUse(store: *NodeStore, call: Node.Idx, arg: Node.Idx, k
         .arg = @backingInt(arg),
         .kind = kind,
     });
+}
+
+/// Record a call that canonicalization found to be a Code identity call.
+/// Canonicalization builds calls in node order, so the list stays sorted.
+pub fn recordCodeIdentityCall(store: *NodeStore, call: Node.Idx, arg: Node.Idx, kind: CodeIdentityUse.Kind) Allocator.Error!void {
+    const items = store.code_identity_calls.items();
+    std.debug.assert(items.len == 0 or items[items.len - 1].call < @backingInt(call));
+    _ = try store.code_identity_calls.append(store.gpa, .{
+        .call = @backingInt(call),
+        .arg = @backingInt(arg),
+        .kind = kind,
+    });
+}
+
+fn codeIdentityCallAt(store: *const NodeStore, call: Node.Idx) ?CodeIdentityCall {
+    const items = store.code_identity_calls.items();
+    const raw = @backingInt(call);
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (items[mid].call < raw) lo = mid + 1 else hi = mid;
+    }
+    if (lo < items.len and items[lo].call == raw) return items[lo];
+    return null;
+}
+
+/// The kind of the identity call at `call`, when canonicalization recorded
+/// one there.
+pub fn codeIdentityCallKind(store: *const NodeStore, call: Node.Idx) ?CodeIdentityUse.Kind {
+    return if (store.codeIdentityCallAt(call)) |found| found.kind else null;
+}
+
+/// Whether `func` is the callee of a recorded identity call.
+pub fn isCodeIdentityCallee(store: *const NodeStore, func: Node.Idx) bool {
+    for (store.code_identity_calls.items()) |found| {
+        const call: CIR.Expr.Idx = @fromBackingInt(found.call);
+        const expr = store.getExpr(call);
+        if (expr == .e_call and @backingInt(expr.e_call.func) == @backingInt(func)) return true;
+    }
+    return false;
 }
 
 /// Every call of `Code.prim` and `Code.type_id` the checker accepted, in the
@@ -6664,6 +6722,7 @@ pub const Serialized = extern struct {
     literal_pattern_contexts: collections.SafeList(LiteralPatternContext).Serialized,
     code_reification_sites: collections.SafeList(CodeReificationSite).Serialized,
     code_identity_uses: collections.SafeList(CodeIdentityUse).Serialized,
+    code_identity_calls: collections.SafeList(CodeIdentityCall).Serialized,
     interpolation_data: collections.SafeList(InterpolationData).Serialized,
     nodes: Node.List.Serialized,
     replaced_source_nodes: Node.List.Serialized,

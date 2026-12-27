@@ -5,7 +5,8 @@
 //! The description step of a module computes the compile-time value of each
 //! `Code` site and identity call of the module, the instance table of each
 //! closing use, the input slots of each bound call, and the bound entry of
-//! each bound literal root. It writes them here and into the module's
+//! each bound literal root, and the table of each instance root at a
+//! forward edge. It writes them here and into the module's
 //! `ConstStore`, and nothing else writes them. Checking and publication
 //! write nothing here. Lowering reads this column where it reads the other
 //! evaluation output.
@@ -21,6 +22,7 @@
 //! | `tables` | table id, by (template, instance) | its entries and bound entries |
 //! | `bindings` | bound call node, ascending | input slots, or a refusal |
 //! | `root_bounds` | compile-time root, ascending | a bound entry |
+//! | `root_tables` | compile-time root, ascending | a table, or a refusal |
 //! | `implicit_instances` | descriptor method and owner type (Q17) | a table, or a refusal |
 //! | `provenance` | site key | where each node of a description came from |
 
@@ -171,6 +173,10 @@ pub const CodeEdge = union(enum(u8)) {
     /// (`checked_artifact.LiteralEdge.implicit`): the instance root at that
     /// type reads this table.
     implicit: u32,
+    /// The bare lookup a pattern root's body matches, as an edge of that root
+    /// alone (`checked_artifact.LiteralEdge.pattern_base`): the root reads
+    /// this table.
+    pattern_base: checked_artifact.ComptimeRootId,
 
     /// The Code edge of a literal root's or a literal requirement's edge.
     pub fn ofLiteralEdge(edge: checked_artifact.LiteralEdge) CodeEdge {
@@ -182,12 +188,13 @@ pub const CodeEdge = union(enum(u8)) {
             .derivation_call => |call| .{ .derivation_call = call },
             .canonical => |template| .{ .canonical = template },
             .implicit => |index| .{ .implicit = index },
+            .pattern_base => |root| .{ .pattern_base = root },
         };
     }
 };
 
 /// The kind of a `CodeEdge`, as `EdgeKey` stores it.
-pub const EdgeKind = enum(u32) { node, use, requirement, derivation_call, canonical, implicit };
+pub const EdgeKind = enum(u32) { node, use, requirement, derivation_call, canonical, implicit, pattern_base };
 
 /// A `CodeEdge` as a cached record stores it: a use by its expression, an
 /// evidence node by its id, a platform requirement by its requires index, a
@@ -205,6 +212,7 @@ pub const EdgeKey = extern struct {
             .derivation_call => |call| .{ .kind = .derivation_call, .first = @backingInt(call.derivation), .second = @backingInt(call.node) },
             .canonical => |template| .{ .kind = .canonical, .first = @backingInt(template) },
             .implicit => |index| .{ .kind = .implicit, .first = index },
+            .pattern_base => |root| .{ .kind = .pattern_base, .first = @backingInt(root) },
             .literal => invariant("a literal is no edge a table is keyed by"),
         };
     }
@@ -342,6 +350,14 @@ pub const RootBoundRecord = extern struct {
     entry: u32,
 };
 
+/// The table an instance root at a forward edge reads: its constant's
+/// table at the root's type (design.md "Code Instance Tables").
+pub const RootTableRecord = extern struct {
+    root: ComptimeRootId,
+    outcome: Outcome,
+    table: TableId,
+};
+
 /// The code descriptions of one module.
 pub const CodeOutput = struct {
     state: State = .pending,
@@ -360,6 +376,8 @@ pub const CodeOutput = struct {
     bindings: collections.SafeList(BindingRecord) = .{},
     /// Sorted by root.
     root_bounds: collections.SafeList(RootBoundRecord) = .{},
+    /// Sorted by root.
+    root_tables: collections.SafeList(RootTableRecord) = .{},
     slots: collections.SafeList(CheckedCodeSlot) = .{},
     slot_steps: collections.SafeList(CheckedCodeSlotStep) = .{},
     /// Words of `checked_artifact.CodeValueShape`.
@@ -374,9 +392,12 @@ pub const CodeOutput = struct {
     owner_member_terms: collections.SafeList(u32) = .{},
     owner_modules: collections.SafeList(CheckedModuleArtifactKey) = .{},
     provenance: CodeProvenanceTable = .{},
+    /// Process-local: whether `edge_tables` holds a refusal. Set when the
+    /// output becomes complete (`sealEdgeRefusals`).
+    refuses_edge: bool = false,
 
     /// Process-local: a cached output is complete (`Serialized.deserialize`).
-    pub const serde_transient_fields = [_][]const u8{"state"};
+    pub const serde_transient_fields = [_][]const u8{ "state", "refuses_edge" };
 
     pub const Serialized = extern struct {
         sites: SerializedSlice(SiteRecord) = .{},
@@ -388,6 +409,7 @@ pub const CodeOutput = struct {
         first_slots: SerializedSlice(u32) = .{},
         bindings: SerializedSlice(BindingRecord) = .{},
         root_bounds: SerializedSlice(RootBoundRecord) = .{},
+        root_tables: SerializedSlice(RootTableRecord) = .{},
         slots: SerializedSlice(CheckedCodeSlot) = .{},
         slot_steps: SerializedSlice(CheckedCodeSlotStep) = .{},
         slot_shapes: SerializedSlice(u32) = .{},
@@ -414,6 +436,7 @@ pub const CodeOutput = struct {
         pub fn deserialize(self: *const @This(), base_addr: usize) CodeOutput {
             var output = Serde.deserialize(self, base_addr);
             output.state = .complete;
+            output.sealEdgeRefusals();
             return output;
         }
     };
@@ -456,6 +479,11 @@ pub const CodeOutput = struct {
         for (self.root_bounds.items()) |record| {
             try ascending(&previous, @backingInt(record.root));
             if (record.entry >= self.bound_entries.items().len) return error.CorruptArtifact;
+        }
+        previous = null;
+        for (self.root_tables.items()) |record| {
+            try ascending(&previous, @backingInt(record.root));
+            if (record.outcome == .value) try checkTable(record.table, self.tables.items().len);
         }
         for (self.slots.items()) |slot| {
             try checkSpan(.{ .start = slot.steps_start, .len = slot.steps_len }, self.slot_steps.items().len);
@@ -527,6 +555,21 @@ pub const CodeOutput = struct {
         };
     }
 
+    /// Record whether `edge_tables` holds a refusal. Each writer of a
+    /// complete output calls it once, after `edge_tables` is final.
+    pub fn sealEdgeRefusals(self: *CodeOutput) void {
+        self.refuses_edge = for (self.edge_tables.items()) |record| {
+            if (record.outcome == .refused) break true;
+        } else false;
+    }
+
+    /// Whether some closing edge of the module is refused. When none is,
+    /// `edgeTable` gives no refusal for any edge.
+    pub fn refusesAnyEdge(self: *const CodeOutput) bool {
+        self.assertComplete();
+        return self.refuses_edge;
+    }
+
     /// The table or refusal of the closing edge `edge`, or null for an edge
     /// that is no closing edge: a use or evidence node that selects no
     /// template with an inventory, or a forward edge.
@@ -595,6 +638,14 @@ pub const CodeOutput = struct {
         return self.boundEntry(self.bound_entries.items()[record.entry]);
     }
 
+    /// The table instance root `root` reads, or null for a root whose edge
+    /// is no forward edge, or whose constant has no inventory.
+    pub fn rootTable(self: *const CodeOutput, root: ComptimeRootId) ?Use {
+        self.assertComplete();
+        const record = binarySearch(RootTableRecord, self.root_tables.items(), @backingInt(root), rootTableKey) orelse return null;
+        return useOf(record.outcome, record.table);
+    }
+
     /// The bindings of an owner term (Q17).
     pub fn ownerBindings(self: *const CodeOutput, term: OwnerTermRecord) []const OwnerBindingRecord {
         return self.owner_bindings.items()[term.bindings.start..][0..term.bindings.len];
@@ -655,6 +706,10 @@ pub const CodeOutput = struct {
     }
 
     fn rootKey(record: RootBoundRecord) u32 {
+        return @backingInt(record.root);
+    }
+
+    fn rootTableKey(record: RootTableRecord) u32 {
         return @backingInt(record.root);
     }
 

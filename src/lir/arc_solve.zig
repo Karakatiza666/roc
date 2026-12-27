@@ -565,6 +565,18 @@ pub const Solution = struct {
         return self.merge_source_items[range.start..][0..range.len];
     }
 
+    /// Adopts the statements that dismantle rewrote after the solve. Each
+    /// one is a complete field read that dismantle materialized as an alias,
+    /// so it reads the representative and not the container. The use-order
+    /// topology exists from before the rewrite, so this rebuilds its read
+    /// rows. A transfer edge out of the representative's ownership place
+    /// must see the alias's later uses (design.md "Ownership").
+    pub fn adoptRewrittenReads(self: *Solution, rewritten: []const LIR.CFStmtId) Allocator.Error!void {
+        if (rewritten.len == 0) return;
+        const structure = self.uniqueness_structure orelse return;
+        try structure.rebuildReads();
+    }
+
     /// Adopts the reads dismantle materialized as local aliases of their
     /// committed representative (`alias` -> `representative`), so the borrow
     /// facts describe the rewritten store: a borrowed alias borrows through
@@ -7376,6 +7388,16 @@ const UniquenessStructure = struct {
         self.stmt_to_dense = stmt_to_dense.finish(arena);
         self.topology = topology;
         return self;
+    }
+
+    /// Rebuilds the topology's read rows against the store's current
+    /// statements (`Solution.adoptRewrittenReads`).
+    fn rebuildReads(self: *UniquenessStructure) Allocator.Error!void {
+        const allocator = self.memory.child_allocator;
+        const lists = try allocator.alloc([]const LIR.CFStmtId, self.proc_count);
+        defer allocator.free(lists);
+        for (lists, 0..) |*list, proc_index| list.* = self.proc_stmts.of(proc_index);
+        try self.topology.rebuildReads(allocator, lists);
     }
 
     fn destroy(self: *UniquenessStructure) void {

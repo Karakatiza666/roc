@@ -37,6 +37,17 @@ const AllocationKey = struct {
     node: TreeId,
     ty: ConstTypeId,
     kind: enum(u8) { str, list, boxed },
+
+    /// A mix of the key's words (`frozen_graph.ImageGraphOver` keeps the high
+    /// half of it).
+    pub fn hash(key: AllocationKey) u64 {
+        var mixed: u64 = (@as(u64, @backingInt(key.node)) << 32 | @backingInt(key.ty)) *% 0x9E3779B97F4A7C15;
+        mixed ^= @as(u64, @backingInt(key.kind)) *% 0xC2B2AE3D27D4EB4F;
+        mixed ^= mixed >> 32;
+        mixed *%= 0xD6E8FEB86659FD93;
+        mixed ^= mixed >> 32;
+        return mixed;
+    }
 };
 
 const Graph = frozen_graph.ImageGraphOver(AllocationKey, static_data.ImageLayouts);

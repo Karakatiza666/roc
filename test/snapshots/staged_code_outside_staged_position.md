@@ -335,7 +335,7 @@ NO CHANGE
 				(e-lambda
 					(args
 						(p-assign (ident "x")))
-					(e-dispatch-call (method "times") (constraint-fn-var 533)
+					(e-dispatch-call (method "times") (constraint-fn-var 482)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "x"))))

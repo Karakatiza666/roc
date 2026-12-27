@@ -303,11 +303,13 @@ test "arithmetic a row variable holds about its record or tag union never defaul
         .fn_name = arithmetic_idents.negate,
         .fn_var = undefined,
         .origin = .desugared_unaryop,
+        .runs = true,
     };
     const plus = StaticDispatchConstraint{
         .fn_name = arithmetic_idents.plus,
         .fn_var = undefined,
         .origin = .{ .desugared_binop = .{ .negated = false } },
+        .runs = true,
     };
     const value: types.Var = @fromBackingInt(7);
 

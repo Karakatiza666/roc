@@ -467,7 +467,7 @@ pkg :
 (can-ir
 	(d-let
 		(p-assign (ident "pkg"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-malformed))))
 ~~~

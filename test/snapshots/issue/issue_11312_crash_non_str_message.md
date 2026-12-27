@@ -110,11 +110,11 @@ NO CHANGE
 		(p-assign (ident "rDsult"))
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 234)
+				(e-call (constraint-fn-var 388)
 					(e-lookup-local
 						(p-assign (ident "poly")))))
 			(rhs
-				(e-call (constraint-fn-var 238)
+				(e-call (constraint-fn-var 392)
 					(e-lookup-local
 						(p-assign (ident "poly"))))))))
 ~~~

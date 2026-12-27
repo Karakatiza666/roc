@@ -15,7 +15,7 @@
 //! | 1 | refused methods (`codeInventories` slot, Q17) | none | each refusal |
 //! | 2 | identity calls, node order | `identities` | each refusal |
 //! | 3 | sites, node order | `sites` | each refusal |
-//! | 4 | closing edges: uses in node order, then requirements by requires index, then evidence node and contract call edges | `edge_tables`, `tables`, `root_bounds` | each refusal |
+//! | 4 | closing edges: uses in node order, then requirements by requires index, then evidence node and contract call edges, then instance roots at forward edges | `edge_tables`, `tables`, `root_bounds`, `root_tables` | each refusal of a closing edge |
 //! | 5 | bound inputs, site order | `bindings`, refused `sites` | each refused site |
 
 const std = @import("std");
@@ -259,6 +259,7 @@ const OutputBuilder = struct {
     first_slots: std.ArrayList(u32) = .empty,
     bindings: std.ArrayList(code_output.BindingRecord) = .empty,
     root_bounds: std.ArrayList(code_output.RootBoundRecord) = .empty,
+    root_tables: std.ArrayList(code_output.RootTableRecord) = .empty,
     slots: std.ArrayList(checked.CheckedCodeSlot) = .empty,
     slot_steps: std.ArrayList(checked.CheckedCodeSlotStep) = .empty,
     slot_shapes: std.ArrayList(u32) = .empty,
@@ -301,6 +302,11 @@ const OutputBuilder = struct {
             .first_slots = .{ .start = entry.first_slots.start, .len = entry.first_slots.len },
         });
         for (tables.root_bounds) |bound| try self.root_bounds.append(gpa, .{ .root = bound.root, .entry = bound.entry });
+        for (tables.root_tables) |root_table| try self.root_tables.append(gpa, .{
+            .root = root_table.root,
+            .outcome = if (root_table.refused) .refused else .value,
+            .table = if (root_table.refused) code_output.refused_table else @fromBackingInt(root_table.table),
+        });
         for (tables.implicit_instances, implicit_refused) |instance, is_refused| try self.implicit_instances.append(gpa, .{
             .method = instance.method,
             .outcome = if (is_refused) .refused else .value,
@@ -392,7 +398,8 @@ const OutputBuilder = struct {
                 return @backingInt(a.call) < @backingInt(b.call);
             }
         }.lessThan);
-        // The identity outcomes and the root bounds come sorted.
+        // The identity outcomes, the root bounds and the root tables come
+        // sorted.
         var output: CodeOutput = .{};
         errdefer output.deinit(allocator);
         output.sites = .fromOwnedSlice(try allocator.dupe(code_output.SiteRecord, self.sites.items));
@@ -404,6 +411,7 @@ const OutputBuilder = struct {
         output.first_slots = .fromOwnedSlice(try allocator.dupe(u32, self.first_slots.items));
         output.bindings = .fromOwnedSlice(try allocator.dupe(code_output.BindingRecord, self.bindings.items));
         output.root_bounds = .fromOwnedSlice(try allocator.dupe(code_output.RootBoundRecord, self.root_bounds.items));
+        output.root_tables = .fromOwnedSlice(try allocator.dupe(code_output.RootTableRecord, self.root_tables.items));
         output.slots = .fromOwnedSlice(try allocator.dupe(checked.CheckedCodeSlot, self.slots.items));
         output.slot_steps = .fromOwnedSlice(try allocator.dupe(checked.CheckedCodeSlotStep, self.slot_steps.items));
         output.slot_shapes = .fromOwnedSlice(try allocator.dupe(u32, self.slot_shapes.items));
@@ -416,6 +424,7 @@ const OutputBuilder = struct {
         output.owner_modules = .fromOwnedSlice(try allocator.dupe(checked.CheckedModuleArtifactKey, self.owner_modules.items));
         output.provenance = try code_output.CodeProvenanceTable.init(allocator, provenance);
         output.state = .complete;
+        output.sealEdgeRefusals();
         if (builtin.mode == .debug) output.validate() catch invariant("the description step wrote an inconsistent output");
         return output;
     }

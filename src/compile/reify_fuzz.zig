@@ -13,7 +13,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const can = @import("can");
 const check = @import("check");
 const reify = @import("reify");
@@ -373,7 +373,7 @@ fn runGenerated(ctx: CoreCtx, builtins: *eval.BuiltinModules, dir: std.Io.Dir, c
         1,
         roc_target.RocTarget.detectNative(),
         builtins,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         ctx,
         .lss,
