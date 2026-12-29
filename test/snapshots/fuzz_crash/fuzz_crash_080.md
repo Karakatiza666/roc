@@ -83,7 +83,7 @@ c : L
 (can-ir
 	(d-let
 		(p-assign (ident "c"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-malformed)
 			(where

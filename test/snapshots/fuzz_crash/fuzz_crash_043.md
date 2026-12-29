@@ -146,7 +146,7 @@ o :
 (can-ir
 	(d-let
 		(p-assign (ident "o"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-malformed))))
 ~~~

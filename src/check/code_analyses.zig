@@ -166,7 +166,7 @@ pub const TypeTerms = struct {
 ///
 /// | Slice | One entry per | Holds |
 /// |---|---|---|
-/// | `inventories` | template of this module with instance sites or forward uses, ascending by template | its spans of `entries` and `bound_calls` |
+/// | `inventories` | template or defaulted-field expression of this module with instance sites or forward uses, templates first, each kind ascending | its spans of `entries` and `bound_calls` |
 /// | `entries` | inventory entry, in inventory order | a site or identity call (with its `recipes` index), or a forward use |
 /// | `sites` | instance site or instance identity call of this module, ascending by node | its index in its template's inventory |
 /// | `forwards` | forward edge of this module, ascending by edge | its index in its holder's inventory |
@@ -180,14 +180,57 @@ pub const TypeTerms = struct {
 /// | `bound_leaves` | leaf of a bound call, in leaf order | the binder pattern of this module |
 /// | `refusals` | site or identity call no closing use can describe | the refusal, which the description step reports |
 /// | `refused_methods` | method of this module the compiler calls with no written use, bound to a template of another module that has an inventory | the method's key and the refusal, which the description step reports |
+/// | `refused_parsers` | parser contract that fills a default with an inventory | the refusal, which the description step reports |
 /// | `implicits` | `implicit` entry, in entry order | the descriptor method and its owner type's `terms` index |
 /// | `terms` | owner type of an `implicit` entry | the type with what its variables stand for |
 /// | `closing_edges` | edge of a use, or of a use's evidence, that the module scan records, ascending | its key: the description step can close only these edges |
 pub const CodeInventories = struct {
     pub const none: u32 = std.math.maxInt(u32);
 
-    pub const Inventory = struct {
+    /// The scheme whose body holds an inventory's entries: a template, or a
+    /// defaulted-field expression by its index of the module's
+    /// `default_schemes` (design.md "Defaulted Fields"). A generalized local
+    /// scope is in its template's inventory.
+    pub const Holder = union(enum(u8)) {
         template: CheckedProcedureTemplateId,
+        default: u32,
+
+        /// Templates first, each kind by its id.
+        pub fn order(a: Holder, b: Holder) std.math.Order {
+            const kinds = std.math.order(@backingInt(std.meta.activeTag(a)), @backingInt(std.meta.activeTag(b)));
+            if (kinds != .eq) return kinds;
+            return std.math.order(a.id(), b.id());
+        }
+
+        pub fn id(self: Holder) u32 {
+            return switch (self) {
+                .template => |template| @backingInt(template),
+                .default => |default| default,
+            };
+        }
+
+        pub fn eql(a: Holder, b: Holder) bool {
+            return order(a, b) == .eq;
+        }
+
+        /// The holder a table serves.
+        pub fn ofTable(served: code_output.TableTemplate) Holder {
+            return switch (served.kind) {
+                .template => .{ .template = @fromBackingInt(served.template) },
+                .default => .{ .default = served.template },
+            };
+        }
+
+        pub fn kind(self: Holder) code_output.HolderKind {
+            return switch (self) {
+                .template => .template,
+                .default => .default,
+            };
+        }
+    };
+
+    pub const Inventory = struct {
+        holder: Holder,
         /// A span of `entries`.
         entries: Span,
         /// The template's generic bound calls, a span of `bound_calls`.
@@ -325,6 +368,9 @@ pub const CodeInventories = struct {
     refusals: []const Refusal = &.{},
     /// In method registry order.
     refused_methods: []const RefusedMethod = &.{},
+    /// The parser contracts a derived parser fills a default with an
+    /// inventory in (decision D2), in body order of their first use.
+    refused_parsers: []const code_reifier.Rejection = &.{},
     /// One per `implicit` entry, in entry order.
     implicits: []const Implicit = &.{},
     /// The owner types of `implicits`, in this module's store.
@@ -350,9 +396,20 @@ pub const CodeInventories = struct {
 
     /// The inventory of `template`, or null for a template with none.
     pub fn inventoryOf(self: *const CodeInventories, template: CheckedProcedureTemplateId) ?Inventory {
-        const index = std.sort.binarySearch(Inventory, self.inventories, template, struct {
-            fn order(key: CheckedProcedureTemplateId, item: Inventory) std.math.Order {
-                return std.math.order(@backingInt(key), @backingInt(item.template));
+        return self.holderInventory(.{ .template = template });
+    }
+
+    /// The inventory of the defaulted-field expression `default` (its index
+    /// of the module's `default_schemes`), or null for a default with none.
+    pub fn defaultInventoryOf(self: *const CodeInventories, default: u32) ?Inventory {
+        return self.holderInventory(.{ .default = default });
+    }
+
+    /// The inventory of `holder`, or null for a holder with none.
+    pub fn holderInventory(self: *const CodeInventories, holder: Holder) ?Inventory {
+        const index = std.sort.binarySearch(Inventory, self.inventories, holder, struct {
+            fn order(key: Holder, item: Inventory) std.math.Order {
+                return Holder.order(key, item.holder);
             }
         }.order) orelse return null;
         return self.inventories[index];
@@ -445,6 +502,7 @@ pub const CodeInventories = struct {
         allocator.free(self.bound_leaves);
         allocator.free(self.refusals);
         allocator.free(self.refused_methods);
+        allocator.free(self.refused_parsers);
         allocator.free(self.implicits);
         self.terms.deinit(allocator);
         allocator.free(self.closing_edges);

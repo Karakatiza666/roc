@@ -10,6 +10,7 @@ const reporting = @import("reporting");
 const collections = @import("collections");
 const queries = @import("cir_queries.zig");
 const position = @import("position.zig");
+const StagedDocument = @import("staged_document.zig").StagedDocument;
 const module_lookup = @import("module_lookup.zig");
 const CirVisitor = @import("cir_visitor.zig").CirVisitor;
 const VisitAction = @import("cir_visitor.zig").VisitAction;
@@ -347,10 +348,21 @@ pub const Index = struct {
 
     /// Whether the edited document has an error the original did not. Checking
     /// finds some errors, such as a missing method, that no source node records.
-    pub fn addsErrors(self: *const Index, candidate: *const Index, edit_: *const Edit, before: []const ErrorSite, after: []const ErrorSite) Allocator.Error!bool {
-        const old = try sortedErrors(self.allocator, self.env.common.source, before, edit_);
+    /// `staged` and `candidate_staged` are set when the document was checked
+    /// as a staged app: its reports then count positions in the document,
+    /// not in the module.
+    pub fn addsErrors(
+        self: *const Index,
+        candidate: *const Index,
+        edit_: *const Edit,
+        before: []const ErrorSite,
+        after: []const ErrorSite,
+        staged: ?*const StagedDocument,
+        candidate_staged: ?*const StagedDocument,
+    ) Allocator.Error!bool {
+        const old = try sortedErrors(self.allocator, self.env.common.source, staged, before, edit_);
         defer self.allocator.free(old);
-        const new = try sortedErrors(self.allocator, candidate.env.common.source, after, null);
+        const new = try sortedErrors(self.allocator, candidate.env.common.source, candidate_staged, after, null);
         defer self.allocator.free(new);
         var next: usize = 0;
         for (new) |err| {
@@ -382,8 +394,9 @@ pub const Index = struct {
 
     /// `errors` in a fixed order, those in the document moved to where `edit_`
     /// puts them.
-    fn sortedErrors(allocator: Allocator, source: []const u8, errors: []const ErrorSite, edit_: ?*const Edit) Allocator.Error![]LocatedError {
-        var line_starts = try base.RegionInfo.findLineStarts(allocator, source);
+    fn sortedErrors(allocator: Allocator, source: []const u8, staged: ?*const StagedDocument, errors: []const ErrorSite, edit_: ?*const Edit) Allocator.Error![]LocatedError {
+        const report_source = if (staged) |document| document.staged.original_source else source;
+        var line_starts = try base.RegionInfo.findLineStarts(allocator, report_source);
         defer line_starts.deinit(allocator);
         const lines = line_starts.items();
         const result = try allocator.alloc(LocatedError, errors.len);
@@ -399,6 +412,10 @@ pub const Index = struct {
             var region = Region.from_raw_offsets(
                 lines[info.start_line_idx - 1] + info.start_col_idx - 1,
                 lines[info.end_line_idx - 1] + info.end_col_idx - 1,
+            );
+            if (staged) |document| region = Region.from_raw_offsets(
+                document.reportOffset(region.start.offset),
+                document.reportOffset(region.end.offset),
             );
             if (edit_) |change| region = change.mapRegion(region);
             located.start = .{ 0, region.start.offset };
@@ -440,7 +457,8 @@ pub const Edit = struct {
         return low;
     }
 
-    fn mapOffset(self: *const Edit, offset: u32) u32 {
+    /// Where the source at `offset` is after the edit.
+    pub fn mapOffset(self: *const Edit, offset: u32) u32 {
         const count = self.editsBefore(offset);
         if (count == 0) return offset;
         const change = self.regions.items[count - 1];

@@ -567,7 +567,39 @@ pub const Constants = struct {
     /// 283: a stored function value's recipe names a polymorphic constant
     ///      instance it restores by the constant and the closed type, not
     ///      by the root that held it (`stored_fn.Tag.constant_instance`).
-    pub const CACHE_VERSION = 283;
+    /// 284: the reify fork on the nightly 2026-12-08 base, whose checked
+    ///      artifact has one more relocatable pointer than 283's.
+    /// 285: a checked module no longer records the literal arguments of
+    ///      canonical instantiations: upstream reads a forwarded instance
+    ///      at its decided variables (roc-lang/roc#13598).
+    /// 286: the reify fork on the nightly 2026-12-17 base, whose entries
+    ///      hold the upstream changes 214 and 215.
+    /// 287: the reify fork on the nightly 2026-12-24 base, whose entries
+    ///      hold the upstream changes 216 to 221. A Code edge has the
+    ///      `pattern_base` kind, and a stored function names a callable
+    ///      evaluation entry by its binding alone, as upstream does.
+    /// 288: the module env holds `NodeStore.code_identity_calls`, the
+    ///      Code identity calls that canonicalization records.
+    /// 289: implicit literal edges record the scheme that holds them, and
+    ///      a template's Code inventory has an entry for each held edge.
+    /// 290: the reify fork on the nightly 2026-12-25 base, whose entries
+    ///      hold the upstream change 222.
+    /// 291: the code output records the table of each instance root at a
+    ///      forward edge (`root_tables`).
+    /// 292: the reify fork on the nightly 2026-12-26 base, whose entries
+    ///      hold the upstream changes 223 and 224. A published definition
+    ///      can be `Definition.Use.intrinsic`, the module env holds
+    ///      `reify_exports`, and the checking dependency digest covers each
+    ///      published definition's reify facts.
+    /// 294: the reify fork on the upstream main 23ebd0ab79 base, whose
+    ///      entries hold the upstream changes 225 to 229.
+    /// 295: a generic bound call whose hoist frame has a promotion proof
+    ///      marks its sites `sites_only`, a comparison contract's call is a
+    ///      node edge, and a callable entry's stored recipe names its
+    ///      binding's module in both module words.
+    /// 296: a field default is a Code table holder: a table records its
+    ///      holder's kind, and an omission has a table or a forward entry.
+    pub const CACHE_VERSION = 296;
 };
 
 /// Configuration for the Roc cache system.

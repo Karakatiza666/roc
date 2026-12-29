@@ -91,7 +91,7 @@ decode_things # After member name
 (can-ir
 	(d-let
 		(p-assign (ident "decode_things"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "List") (builtin)

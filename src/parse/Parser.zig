@@ -1091,6 +1091,48 @@ pub fn pushMalformed(self: *Parser, comptime T: type, tag: AST.Diagnostic.Tag, s
     return try self.addMalformedNode(T, tag, diagnostic_region, .{ .start = start, .end = self.pos });
 }
 
+/// Report a list, tuple, argument list or record that does not close where
+/// it must, and step past the token that is there. `node_start` is its first
+/// token and `open` is its bracket.
+///
+/// Its items that hold an access with nothing after its dot are complete
+/// syntax, so an `unclosed` node keeps them. Without such an item the result
+/// is a malformed node.
+fn finishUnclosed(
+    self: *Parser,
+    reason: AST.Diagnostic.Tag,
+    node_start: TokenIdx,
+    open: TokenIdx,
+) std.mem.Allocator.Error!AST.Expr.Idx {
+    if (self.expr_kernel_scratch.unfinished_accesses.since(open).len == 0) {
+        return try self.pushMalformed(AST.Expr.Idx, reason, self.pos);
+    }
+    const error_pos = self.pos;
+    if (self.peek() != .EndOfFile) self.advance();
+    try self.pushDiagnostic(reason, .{ .start = error_pos, .end = error_pos + 1 });
+    return try self.addUnclosed(reason, node_start, open);
+}
+
+/// Commit the `unclosed` node of the bracket at `open`, which ends before the
+/// current token. The bracket has an item that holds an unfinished access.
+fn addUnclosed(
+    self: *Parser,
+    reason: AST.Diagnostic.Tag,
+    node_start: TokenIdx,
+    open: TokenIdx,
+) std.mem.Allocator.Error!AST.Expr.Idx {
+    const unfinished = &self.expr_kernel_scratch.unfinished_accesses;
+    const scratch_top = self.store.scratchTop(AST.Expr);
+    for (unfinished.since(open)) |entry| try self.store.addScratch(AST.Expr, entry.expr);
+    const expr = try self.store.addExpr(.{ .unclosed = .{
+        .items = try self.store.spanFrom(AST.Expr, scratch_top),
+        .reason = reason,
+        .region = .{ .start = node_start, .end = self.pos },
+    } });
+    unfinished.complete(open, expr);
+    return expr;
+}
+
 /// Report a malformed construct at an explicit token.
 ///
 /// The diagnostic covers exactly the token at `error_pos`, and the malformed
@@ -2963,6 +3005,10 @@ const ExprCollectionResult = union(enum) {
 
 const ExprCollectionState = struct {
     start: Token.Idx,
+    /// The bracket the collection opened with.
+    open: Token.Idx,
+    /// The first token of the item being parsed.
+    item_start: Token.Idx = undefined,
     min_bp: ?u8,
     scratch_top: u32,
     end_token: Token.Tag,
@@ -3372,8 +3418,57 @@ const OpenSyntaxStack = struct {
     }
 };
 
+/// The expressions parsed so far that hold an access with nothing after its
+/// dot, in source order. An item of a list, tuple, argument list or record
+/// replaces the accesses inside it when it is complete, so an entry at or
+/// after a bracket that is still open is a whole item of that bracket. A
+/// bracket that never closes keeps those items (`finishUnclosed`).
+const UnfinishedAccesses = struct {
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        /// The first token of `expr`, or a later one before its first
+        /// unfinished access.
+        start: Token.Idx,
+        expr: AST.Expr.Idx,
+    };
+
+    fn deinit(self: *UnfinishedAccesses, allocator: std.mem.Allocator) void {
+        self.entries.deinit(allocator);
+    }
+
+    fn clearRetainingCapacity(self: *UnfinishedAccesses) void {
+        self.entries.clearRetainingCapacity();
+    }
+
+    fn isEmpty(self: *const UnfinishedAccesses) bool {
+        return self.entries.items.len == 0;
+    }
+
+    fn add(self: *UnfinishedAccesses, allocator: std.mem.Allocator, start: Token.Idx, expr: AST.Expr.Idx) std.mem.Allocator.Error!void {
+        try self.entries.append(allocator, .{ .start = start, .expr = expr });
+    }
+
+    /// The entries that start at `start` or after it.
+    fn since(self: *const UnfinishedAccesses, start: Token.Idx) []const Entry {
+        var first = self.entries.items.len;
+        while (first > 0 and self.entries.items[first - 1].start >= start) first -= 1;
+        return self.entries.items[first..];
+    }
+
+    /// `expr`, whose first token is `start`, is complete. It replaces the
+    /// entries inside it.
+    fn complete(self: *UnfinishedAccesses, start: Token.Idx, expr: AST.Expr.Idx) void {
+        const inside = self.since(start);
+        if (inside.len == 0) return;
+        self.entries.shrinkRetainingCapacity(self.entries.items.len - inside.len + 1);
+        self.entries.items[self.entries.items.len - 1] = .{ .start = start, .expr = expr };
+    }
+};
+
 const ParserKernelScratch = struct {
     open_syntax: OpenSyntaxStack = .{},
+    unfinished_accesses: UnfinishedAccesses = .{},
     collections: ExprCollectionStack = .{},
     binary_rhs: ExprBinaryRhsStack = .{},
     lambda_body: ExprLambdaBodyStack = .{},
@@ -3593,6 +3688,13 @@ fn readWhereAliasQualificationChain(self: *Parser) std.mem.Allocator.Error!Quali
     };
 }
 
+/// Whether `expr` stands for text that was reported in place of an
+/// expression. An `unclosed` node does so like a malformed one.
+fn isReportedExpr(self: *const Parser, expr: AST.Expr.Idx) bool {
+    const tag = self.store.nodes.field(.tag)[@backingInt(expr)];
+    return tag == .malformed or tag == .unclosed;
+}
+
 /// Whether `expr` is a literal that could take a type suffix, wrapped in one
 /// or more pairs of parentheses, as in `(1)`. A type suffix after it, as in
 /// `(1).U64`, belongs directly on the literal.
@@ -3639,6 +3741,7 @@ fn isParenthesizedLiteral(self: *Parser, expr: AST.Expr.Idx) bool {
         .tuple,
         .tuple_access,
         .incomplete_access,
+        .unclosed,
         .typed_frac,
         .typed_int,
         .typed_multiline_string,
@@ -3762,6 +3865,7 @@ fn runExprStatementKernel(
     std.debug.assert(expr_scratch.isEmpty());
     defer expr_scratch.clearRetainingCapacity();
     const open_syntax = &expr_scratch.open_syntax;
+    const unfinished_accesses = &expr_scratch.unfinished_accesses;
 
     const ExprLabel = enum {
         prefix,
@@ -4020,6 +4124,7 @@ fn runExprStatementKernel(
                     self.advance();
                     try expr_collections.enter(open_allocator, .{
                         .start = start,
+                        .open = start,
                         .min_bp = expr_state.min_bp,
                         .scratch_top = self.store.scratchTop(AST.Expr),
                         .end_token = .CloseSquare,
@@ -4033,6 +4138,7 @@ fn runExprStatementKernel(
                     self.advance();
                     try expr_collections.enter(open_allocator, .{
                         .start = start,
+                        .open = start,
                         .min_bp = expr_state.min_bp,
                         .scratch_top = self.store.scratchTop(AST.Expr),
                         .end_token = .CloseRound,
@@ -4346,6 +4452,7 @@ fn runExprStatementKernel(
                 self.advance();
                 try expr_collections.enter(open_allocator, .{
                     .start = expr_finish_state.start,
+                    .open = self.pos - 1,
                     .min_bp = null,
                     .scratch_top = self.store.scratchTop(AST.Expr),
                     .end_token = .CloseRound,
@@ -4380,6 +4487,7 @@ fn runExprStatementKernel(
                         self.advance();
                         try expr_collections.enter(open_allocator, .{
                             .start = s,
+                            .open = self.pos - 1,
                             .min_bp = null,
                             .scratch_top = self.store.scratchTop(AST.Expr),
                             .end_token = .CloseRound,
@@ -4437,6 +4545,7 @@ fn runExprStatementKernel(
                     self.advance();
                     try expr_collections.enter(open_allocator, .{
                         .start = expr_finish_state.start,
+                        .open = self.pos - 1,
                         .min_bp = null,
                         .scratch_top = self.store.scratchTop(AST.Expr),
                         .end_token = .CloseRound,
@@ -4538,7 +4647,7 @@ fn runExprStatementKernel(
                     last_expr = expr_finish_state.expr;
                     continue :expr_kernel .complete;
                 }
-                if ((tok == .OpAnd or tok == .OpOr) and self.store.getExpr(expr_finish_state.expr) == .malformed) {
+                if ((tok == .OpAnd or tok == .OpOr) and self.isReportedExpr(expr_finish_state.expr)) {
                     last_expr = expr_finish_state.expr;
                     continue :expr_kernel .complete;
                 }
@@ -4585,6 +4694,7 @@ fn runExprStatementKernel(
                         .expr = expr_finish_state.expr,
                         .region = .{ .start = expr_finish_state.start, .end = self.pos },
                     } });
+                    try unfinished_accesses.add(open_allocator, dot, expr_finish_state.expr);
                     continue :expr_kernel .suffix;
                 }
                 if (tok == .DotStar) {
@@ -4615,6 +4725,7 @@ fn runExprStatementKernel(
                     self.advance();
                     try expr_collections.enter(open_allocator, .{
                         .start = expr_finish_state.start,
+                        .open = self.pos - 1,
                         .min_bp = null,
                         .scratch_top = self.store.scratchTop(AST.Expr),
                         .end_token = .CloseRound,
@@ -4658,6 +4769,7 @@ fn runExprStatementKernel(
                     .expr_collection_item => {
                         open_syntax.popExprMarker(.expr_collection_item);
                         last_expr = null;
+                        unfinished_accesses.complete(expr_collections.active().item_start, completed);
                         try self.store.addScratch(AST.Expr, completed);
                         const after_item = self.peek();
                         if (after_item == .Comma) {
@@ -4748,8 +4860,9 @@ fn runExprStatementKernel(
                     .expr_record_ext => {
                         const state = open_syntax.popExprPayload(.expr_record_ext, ExprRecordExtState);
                         last_expr = null;
+                        unfinished_accesses.complete(state.record_start, completed);
                         if (self.peek() != .Comma) {
-                            const expr = try self.pushMalformed(AST.Expr.Idx, .expected_expr_comma, self.pos);
+                            const expr = try self.finishUnclosed(.expected_expr_comma, state.start, state.record_start);
                             expr_finish_state = .{ .start = state.start, .min_bp = state.min_bp, .expr = expr };
                             continue :expr_kernel .suffix;
                         }
@@ -4793,6 +4906,7 @@ fn runExprStatementKernel(
                     .expr_record_field => {
                         const state = open_syntax.popExprPayload(.expr_record_field, ExprRecordFieldState);
                         last_expr = null;
+                        unfinished_accesses.complete(state.field_start, completed);
                         const field = try self.store.addRecordField(.{
                             .name = state.name,
                             .value = .{ .supplied = completed },
@@ -5214,16 +5328,19 @@ fn runExprStatementKernel(
                     }
                 }
                 const state = expr_collections.leave();
-                const expr = try self.pushMalformed(AST.Expr.Idx, state.close_error, self.pos);
+                // An `unclosed` node keeps its items, so they leave scratch.
+                if (unfinished_accesses.since(state.open).len != 0) self.store.clearScratchFrom(AST.Expr, state.scratch_top);
+                const expr = try self.finishUnclosed(state.close_error, state.start, state.open);
                 expr_finish_state = .{ .start = state.start, .min_bp = state.min_bp orelse 0, .expr = expr };
                 continue :expr_kernel .suffix;
             } else if (self.peek() == .EndOfFile) {
                 const state = expr_collections.leave();
                 self.store.clearScratchFrom(AST.Expr, state.scratch_top);
-                const expr = try self.pushMalformed(AST.Expr.Idx, state.close_error, self.pos);
+                const expr = try self.finishUnclosed(state.close_error, state.start, state.open);
                 expr_finish_state = .{ .start = state.start, .min_bp = state.min_bp orelse 0, .expr = expr };
                 continue :expr_kernel .suffix;
             } else {
+                expr_collections.active().item_start = self.pos;
                 try open_syntax.pushExprMarker(open_allocator, .expr_collection_item);
                 expr_state = .{ .start = self.pos, .min_bp = 0 };
                 continue :expr_kernel .prefix;
@@ -5392,7 +5509,7 @@ fn runExprStatementKernel(
                 continue :expr_kernel .record_finish;
             } else if (self.peek() == .EndOfFile) {
                 self.store.clearScratchFrom(AST.RecordField, expr_record_state.scratch_top);
-                const expr = try self.pushMalformed(AST.Expr.Idx, .expected_expr_close_curly_or_comma, self.pos);
+                const expr = try self.finishUnclosed(.expected_expr_close_curly_or_comma, expr_record_state.start, expr_record_state.record_start);
                 expr_finish_state = .{ .start = expr_record_state.start, .min_bp = expr_record_state.min_bp, .expr = expr };
                 continue :expr_kernel .suffix;
             } else {
@@ -5408,7 +5525,10 @@ fn runExprStatementKernel(
                 // leaving them behind would let an ENCLOSING record's
                 // recordFieldSpanFrom sweep them up as phantom fields.
                 self.store.clearScratchFrom(AST.RecordField, expr_record_state.scratch_top);
-                const expr = try self.store.addMalformed(AST.Expr.Idx, .expected_expr_record_field_name, .{ .start = expr_record_state.start, .end = self.pos });
+                const expr = if (unfinished_accesses.since(expr_record_state.record_start).len != 0)
+                    try self.addUnclosed(.expected_expr_record_field_name, expr_record_state.start, expr_record_state.record_start)
+                else
+                    try self.store.addMalformed(AST.Expr.Idx, .expected_expr_record_field_name, .{ .start = expr_record_state.start, .end = self.pos });
                 expr_finish_state = .{ .start = expr_record_state.start, .min_bp = expr_record_state.min_bp, .expr = expr };
                 continue :expr_kernel .suffix;
             }
@@ -5423,7 +5543,7 @@ fn runExprStatementKernel(
                 continue :expr_kernel .suffix;
             } else {
                 self.store.clearScratchFrom(AST.RecordField, expr_record_state.scratch_top);
-                const expr = try self.pushMalformed(AST.Expr.Idx, .expected_expr_close_curly_or_comma, self.pos);
+                const expr = try self.finishUnclosed(.expected_expr_close_curly_or_comma, expr_record_state.start, expr_record_state.record_start);
                 expr_finish_state = .{ .start = expr_record_state.start, .min_bp = expr_record_state.min_bp, .expr = expr };
                 continue :expr_kernel .suffix;
             }
@@ -6790,7 +6910,7 @@ fn runExprStatementKernel(
                 if (node_tags[@backingInt(completed)] == .expr) {
                     // A malformed expression already has its own report.
                     const expr_node = self.store.nodes.field(.data)[@backingInt(completed)].lhs;
-                    if (node_tags[expr_node] != .malformed) {
+                    if (!self.isReportedExpr(@fromBackingInt(expr_node))) {
                         try self.pushDiagnostic(.associated_block_cannot_have_expression, .{
                             .start = state.statement_pos,
                             .end = self.pos,

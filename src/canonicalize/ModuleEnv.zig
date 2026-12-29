@@ -1270,6 +1270,27 @@ pub const ReifyOnlyFrame = extern struct {
     pub const SafeList = collections.SafeList(@This());
 };
 
+/// What an importer's reify-only report reads about one published
+/// definition of this module (design.md "Reify-Only Definitions"). Checking
+/// writes it once the module is completely checked. Importers read it only
+/// then (`reify_interface.exported`).
+pub const ReifyExport = extern struct {
+    def: CIR.Def.Idx,
+    /// The relative name of the type that owns a method, in
+    /// `reify_only_text`. Empty with `has_owner == 0` for any other
+    /// definition.
+    owner: ReifyOnlyText,
+    has_owner: u32,
+    /// The method's own name, or the definition's identifier.
+    item: ReifyOnlyText,
+    /// For an intrinsic: the frame "<name> is an intrinsic" at its
+    /// declaration. Zeroed with `is_intrinsic == 0` otherwise.
+    intrinsic_frame: ReifyOnlyFrame,
+    is_intrinsic: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+};
+
 /// Checking's import-facing identity and the current content identities that
 /// bind its owner parameters. The digest never substitutes for an implementation
 /// identity. Canonicalized environments have an unpublished dependency.
@@ -1534,9 +1555,13 @@ code_template_defs: collections.SafeList(CIR.Def.Idx),
 reify_only_defs: ReifyOnlyDef.SafeList,
 /// The frames of the chains of `reify_only_defs`.
 reify_only_frames: ReifyOnlyFrame.SafeList,
-/// The text of `reify_only_frames` and the intrinsic names of
-/// `reify_only_defs`.
+/// The text of `reify_only_frames`, the intrinsic names of
+/// `reify_only_defs`, and the names and frames of `reify_exports`.
 reify_only_text: collections.SafeList(u8),
+/// One entry for each published definition, in ascending order of
+/// definition id: what an importer's reify-only report reads about it.
+/// Checking produces it when the module is completely checked.
+reify_exports: ReifyExport.SafeList,
 /// Exact stored-constant eligibility of each global or method callable, published after
 /// checking settles its body. Importers consume this instead of scanning CIR.
 callable_checking_facts: CallableCheckingFact.SafeList,
@@ -1982,6 +2007,7 @@ pub fn initCIRFields(self: *Self, module_name: []const u8) Allocator.Error!void 
     self.reify_only_defs = .{};
     self.reify_only_frames = .{};
     self.reify_only_text = .{};
+    self.reify_exports = .{};
     self.callable_checking_facts = .{};
     self.top_level_def_owners = .{};
     self.checking_dependency = .{};
@@ -2056,6 +2082,7 @@ pub fn initWithSourceDigest(
         .reify_only_defs = .{},
         .reify_only_frames = .{},
         .reify_only_text = .{},
+        .reify_exports = .{},
         .callable_checking_facts = .{},
         .top_level_def_owners = .{},
         .checking_dependency = .{},
@@ -2170,6 +2197,7 @@ pub fn deinit(self: *Self) void {
     self.reify_only_defs.deinit(self.gpa);
     self.reify_only_frames.deinit(self.gpa);
     self.reify_only_text.deinit(self.gpa);
+    self.reify_exports.deinit(self.gpa);
     self.callable_checking_facts.deinit(self.gpa);
     self.top_level_def_owners.deinit(self.gpa);
     self.checking_dependency.deinit(self.gpa);
@@ -2369,6 +2397,54 @@ pub fn setReifyOnlyDefs(
     self.reify_only_text = text_list;
 }
 
+/// Replace the record of what importers read about this module's published
+/// definitions. `exports` must be in ascending order of definition id. Their
+/// text ranges are ranges of `text`, which this appends to
+/// `reify_only_text`, so `setReifyOnlyDefs` comes first.
+pub fn setReifyExports(self: *Self, exports: []const ReifyExport, text: []const u8) std.mem.Allocator.Error!void {
+    const base_len = std.math.cast(u32, self.reify_only_text.len()) orelse return error.OutOfMemory;
+    var list = try ReifyExport.SafeList.initCapacity(self.gpa, exports.len);
+    errdefer list.deinit(self.gpa);
+    for (exports, 0..) |entry, index| {
+        std.debug.assert(index == 0 or @backingInt(exports[index - 1].def) < @backingInt(entry.def));
+        std.debug.assert(@as(u64, entry.owner.start) + entry.owner.len <= text.len);
+        std.debug.assert(@as(u64, entry.item.start) + entry.item.len <= text.len);
+        var moved = entry;
+        moved.owner.start += base_len;
+        moved.item.start += base_len;
+        if (entry.is_intrinsic != 0) {
+            std.debug.assert(@as(u64, entry.intrinsic_frame.text.start) + entry.intrinsic_frame.text.len <= text.len);
+            std.debug.assert(@as(u64, entry.intrinsic_frame.path.start) + entry.intrinsic_frame.path.len <= text.len);
+            moved.intrinsic_frame.text.start += base_len;
+            moved.intrinsic_frame.path.start += base_len;
+        }
+        _ = try list.append(self.gpa, moved);
+    }
+    _ = try self.reify_only_text.appendSlice(self.gpa, text);
+    self.reify_exports.deinit(self.gpa);
+    self.reify_exports = list;
+}
+
+/// The export record of published definition `def_idx`, else null.
+pub fn reifyExport(self: *const Self, def_idx: CIR.Def.Idx) ?ReifyExport {
+    const entries = self.reify_exports.items();
+    const wanted: u32 = @backingInt(def_idx);
+    var low: usize = 0;
+    var high: usize = entries.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        const candidate: u32 = @backingInt(entries[mid].def);
+        if (candidate < wanted) {
+            low = mid + 1;
+        } else if (candidate > wanted) {
+            high = mid;
+        } else {
+            return entries[mid];
+        }
+    }
+    return null;
+}
+
 /// The witness of top-level `def_idx` when it is reify-only, else null.
 pub fn reifyOnlyWitness(self: *const Self, def_idx: CIR.Def.Idx) ?ReifyOnlyWitness {
     const entry = self.reifyOnlyDef(def_idx) orelse return null;
@@ -2566,11 +2642,10 @@ pub fn pushRuntimeErrorExpr(self: *Self, comptime RetIdx: type, reason: CIR.Diag
 
 /// Like `pushRuntimeErrorExpr`, for an expression that evaluates `evaluated`
 /// (`CIR.Expr.e_runtime_error.evaluated`), in order, before it crashes.
-pub fn pushRuntimeErrorExprAfter(self: *Self, reason: CIR.Diagnostic, evaluated: []const CIR.Expr.Idx) std.mem.Allocator.Error!CIR.Expr.Idx {
+pub fn pushRuntimeErrorExprAfter(self: *Self, reason: CIR.Diagnostic, evaluated: CIR.Expr.Span) std.mem.Allocator.Error!CIR.Expr.Idx {
     const diag_idx = try self.store.addDiagnosticUnregistered(reason);
     const region = getDiagnosticRegion(reason);
-    const evaluated_span = try self.store.appendExprSpan(evaluated);
-    const malformed_idx = try self.store.addMalformedAfter(diag_idx, region, evaluated_span);
+    const malformed_idx = try self.store.addMalformedAfter(diag_idx, region, evaluated);
     self.debugAssertArraysInSync();
     return castIdx(Node.Idx, CIR.Expr.Idx, malformed_idx);
 }
@@ -4944,6 +5019,7 @@ pub const Serialized = extern struct {
     reify_only_defs: ReifyOnlyDef.SafeList.Serialized,
     reify_only_frames: ReifyOnlyFrame.SafeList.Serialized,
     reify_only_text: collections.SafeList(u8).Serialized,
+    reify_exports: ReifyExport.SafeList.Serialized,
     callable_checking_facts: CallableCheckingFact.SafeList.Serialized,
     top_level_def_owners: TopLevelDefOwner.SafeList.Serialized,
     checking_dependency: CheckingDependency.Serialized,
@@ -5078,6 +5154,7 @@ pub const Serialized = extern struct {
         try self.reify_only_defs.serialize(&env.reify_only_defs, allocator, writer);
         try self.reify_only_frames.serialize(&env.reify_only_frames, allocator, writer);
         try self.reify_only_text.serialize(&env.reify_only_text, allocator, writer);
+        try self.reify_exports.serialize(&env.reify_exports, allocator, writer);
         try self.callable_checking_facts.serialize(&env.callable_checking_facts, allocator, writer);
         try self.top_level_def_owners.serialize(&env.top_level_def_owners, allocator, writer);
         try self.checking_dependency.serialize(&env.checking_dependency, allocator, writer);
@@ -5233,6 +5310,7 @@ pub const Serialized = extern struct {
             .reify_only_defs = self.reify_only_defs.deserializeInto(base_addr),
             .reify_only_frames = self.reify_only_frames.deserializeInto(base_addr),
             .reify_only_text = self.reify_only_text.deserializeInto(base_addr),
+            .reify_exports = self.reify_exports.deserializeInto(base_addr),
             .callable_checking_facts = self.callable_checking_facts.deserializeInto(base_addr),
             .top_level_def_owners = self.top_level_def_owners.deserializeInto(base_addr),
             .checking_dependency = try self.checking_dependency.deserializeInto(base_addr, gpa, access),
@@ -5807,6 +5885,12 @@ pub fn recordCodeReificationSite(
 /// site at `node_idx` as input slots.
 pub fn markCodeSiteBound(self: *Self, node_idx: Node.Idx, call_idx: Node.Idx, reads: NodeStore.CodeReificationSite.BoundReads, root: NodeStore.CodeReificationSite.BoundRoot) void {
     self.store.markCodeSiteBound(node_idx, call_idx, reads, root);
+}
+
+/// Record that the call at `call_idx` reads nothing at run time but through
+/// its sites: each site it binds becomes `sites_only`.
+pub fn markBoundCallSitesOnly(self: *Self, call_idx: Node.Idx) void {
+    self.store.markBoundCallSitesOnly(call_idx);
 }
 
 /// Record that the value site at `node_idx` was decided after its frame

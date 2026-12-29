@@ -1809,13 +1809,14 @@ pub const GeneratedCodecRenamedVar = struct {
 /// The instantiation edges that evidence reaches (design.md "Literal
 /// Arguments", "Code Instance Tables"): each `direct` node, then the
 /// evidence that node supplies its own target, and each call of each
-/// generated codec contract that a `structural` entry derives, through the
+/// generated contract that a `structural` entry derives, through the
 /// contracts it nests. The literal requirement computation and the Code
 /// reifier both read the edges through this walk. `visitor` gets
 /// `evidenceNode(id, node)` for each node and
-/// `contractCall(derivation, callable_ty, node_id)` for each contract call,
-/// then the walk goes into the evidence of that node. A contract derives
-/// one relation, so the walk visits it once.
+/// `contractCall(derivation, callable_ty, node_id)` for each call of a codec
+/// contract, then the walk goes into the evidence of that node. A call of a
+/// comparison contract is a node: the walk visits it as a direct node. A
+/// contract derives one relation, so the walk visits it once.
 pub const EvidenceEdgeWalk = struct {
     allocator: Allocator,
     plans: *const StaticDispatchPlanTable,
@@ -1885,7 +1886,12 @@ pub const EvidenceEdgeWalk = struct {
             if ((try self.visited_derivations.getOrPut(self.allocator, id)).found_existing) continue;
             const contract = self.plans.generated_codec_derivations.items()[@backingInt(id)];
             for (contract.callsSlice(self.plans)) |call| switch (call.resolution) {
-                .callable => |node_id| {
+                // A comparison's call is at its holder's own types: it is a
+                // node, as a written dispatch is (design.md "Derived
+                // Comparison Evidence").
+                .callable => |node_id| if (contract.kind.isComparison()) {
+                    try self.stack.append(self.allocator, node_id);
+                } else {
                     try visitor.contractCall(id, call.callable_ty, node_id);
                     try self.nested(visitor, self.plans.evidenceNode(node_id));
                 },

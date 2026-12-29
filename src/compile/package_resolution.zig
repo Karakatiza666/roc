@@ -2501,6 +2501,7 @@ fn appendPlatformDep(
         .method_call,
         .tuple_access,
         .incomplete_access,
+        .unclosed,
         .arrow_call,
         .var_update_call,
         .bin_op,

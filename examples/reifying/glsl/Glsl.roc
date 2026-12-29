@@ -222,7 +222,7 @@ Glsl :: {}.{
 			Err(_) => Glsl.kind_for(backing)
 		}
 		Recursive(name) => Err(BadType("`${name}` reaches itself, and GLSL 330 has no recursive type"))
-		Opaque("Glsl.Sampler", _, _) => Ok(Kind.Sampler2D)
+		Abstract("Glsl.Sampler", _, _) => Ok(Kind.Sampler2D)
 		Tuple(elems) => match elems.len() {
 			2 => Ok(Kind.Vec2)
 			3 => Ok(Kind.Vec3)

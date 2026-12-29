@@ -73,7 +73,9 @@ pub const Selection = struct {
     /// when it is a pending site. Capacity for that is reserved by `selectFrame`, so
     /// this cannot fail. `expr_root_candidate` tells that the frame became
     /// an expression root candidate, or is the whole right side of a
-    /// polymorphic constant, and reads no local binding root.
+    /// polymorphic constant, and has no pending promotion proof. The checker
+    /// decides a candidate with a proof after promotion settles
+    /// (`Check.finalizeBoundCallPromotions`).
     pub fn commit(
         self: Selection,
         cir: *ModuleEnv,

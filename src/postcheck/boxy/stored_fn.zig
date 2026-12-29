@@ -1813,8 +1813,10 @@ const Encoder = struct {
                 try self.bytes.append(self.allocator, @backingInt(kind));
             },
             .callable_eval_entry => |binding| {
+                // The key names its module: the entry is a worker of it.
+                std.debug.assert(record.module == binding.module);
                 try self.tag(.callable_eval_entry);
-                try self.module(self.store_module orelse record.module);
+                try self.module(binding.module);
                 try self.module(binding.module);
                 try self.word(@backingInt(binding.template));
             },
@@ -2190,10 +2192,13 @@ const Decoder = struct {
                 return try program.crashDictionaryWorker(module_index, @fromBackingInt(@intCast(self.byte())));
             },
             .callable_eval_entry => {
+                // The entry is a worker of its binding's module, and the
+                // recipe writes that module twice.
                 const module_index = self.module();
                 const binding_module = self.module();
+                std.debug.assert(module_index == binding_module);
                 const binding_template: checked.CallableEvalTemplateId = @fromBackingInt(self.word());
-                return try program.callableEvalEntryWorker(module_index, .{ .module = binding_module, .template = binding_template });
+                return try program.callableEvalEntryWorker(.{ .module = binding_module, .template = binding_template });
             },
             .inspect_use => {
                 const module_index = self.module();
@@ -2610,6 +2615,9 @@ pub fn recordExportedLinkTemplates(program: *Program) Allocator.Error!void {
         const record = program.workers.items[index];
         if (record.imported or !record.lowered or !Program.exportableKind(record.key)) continue;
         if (std.debug.runtime_safety and !program.result.store.getProcSpecImmediate(record.proc).exported) invariant("an exportable worker the unit lowered is not exported");
+        // An importer calls a description thunk through its table's entries
+        // (`instanceEntryWord`), so no link's encoding names one.
+        if (record.key == .code_description) continue;
         encoder.bytes.clearRetainingCapacity();
         try encoder.worker(@fromBackingInt(@intCast(index)));
     }

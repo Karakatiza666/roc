@@ -118,7 +118,7 @@ filter reads.
 
 `Sql.roc` knows the builtins. An operation of another package's opaque type,
 such as `Time.is_lt` (`time/Time.roc`), reaches it as a `Prim` it has no row
-for, and a column of that type as an `Opaque` type it has no SQL type for.
+for, and a column of that type as an `Abstract` type it has no SQL type for.
 `time` cannot gain SQL methods outside its own module, and `Sql.roc` does
 not change for it. A third package, `time_sql`, holds the glue.
 `select_where` and `Table.create_with` take a list of `Sql.Extension`
@@ -140,7 +140,7 @@ extension = Sql.extension({
 | --- | --- |
 | `Prim` of a builtin owner (`Num.*`, `Str`, `Bool`, `Try`, `List`) | its own table, by owner and method (`Sql.prim`) |
 | any other `Prim` | the extension entry whose `prim` is the node's `id`: the arguments' SQL and the call's evidence go to `render`. No entry: "`Stamp.is_lt` has no SQL form; pass an extension that covers it" |
-| `Opaque(name, id, _)` as a column type | the extension entry whose `type` is `id` (`Sql.column_type`). No entry: a `BadSchema` error |
+| `Abstract(name, id, _)` as a column type | the extension entry whose `type` is `id` (`Sql.column_type`). No entry: a `BadSchema` error |
 | a captured value of an opaque type | `select_where` takes `Code.Binds(.., Sql.Param)`, so the value arrives as `Encoded` bytes in `Sql.Param`, and binds as a blob |
 | a row with a field of an opaque type | `Table.insert_one` takes `Code.Binds(Code({} -> row), Sql.Param)`. Its function builds the row from captured values, so each field is a `?`, and a field of an opaque type binds as the same `Sql.Param` bytes |
 | a captured row | `Input` of a record slot is the record's fields, one `?` each, numbered after the placeholders of the slots before it. `Sql.bind_captured` binds the field values in the same order, and an optional field the row does not hold (`Absent`) binds `NULL` |

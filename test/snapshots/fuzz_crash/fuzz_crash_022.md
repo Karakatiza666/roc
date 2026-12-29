@@ -486,7 +486,7 @@ getUser = |id| if
 (can-ir
 	(d-let
 		(p-assign (ident "f"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-rigid-var (name "platform"))))
 	(d-let

@@ -35,7 +35,7 @@ Tr := {}.{
 
 	types : Code(f) -> List(Code.TypeId)
 	types = |code| code.graph().root_row().params.keep_oks(|ty| match ty {
-		Opaque(_, id, _) => Ok(id)
+		Abstract(_, id, _) => Ok(id)
 		_ => Err(NotOpaque)
 	})
 

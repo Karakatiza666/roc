@@ -294,7 +294,7 @@ broken_fn3 : a -> b
 				(malformed))))
 	(d-let
 		(p-assign (ident "broken_fn3"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "a"))

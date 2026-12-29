@@ -3206,7 +3206,7 @@ pub const ReportBuilder = struct {
         data: DispatcherDoesNotImplMethod,
         bound: DispatcherDoesNotImplMethod.BoundCapture,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Cannot Bind Captured Value", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Cannot Bind Captured Value", "", .runtime_error, .source);
         errdefer report.deinit();
         const format_str = try report.addOwnedString(try self.getFormattedString(bound.format_snapshot));
         const dispatcher_str = try report.addOwnedString(try self.getFormattedString(data.dispatcher_snapshot));
@@ -6691,6 +6691,31 @@ pub const ReportBuilder = struct {
                     }
                 }
             },
+            .nominal_chain_end => |chain| {
+                const intro = "is read through the nominal types it holds, and that chain stops inside";
+                switch (chain.end) {
+                    .nominal => |end| try D.renderSlice(&.{
+                        D.typeIdent(chain.outer).withAnnotation(.inline_code),
+                        D.bytes(intro),
+                        D.typeIdent(chain.last).withAnnotation(.inline_code),
+                        D.bytes("at"),
+                        D.typeIdent(end).withAnnotation(.inline_code),
+                        D.bytes(", whose fields can't be read here.").withNoPrecedingSpace(),
+                    }, self, report),
+                    .not_record => try D.renderSlice(&.{
+                        D.typeIdent(chain.outer).withAnnotation(.inline_code),
+                        D.bytes(intro),
+                        D.typeIdent(chain.last).withAnnotation(.inline_code),
+                        D.bytes("at a type that is not a record."),
+                    }, self, report),
+                    .type_variable => try D.renderSlice(&.{
+                        D.typeIdent(chain.outer).withAnnotation(.inline_code),
+                        D.bytes(intro),
+                        D.typeIdent(chain.last).withAnnotation(.inline_code),
+                        D.bytes("at a type variable, which has no fields to read."),
+                    }, self, report),
+                }
+            },
             .plain_record => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .record),
             .plain_tag_union => |plain_row| try self.renderPlainRowRefusal(report, plain_row, .tag_union),
             .closed_tags_non_exhaustive => |nominal| {
@@ -6977,6 +7002,7 @@ pub const ReportBuilder = struct {
             .try_operator_value,
             .early_return,
             .statement_value,
+            .var_update_call,
             .nominal_constructor,
             .fn_args_bound_var,
             .platform_requirement,
@@ -7230,7 +7256,7 @@ pub const ReportBuilder = struct {
     /// then the chain of definitions from it to the intrinsic, one per line
     /// with its place.
     fn buildExistsOnlyInReifiedCodeReport(self: *Self, data: ExistsOnlyInReifiedCode) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Exists Only in Reified Code", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Exists Only in Reified Code", "", .runtime_error, .source);
         errdefer report.deinit();
 
         if (data.value_use) |name| {
@@ -7617,174 +7643,217 @@ pub const ReportBuilder = struct {
                 "Cannot Reify This Expression",
                 "Reifying turns a function into a description a translator reads, and a description has no form for this expression.",
                 .runtime_error,
+                .source,
             ),
             .unsupported_type => try Report.init(
                 self.gpa,
                 "Cannot Reify This Type",
                 "Reifying turns a function into a description a translator reads, and a description has no form for this type.",
                 .runtime_error,
+                .source,
             ),
             .unresolved_type => try Report.init(
                 self.gpa,
                 "Cannot Reify A Polymorphic Function",
                 "This function is polymorphic here, and the place it is used does not narrow every type variable to one type.",
                 .runtime_error,
+                .source,
             ),
             .captures_a_binding => try Report.init(
                 self.gpa,
                 "Reified Function Captures A Value",
                 "This function reads a value from the scope around it, and a description carries no scope.",
                 .runtime_error,
+                .source,
             ),
             .performs_an_effect => try Report.init(
                 self.gpa,
                 "Reified Function Performs An Effect",
                 "This function performs an effect, and a description is read while the compiler runs, where an effect has nowhere to happen.",
                 .runtime_error,
+                .source,
             ),
             .definition_not_reachable => try Report.init(
                 self.gpa,
                 "Cannot Reach This Definition",
                 "This name should lead to a function body the compiler can read, and it does not.",
                 .runtime_error,
+                .source,
             ),
             .not_a_named_function => try Report.init(
                 self.gpa,
                 "Cannot Reify This Function",
                 "Reifying reads the body a name is bound to, and no body stands behind this name.",
                 .runtime_error,
+                .source,
             ),
             .argument_not_constant => try Report.init(
                 self.gpa,
                 "Template Needs A Constant",
                 "A template's arguments are written into the description it produces, so each one is fixed while the compiler runs.",
                 .runtime_error,
+                .source,
             ),
             .exceeds_a_bound => try Report.init(
                 self.gpa,
                 "Cannot Normalize This Function",
                 "Bringing this function's description to its normal form reaches a bound the language sets.",
                 .runtime_error,
+                .source,
             ),
             .outside_staged_position => try Report.init(
                 self.gpa,
                 "Code Is Not Allowed Here",
                 "A Code can name a function's parameter, or what a function returns.",
                 .runtime_error,
+                .source,
             ),
             .input_not_bound => try Report.init(
                 self.gpa,
                 "Cannot Bind This Captured Value",
                 "This function reads a value that exists only when the program runs, and the site cannot give it to the translator's result as an input slot.",
                 .runtime_error,
+                .source,
             ),
             .value_not_bound => try Report.init(
                 self.gpa,
                 "Cannot Bind This Value",
                 "This value exists only when the program runs, and the site cannot give it to the translator's result as an input slot.",
                 .runtime_error,
+                .source,
             ),
             .value_not_computable => try Report.init(
                 self.gpa,
                 "Cannot Compute This Value",
                 "This value is written at a Code position, and it is fixed while the compiler runs, but the compiler cannot compute it into a literal for the description.",
                 .runtime_error,
+                .source,
             ),
             .reads_a_function_parameter => try Report.init(
                 self.gpa,
                 "Cannot Reify A Function Parameter",
                 "This function reads a function that the function around it takes as a parameter. Each call can pass a different function, so its body is known only when the program runs.",
                 .runtime_error,
+                .source,
             ),
             .value_typed_late => try Report.init(
                 self.gpa,
                 "Value Has No Type Where It Is Written",
                 "This value is written at a Code.Binds position, and its type is known only after this place. The compiler decides what such a value is where it is written.",
                 .runtime_error,
+                .source,
             ),
             .reads_a_code_value => try Report.init(
                 self.gpa,
                 "Cannot Reify A Code Value",
                 "This function reads a value built from Code: a description, a value computed from one, a Code.type_id or Code.prim identity, or a Code.ty_of type description. A description cannot hold one.",
                 .runtime_error,
+                .source,
             ),
             .bound_instance => try Report.init(
                 self.gpa,
                 "Cannot Bind Inputs In A Generic Function",
                 "This site gives its translator the values it reads when the program runs, and it is inside a function whose type variables each use fixes again.",
                 .runtime_error,
+                .source,
             ),
             .instance_through_derived_evidence => try Report.init(
                 self.gpa,
                 "Cannot Reify In A Method Selected From A Type",
                 "This use reaches a method that holds a Code site at the method's own type variables, and the compiler selects the method from a type alone.",
                 .runtime_error,
+                .source,
             ),
             .instance_in_local_generic => try Report.init(
                 self.gpa,
                 "Cannot Reify In A Local Generic Function",
                 "This use is inside a function that a block made generic, and the function it uses holds a Code site at its own type variables.",
                 .runtime_error,
+                .source,
             ),
             .requirement_constrained_variable => try Report.init(
                 self.gpa,
                 "Cannot Reify At An Open Platform Requirement",
                 "The platform requires this function at a type that leaves a type variable open with a constraint, and the function holds a Code site at its own type variables.",
                 .runtime_error,
+                .source,
             ),
             .bound_call_in_implicit_method => try Report.init(
                 self.gpa,
                 "Cannot Bind Inputs In A Method The Compiler Calls",
                 "This method needs a generic Code.Bound call to bind its inputs, and the compiler calls the method with no written use.",
                 .runtime_error,
+                .source,
+            ),
+            .default_instance_in_parser => try Report.init(
+                self.gpa,
+                "Cannot Reify In A Parsed Default",
+                "A derived parser fills a missing field with its default, and the default holds a Code site at its own type variables.",
+                .runtime_error,
+                .source,
             ),
             .primitive_not_a_function => try Report.init(
                 self.gpa,
                 "Not A Primitive",
                 "Each entry of code_primitives is Code.prim of a function or a constant the translator reads as a primitive, and this entry is not Code.prim of a top-level function or constant.",
                 .runtime_error,
+                .source,
             ),
             .primitives_not_a_list => try Report.init(
                 self.gpa,
                 "Cannot Read This Cut",
                 "The compiler reads a code_primitives item as it is written, and this item is not a list of Code.prim entries.",
                 .runtime_error,
+                .source,
             ),
             .prim_not_a_definition => try Report.init(
                 self.gpa,
                 "Not A Definition",
                 "Code.prim gives the identity of a top-level function or constant, and this argument does not name one.",
                 .runtime_error,
+                .source,
             ),
             .identity_not_called => try Report.init(
                 self.gpa,
                 "Call This Function",
                 "Code.prim, Code.type_id and Code.ty_of give a constant the compiler computes at each call, so they are only ever called.",
                 .runtime_error,
+                .source,
+            ),
+            .identity_through_alias => try Report.init(
+                self.gpa,
+                "Name Code Directly",
+                "Code.prim, Code.type_id and Code.ty_of are called through the name Code. Here the call goes through a type alias of Code.",
+                .runtime_error,
+                .source,
             ),
             .type_id_not_nominal => try Report.init(
                 self.gpa,
                 "Not A Nominal Type",
                 "Code.type_id gives the identity of a nominal type, and the type of this proxy is not one that this call fixes.",
                 .runtime_error,
+                .source,
             ),
             .ty_of_not_closed => try Report.init(
                 self.gpa,
                 "Type Not Fixed",
                 "Code.ty_of gives the description of a type, and this call leaves a type variable in the type of its proxy open.",
                 .runtime_error,
+                .source,
             ),
             .primitive_listed_twice => try Report.init(
                 self.gpa,
                 "Primitive Listed Twice",
                 "This function is already an entry of this code_primitives item.",
                 .runtime_error,
+                .source,
             ),
             .primitive_already_primitive => try Report.init(
                 self.gpa,
                 "Already A Primitive",
                 "This entry names a builtin, an intrinsic, or a function or constant of an opaque type that the type's module declares, and every description already names it as a primitive.",
                 .runtime_error,
+                .source,
             ),
         };
         errdefer report.deinit();
@@ -7909,6 +7978,13 @@ pub const ReportBuilder = struct {
                 D.bytes("call fixes its types. Move the call into a function that the program"),
                 D.bytes("calls by name, or give the call concrete types."),
             }, self, &report),
+            .default_instance_in_parser => try D.renderSlice(&.{
+                D.bytes("The compiler describes a Code site in a field default at each record"),
+                D.bytes("construction that leaves the field out. A derived parser fills a"),
+                D.bytes("missing field itself, so no construction fixes the default's types."),
+                D.bytes("Give the type a parser of its own that constructs the record, or move"),
+                D.bytes("the site out of the default."),
+            }, self, &report),
             .value_not_computable => try D.renderSlice(&.{
                 D.bytes("A value at a Code position is described as the literal it is fixed"),
                 D.bytes("to. To have the target evaluate it, use a lambda."),
@@ -8001,6 +8077,11 @@ pub const ReportBuilder = struct {
                 D.bytes("Call it where the identity is needed, such as"),
                 D.bytes("Code.prim(Time.is_before)").withAnnotation(.inline_code),
                 D.bytes(", instead of passing it as a value.").withNoPrecedingSpace(),
+            }, self, &report),
+            .identity_through_alias => try D.renderSlice(&.{
+                D.bytes("Write"),
+                D.bytes("Code.prim(Time.is_before)").withAnnotation(.inline_code),
+                D.bytes("instead of calling it through the alias."),
             }, self, &report),
             .type_id_not_nominal => try D.renderSlice(&.{
                 D.bytes("Give the proxy a type annotation that names the type, such as"),
@@ -8192,8 +8273,9 @@ pub const ReportBuilder = struct {
             .reads_a_code_value => "It reads the constant:",
             .reads_a_function_parameter => "The parameter is:",
             .bound_call_in_implicit_method => "The method is:",
+            .default_instance_in_parser => "The field is:",
             .bound_instance, .instance_through_derived_evidence, .instance_in_local_generic, .requirement_constrained_variable, .value_not_computable, .value_typed_late => null,
-            .not_a_named_function, .outside_staged_position, .argument_not_constant, .primitive_not_a_function, .primitives_not_a_list, .primitive_listed_twice, .primitive_already_primitive, .prim_not_a_definition, .identity_not_called, .type_id_not_nominal, .ty_of_not_closed => null,
+            .not_a_named_function, .outside_staged_position, .argument_not_constant, .primitive_not_a_function, .primitives_not_a_list, .primitive_listed_twice, .primitive_already_primitive, .prim_not_a_definition, .identity_not_called, .identity_through_alias, .type_id_not_nominal, .ty_of_not_closed => null,
         };
     }
 
@@ -8387,7 +8469,7 @@ pub const ReportBuilder = struct {
 
     /// Build a report for a translator's refusal of one source of a node.
     fn buildTranslationRefusedReport(self: *Self, data: TranslationRefused) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Translation Refused", "A translator refused code that this expression built.", .runtime_error);
+        var report = try Report.init(self.gpa, "Translation Refused", "A translator refused code that this expression built.", .runtime_error, .source);
         errdefer report.deinit();
         const owned_message = try report.addOwnedString(self.problems.getExtraString(data.message));
         const path = self.problems.getRefusalCalls(data.path);

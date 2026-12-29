@@ -102,6 +102,7 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) RunError!void {
         static_strings.view(),
         host.get_ops(),
         .{ .context = &echo_host, .dispatch = EchoHost.dispatch },
+        .fall_back,
     );
     defer interpreter.deinit();
     if (static_data) |*data| {

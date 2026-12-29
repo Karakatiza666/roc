@@ -657,7 +657,7 @@ pub const ListIntSlot = struct { slot: u32, item: ListIntItem };
 /// "Code Instance Tables").
 pub const InstanceInventory = struct {
     module: ModuleIndex,
-    template: checked_names.CheckedProcedureTemplateId,
+    holder: check.CodeAnalyses.CodeInventories.Holder,
 };
 
 /// The Code instance table a static callable word is (`Program.noteInstanceTableWord`).
@@ -1028,7 +1028,7 @@ pub const NominalOverride = union(enum) {
 
 /// A descriptor method's table at an owner type in one module's code output
 /// (Q17, `Program.implicitTable`).
-pub const ImplicitKey = struct { module: ModuleIndex, method: DescriptorMethod, owner: TypeId };
+pub const ImplicitKey = struct { method: DescriptorMethod, owner: TypeId };
 
 /// `is_eq`, `to_hash` or `to_inspect`: a method the compiler calls by the
 /// type of a value (Q17).
@@ -1177,10 +1177,8 @@ pub const Program = struct {
     static_descs: StaticDescs,
     workers: std.ArrayList(Worker) = .empty,
     worker_ids: std.AutoHashMapUnmanaged(WorkerKey, WorkerId) = .empty,
-    /// The restore thunk of each identity (`rootRestoreWorker`). Different
-    /// roots can store the same value at the same type, also the roots of
-    /// one constant in two modules: their thunks have one identity, so they
-    /// are one procedure.
+    /// Different roots can store the same value at the same type. In a
+    /// module unit those restores name one procedure, not one per root.
     restores_by_identity: std.AutoHashMapUnmanaged(LIR.ProcIdentity, WorkerId) = .empty,
     worklist: std.ArrayList(WorkerId) = .empty,
     /// The step slots loops hand to slot variants, whose capacities are
@@ -1265,11 +1263,12 @@ pub const Program = struct {
     /// The pairs of types whose components a walk over two types in step
     /// paired, counted in tests.
     test_type_pairs: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
-    /// The table each module's description step recorded for a descriptor
-    /// method at an owner type (Q17), by module, method and the owner's
-    /// type (`implicitTable`). A module's records are indexed on first use.
-    implicit_tables: std.AutoHashMapUnmanaged(ImplicitKey, check.CodeOutput.TableId) = .empty,
-    implicit_indexed: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty,
+    /// The table some module's description step recorded for a descriptor
+    /// method at an owner type (Q17), by method and the owner's type
+    /// (`implicitTable`). The records of all modules are indexed on first
+    /// use.
+    implicit_tables: std.AutoHashMapUnmanaged(ImplicitKey, ImplicitRecord) = .empty,
+    implicit_indexed: bool = false,
     /// The Code instance table each static callable word that is one names
     /// (`instanceEntryWord`), noted where the word is evaluated.
     instance_table_words: std.AutoHashMapUnmanaged(u32, InstanceTableWord) = .empty,
@@ -1396,6 +1395,32 @@ pub const Program = struct {
         base.dev_diagnostics.countTestWork(.boxy_body_index_rows, view.view.checked_procedure_templates.dispatch_scopes.items().len +
             view.view.nested_proc_sites.sites.items().len + bodies.recordOmittedDefaults().len +
             view.view.method_registry.entries.items().len + view.view.resolved_value_refs.len());
+    }
+
+    /// A scheme whose literal requirements a worker reads as its own
+    /// scope's literals: a template's, or a generalized local scope's, of
+    /// `module`.
+    pub const LiteralHolder = struct { module: ModuleIndex, holder: checked.LiteralImplicitEdge.Holder };
+
+    /// The scheme whose literal requirements are the depth-0 literal scope
+    /// of worker `worker_id`: its template's, its own generalized scope's,
+    /// or for a lambda with no scope of its own, its outer worker's. A
+    /// method entry's is its target's, and a computed callable's entry's is
+    /// its wrapper's. Other workers have no literal scope.
+    pub fn literalHolder(self: *Program, worker_id: WorkerId) Allocator.Error!LiteralHolder {
+        var current = worker_id;
+        while (true) {
+            switch (self.worker(current).key) {
+                .template => |key| return .{ .module = key.module, .holder = .{ .template = key.template } },
+                .lambda => |lambda| {
+                    if (try self.localScope(lambda.module, lambda.expr)) |scope| return .{ .module = lambda.module, .holder = .{ .scope = scope } };
+                    current = lambda.outer;
+                },
+                .method_entry => |target| current = target,
+                .callable_eval_entry => |binding| current = self.callableEvalWrapperId(binding),
+                .adapter, .default, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .code_value, .literal_thunk, .root_slot, .root_restore, .inspect_use, .code_bound, .bound_call, .code_instances, .code_description => invariant("a worker with no literal scope was asked for its literal holder"),
+            }
+        }
     }
 
     pub fn localScope(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!?checked.DispatchScopeId {
@@ -2143,7 +2168,6 @@ pub const Program = struct {
         self.nominal_overrides.deinit(self.allocator);
         self.composed_in_body.deinit(self.allocator);
         self.implicit_tables.deinit(self.allocator);
-        self.implicit_indexed.deinit(self.allocator);
         self.instance_table_words.deinit(self.allocator);
         self.imported_tables.deinit(self.allocator);
         self.omitted_defaults.deinit(self.allocator);
@@ -2179,27 +2203,27 @@ pub const Program = struct {
     /// tuple its table's worker returns.
     pub fn instanceEntryCount(self: *Program, inventory: InstanceInventory) Allocator.Error!u32 {
         const inventories = try self.modules.codeInventories(inventory.module);
-        const found = inventories.inventoryOf(inventory.template) orelse invariant("a worker's inventory names a template with no inventory");
+        const found = inventories.holderInventory(inventory.holder) orelse invariant("a worker's inventory names a template with no inventory");
         return found.entries.len;
     }
 
-    /// The inventory whose table template `template_id` of `module_index`
-    /// takes, or null. An owned template's is its module's inventory. An
-    /// imported template is linked, and its own object decided it: its
-    /// table takes one input past the descriptors, dictionaries and literal
-    /// arguments its type gives it exactly when it takes an instance table
-    /// (`Program.inputCount`). So a linked template needs no inventory of
-    /// its module, and its module's bodies stay unindexed.
+    /// The inventory whose table template or default `holder` of
+    /// `module_index` takes, or null. An owned holder's is its module's
+    /// inventory. An imported one is linked, and its own object decided it:
+    /// its table takes one input past the descriptors, dictionaries and
+    /// literal arguments its type gives it exactly when it takes an instance
+    /// table (`Program.inputCount`). So a linked holder needs no inventory
+    /// of its module, and its module's bodies stay unindexed.
     fn templateInstances(
         self: *Program,
         module_index: ModuleIndex,
-        template_id: checked_names.CheckedProcedureTemplateId,
+        holder: check.CodeAnalyses.CodeInventories.Holder,
         identity: LIR.ProcIdentity,
         typed_inputs: usize,
     ) Allocator.Error!?InstanceInventory {
-        const inventory: InstanceInventory = .{ .module = module_index, .template = template_id };
+        const inventory: InstanceInventory = .{ .module = module_index, .holder = holder };
         if (self.ownsModule(module_index)) {
-            return if ((try self.modules.codeInventories(module_index)).inventoryOf(template_id) != null) inventory else null;
+            return if ((try self.modules.codeInventories(module_index)).holderInventory(holder) != null) inventory else null;
         }
         const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
         const interface = unit.imports.get(identity) orelse
@@ -2210,22 +2234,34 @@ pub const Program = struct {
         return if (input_count == typed_inputs + 1) inventory else null;
     }
 
-    /// The table module `module_index`'s description step recorded for
-    /// `method` at the closed owner type `owner` (Q17, design.md "Code
-    /// Instance Tables"): `check.CodeOutput.refused_table` where it refused
-    /// the table. A body composes a descriptor of a closed type only where
-    /// its module's bodies hold that type, and the description step records
-    /// each such type.
-    pub fn implicitTable(self: *Program, module_index: ModuleIndex, method: DescriptorMethod, owner: TypeId) Allocator.Error!check.CodeOutput.TableId {
-        if (!(try self.implicit_indexed.getOrPut(self.allocator, module_index)).found_existing) {
-            const output = self.module(module_index).code();
-            for (output.implicit_instances.items()) |record| {
-                const owner_ty = try self.ownerTermType(output, record.owner);
-                try self.implicit_tables.put(self.allocator, .{ .module = module_index, .method = record.method, .owner = owner_ty }, record.table);
+    /// A table some module's description step recorded for a descriptor
+    /// method at a closed owner type (Q17): the module, and the table, or
+    /// `check.CodeOutput.refused_table` where it refused the table.
+    pub const ImplicitRecord = struct { module: ModuleIndex, table: check.CodeOutput.TableId };
+
+    /// The table of `method` at the closed owner type `owner` that the
+    /// description step of some module of the program recorded (Q17,
+    /// design.md "Code Instance Tables"). Every table of one method at one
+    /// owner type holds the same entries, so any module's record serves, as
+    /// any root of one constant at one type does (`constantInstance`). A
+    /// body composes a descriptor of a closed type only where some module
+    /// recorded that type: its own module's bodies hold it, or a table that
+    /// a chain reaching the body passes through holds it as an implicit
+    /// entry, which the description step records too (`recordImplicit`).
+    pub fn implicitTable(self: *Program, method: DescriptorMethod, owner: TypeId) Allocator.Error!ImplicitRecord {
+        if (!self.implicit_indexed) {
+            self.implicit_indexed = true;
+            for (self.modules.views.items) |*view| {
+                const output = view.code();
+                for (output.implicit_instances.items()) |record| {
+                    const owner_ty = try self.ownerTermType(output, record.owner);
+                    const entry = try self.implicit_tables.getOrPut(self.allocator, .{ .method = record.method, .owner = owner_ty });
+                    if (!entry.found_existing) entry.value_ptr.* = .{ .module = view.index, .table = record.table };
+                }
             }
         }
-        return self.implicit_tables.get(.{ .module = module_index, .method = method, .owner = owner }) orelse
-            invariant("a body composes a descriptor method with an inventory at an owner type its module recorded no table for");
+        return self.implicit_tables.get(.{ .method = method, .owner = owner }) orelse
+            invariant("a body composes a descriptor method with an inventory at an owner type no module recorded a table for");
     }
 
     /// The type of owner term `term_index` of `output` (Q17): its checked
@@ -2281,10 +2317,12 @@ pub const Program = struct {
     }
 
     /// The erased entry of the method bound to the computed callable
-    /// `binding` (`WorkerKey.callable_eval_entry`), emitted with module
-    /// `module_index`'s workers. The binding is monomorphic, so the entry
-    /// takes exactly its function type's parameters.
-    pub fn callableEvalEntryWorker(self: *Program, module_index: ModuleIndex, binding: CallableEvalBinding) Allocator.Error!WorkerId {
+    /// `binding` (`WorkerKey.callable_eval_entry`), emitted with the workers
+    /// of the binding's module: the entry runs in its wrapper's scopes, which
+    /// are of that module, whichever module asks for it first. The binding is
+    /// monomorphic, so the entry takes exactly its function type's
+    /// parameters.
+    pub fn callableEvalEntryWorker(self: *Program, binding: CallableEvalBinding) Allocator.Error!WorkerId {
         const key: WorkerKey = .{ .callable_eval_entry = binding };
         if (self.worker_ids.get(key)) |existing| return existing;
         // The entry is the binding's value over its entry wrapper's scheme:
@@ -2296,7 +2334,7 @@ pub const Program = struct {
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a method bound to a computed callable has no function type"),
         };
         const params = try self.arena.allocator().dupe(TypeId, self.store.span(function.args));
-        const id = try self.addErasedWorker(key, module_index, wrapper.scheme_vars, params, function.ret, "boxy.callable_eval_entry");
+        const id = try self.addErasedWorker(key, binding.module, wrapper.scheme_vars, params, function.ret, "boxy.callable_eval_entry");
         // The entry runs in its wrapper's scopes, whose descriptors,
         // dictionaries, and literal arguments it captures.
         const entry = self.worker(id);
@@ -2503,7 +2541,7 @@ pub const Program = struct {
             .dict_scope_params = try self.arena.allocator().dupe([]const static_dispatch.EvidenceParamRecord, &.{evidence_params}),
             .literal_params = @intCast(literal_requirements.len),
             .literal_scopes = try self.arena.allocator().dupe([]const checked.LiteralRequirement, &.{literal_requirements}),
-            .instances = try self.templateInstances(module_index, template_id, identity, scheme_vars.items.len + dictionary_params.items.len + literal_requirements.len),
+            .instances = try self.templateInstances(module_index, .{ .template = template_id }, identity, scheme_vars.items.len + dictionary_params.items.len + literal_requirements.len),
             .imported = imported,
             .lowered = imported,
         });
@@ -3089,7 +3127,7 @@ pub const Program = struct {
                 if (template.reuse == .none) return id;
                 template.reuse = .none;
             },
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return id,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => return id,
         }
         return self.worker_ids.get(original) orelse invariant("a reuse variant's original worker is missing");
     }
@@ -3103,7 +3141,7 @@ pub const Program = struct {
         return switch (callee_worker.key) {
             .lambda => callee_worker.direct,
             .template => !callee_worker.imported,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => false,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => false,
         };
     }
 
@@ -3123,7 +3161,7 @@ pub const Program = struct {
                 lambda.reuse = reuse;
             },
             .template => |*template| template.reuse = reuse,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a reuse variant was asked of a worker that is no local procedure"),
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => invariant("a reuse variant was asked of a worker that is no local procedure"),
         }
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
@@ -3171,7 +3209,7 @@ pub const Program = struct {
         var key = original.key;
         switch (key) {
             .template => |*template| template.reuse = .slot,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return null,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => return null,
         }
         if (self.worker_ids.get(key)) |existing| return existing;
         const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
@@ -4083,7 +4121,7 @@ pub const Program = struct {
                     // descriptor never evaluates the binding's root.
                     .callable_binding => |binding| {
                         const eval = self.callableEvalBinding(binding);
-                        const entry = try self.callableEvalEntryWorker(nominal.decl.module, eval);
+                        const entry = try self.callableEvalEntryWorker(eval);
                         const wrapper = self.callableEvalWrapperId(eval);
                         const instance = try self.instantiateTarget(wrapper, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
                         slot.* = .{ .procedure = .{ .entry = entry, .target = wrapper, .bound = instance.bound, .dicts = instance.requirements } };
@@ -4729,7 +4767,7 @@ pub const Program = struct {
                         .{ .target = try self.templateRefWorker(procedure.template) },
                     .structural => |kind| return structuralResolution(kind, requirement.dispatcher),
                     .callable_binding => |binding| {
-                        const entry = try self.callableEvalEntryWorker(requirement.module, self.callableEvalBinding(binding));
+                        const entry = try self.callableEvalEntryWorker(self.callableEvalBinding(binding));
                         return .{ .callable_eval = .{ .wrapper = self.callableEvalWrapperId(self.callableEvalBinding(binding)), .entry = entry } };
                     },
                     .local_proc => return .evidence_only,
@@ -4933,6 +4971,10 @@ pub const Program = struct {
             .ret = ret,
             .literal_params = @intCast(literal_requirements.len),
             .literal_scopes = try self.arena.allocator().dupe([]const checked.LiteralRequirement, &.{literal_requirements}),
+            // A default's Code sites and forward uses are entries of its
+            // own inventory, whose table each omission passes (design.md
+            // "Code Instance Tables").
+            .instances = try self.templateInstances(module_index, .{ .default = table.defaultSchemeIndex(@backingInt(expr)) }, identity, scheme_vars.len + literal_requirements.len),
             .imported = imported,
             .lowered = imported,
             .queued = true,
@@ -5039,7 +5081,7 @@ pub const Program = struct {
         const call_index = inventories.boundCallIndex(call) orelse invariant("a bound call worker names no generic bound call");
         for (inventories.inventories) |inventory| {
             const span = inventory.bound_calls;
-            if (call_index >= span.start and call_index < span.start + span.len) return .{ inventory.template, call_index - span.start };
+            if (call_index >= span.start and call_index < span.start + span.len) return .{ inventory.holder.template, call_index - span.start };
         }
         invariant("a generic bound call is in no template's inventory");
     }
@@ -5438,15 +5480,14 @@ pub const Program = struct {
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{ty});
-        // The identity is the value and the type (`generatedWorkerIdentity`).
-        // The roots of one constant in two modules hold one value, and so can
-        // two constants. A program has one procedure for each identity.
-        const restore = try self.restores_by_identity.getOrPut(self.allocator, identity);
-        if (restore.found_existing) {
-            try self.worker_ids.put(self.allocator, key, restore.value_ptr.*);
-            return restore.value_ptr.*;
+        if (self.moduleUnit() != null) {
+            const entry = try self.restores_by_identity.getOrPut(self.allocator, identity);
+            if (entry.found_existing) {
+                try self.worker_ids.put(self.allocator, key, entry.value_ptr.*);
+                return entry.value_ptr.*;
+            }
+            entry.value_ptr.* = id;
         }
-        restore.value_ptr.* = id;
         return try self.addErasedWorkerWithIdentity(key, module_index, &.{}, &.{}, ty, identity, .isolated);
     }
 
@@ -5492,7 +5533,7 @@ pub const Program = struct {
         const table: InstanceTableWord = switch (self.worker(entry).key) {
             .code_instances => |key| .{ .table = .{ .module = key.module, .table = key.table } },
             .crash_dictionary => |kind| if (kind == .checked_error) .refused else return,
-            .template, .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_description => return,
+            .template, .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .convert, .literal_thunk, .root_slot, .root_restore, .inspect_use, .callable_eval_entry, .code_value, .code_bound, .bound_call, .code_description => return,
         };
         try self.instance_table_words.put(self.allocator, node, table);
     }
@@ -5574,15 +5615,21 @@ pub const Program = struct {
         const served = try self.servedInventory(module_index, table);
         const site = served.entries[entry];
         if (site.kind != .site) invariant("a description thunk names an inventory entry that is no site");
-        // The site's type in its template's own variables: the
+        // The site's type in its holder's own variables: the
         // representation of a `Code(f)`, a `Code.Ty` or a `Code.TypeId`
         // reads none of them, so every instance has this one.
-        const scope = self.worker(try self.templateScope(served.module, served.template)).*;
-        const bound = try self.allocator.alloc(TypeId, scope.scheme_vars.len);
+        const view = self.module(served.module);
+        const scheme_vars = switch (served.holder) {
+            .template => |template| self.worker(try self.templateScope(served.module, template)).scheme_vars,
+            .default => |default| blk: {
+                const templates = view.view.checked_procedure_templates;
+                break :blk templates.defaultSchemeVars(&templates.default_schemes.items()[default]);
+            },
+        };
+        const bound = try self.allocator.alloc(TypeId, scheme_vars.len);
         defer self.allocator.free(bound);
         for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
-        const view = self.module(served.module);
-        const site_ty = try self.converter().convert(served.module, view.bodies().exprType(site.node), .{ .module = served.module, .vars = scope.scheme_vars, .bound = bound });
+        const site_ty = try self.converter().convert(served.module, view.bodies().exprType(site.node), .{ .module = served.module, .vars = scheme_vars, .bound = bound });
         const ret = try self.closedRepresentation(site_ty);
         // Another module's description is its object's, as its table is:
         // this object names it, and so does not change with its content.
@@ -5608,17 +5655,17 @@ pub const Program = struct {
         return try self.addErasedWorker(key, module_index, &.{}, &.{}, ret, "boxy.code_description");
     }
 
-    /// The template Code instance table `table` of `module_index` serves,
-    /// and that template's inventory.
-    pub fn servedInventory(self: *Program, module_index: ModuleIndex, table: u32) Allocator.Error!struct { module: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, entries: []const check.CodeAnalyses.CodeInventories.Entry } {
+    /// The template or default Code instance table `table` of
+    /// `module_index` serves, and its inventory.
+    pub fn servedInventory(self: *Program, module_index: ModuleIndex, table: u32) Allocator.Error!struct { module: ModuleIndex, holder: check.CodeAnalyses.CodeInventories.Holder, entries: []const check.CodeAnalyses.CodeInventories.Entry } {
         const served = self.module(module_index).code().tableTemplate(@fromBackingInt(table));
         const holder = self.moduleByKey(.{ .bytes = served.module.bytes });
-        const template_id: checked_names.CheckedProcedureTemplateId = @fromBackingInt(served.template);
+        const scheme = check.CodeAnalyses.CodeInventories.Holder.ofTable(served);
         const inventories = try self.modules.codeInventories(holder.index);
-        const inventory = inventories.inventoryOf(template_id) orelse invariant("a Code instance table serves a template with no inventory");
-        // A table has one entry per entry of its template's inventory.
+        const inventory = inventories.holderInventory(scheme) orelse invariant("a Code instance table serves a template with no inventory");
+        // A table has one entry per entry of its holder's inventory.
         std.debug.assert(self.module(module_index).code().tables.items()[table].entries.len == inventory.entries.len);
-        return .{ .module = holder.index, .template = template_id, .entries = inventories.inventoryEntries(inventory) };
+        return .{ .module = holder.index, .holder = scheme, .entries = inventories.inventoryEntries(inventory) };
     }
 
     /// The closed type whose layout values of `ty` share: `ty` when it is
@@ -5835,6 +5882,8 @@ pub const Program = struct {
             .pending, .unevaluated => self.evaluatesRoot(key.module, key.root),
             .fn_value, .discarded, .expect, .runtime => false,
         };
+    }
+
     /// Whether this program evaluates compile-time root `root` of module
     /// `module_index`: the root is one of the program's requests. A pending
     /// root no program evaluates (a literal in a branch, whose conversion
@@ -6305,7 +6354,7 @@ pub const Program = struct {
                     @memcpy(bound[0..outer_bound.len], outer_bound);
                     @memcpy(bound[outer_bound.len..][0..target.own_bound.len], target.own_bound);
                 },
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => {},
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => {},
             }
             const positions = try arena.create(types.VarPositions);
             positions.* = try types.VarPositions.init(arena, target.scheme_vars);
@@ -6974,8 +7023,11 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             if (try templateRejected(program, owner, owner_template)) continue;
             const worker = try program.templateRefWorker(template);
             // Every importer's descriptor of the owner names the entry of
-            // inspection's use.
-            if (view.view.method_registry.inspectOverrideAt(@intCast(entry_index)) != null and program.inspectedThroughUse(worker))
+            // inspection's use. A method the description step refused (Q17)
+            // has no such entry: inspection renders the default form.
+            if (view.view.method_registry.inspectOverrideAt(@intCast(entry_index)) != null and
+                !(try program.modules.codeInventories(view.index)).refusesMethod(entry.key) and
+                program.inspectedThroughUse(worker))
                 _ = try program.inspectUseWorker(.{ .module = view.index, .entry = @intCast(entry_index) });
             if (program.worker(worker).imported) continue;
             _ = try program.methodEntryWorker(worker);
@@ -6994,6 +7046,12 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             const served = output.tableTemplate(@fromBackingInt(table));
             // A refused table serves no template, and no use passes it.
             if (served.template == check.CodeOutput.no_template) continue;
+            // A default's table: the default's worker is lowered where an
+            // omission calls it, so any unit can call the table's worker.
+            if (served.kind == .default) {
+                _ = try program.codeInstancesWorker(view.index, table);
+                continue;
+            }
             const holder = program.moduleByKey(.{ .bytes = served.module.bytes });
             const template = holder.view.checked_procedure_templates.get(@fromBackingInt(served.template));
             const holder_forwarded = try forwardedRootsOf(program, holder);

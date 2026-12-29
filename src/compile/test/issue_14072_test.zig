@@ -79,6 +79,7 @@ fn runProbe(lowered: *const lir.CheckedPipeline.LoweredProgram, form: Form) (eva
         &program.layouts,
         static_strings.view(),
         host.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
     if (static_data) |*data| {

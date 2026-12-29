@@ -131,7 +131,8 @@ pub const BuildEnvHandle = struct {
             if (names.env == module_env) return names;
         }
         try self.type_names.ensureUnusedCapacity(self.allocator, 1);
-        const names = try TypeNames.create(self.allocator, self.envPtr(), module_env, document_path);
+        // The build knows a staged document's module by the staged app's path.
+        const names = try TypeNames.create(self.allocator, self.envPtr(), module_env, self.modulePath(document_path));
         self.type_names.appendAssumeCapacity(names);
         return names;
     }

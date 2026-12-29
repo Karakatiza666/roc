@@ -103,7 +103,7 @@ o = || {
 (can-ir
 	(d-let
 		(p-assign (ident "i"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-malformed)))
 	(d-let

@@ -172,6 +172,9 @@ const MaterializationState = enum {
 const InlineAnalyzer = struct {
     allocator: std.mem.Allocator,
     procedure_usage: []const Instances.ProcedureUse,
+    /// Per lifted function, how many of its instances the program uses, for
+    /// the single-use rule. Empty unless the rule is `.program`.
+    used_instances: []const usize,
     solved: *const Solved.Program,
     solved_types: SolvedType.Store.View,
     decisions: []Decision,
@@ -191,9 +194,13 @@ const InlineAnalyzer = struct {
         errdefer allocator.free(decisions);
         @memset(decisions, .unknown);
 
+        const used_instances = if (rule == .program) try usedInstances(allocator, procedure_usage, solved) else &.{};
+        defer allocator.free(used_instances);
+
         var analyzer = InlineAnalyzer{
             .allocator = allocator,
             .procedure_usage = procedure_usage,
+            .used_instances = used_instances,
             .solved = solved,
             .solved_types = solved.types.view(),
             .decisions = decisions,
@@ -242,6 +249,26 @@ const InlineAnalyzer = struct {
         };
     }
 
+    /// Count, for each lifted function, the spec functions made from it
+    /// (`Instances.Table.specFnSource`) that the program calls, references or
+    /// has as a root. Each of them is the same body read under another
+    /// environment. `procedure_usage` gives every spec function the uses of
+    /// the procedure it lowers to, so its counts cannot be added up here.
+    fn usedInstances(
+        allocator: std.mem.Allocator,
+        procedure_usage: []const Instances.ProcedureUse,
+        solved: *const Solved.Program,
+    ) std.mem.Allocator.Error![]usize {
+        const table = &solved.instances;
+        const used = try allocator.alloc(usize, table.fn_count);
+        @memset(used, 0);
+        for (procedure_usage, 0..) |fn_use, index| {
+            if (fn_use.external_calls == 0 and fn_use.value_refs == 0 and !fn_use.is_root) continue;
+            used[@backingInt(table.specFnSource(@fromBackingInt(@as(u32, @intCast(index)))))] += 1;
+        }
+        return used;
+    }
+
     fn use(self: *const InlineAnalyzer, fn_id: SpecFnId) Instances.ProcedureUse {
         return self.procedure_usage[specIndex(fn_id)];
     }
@@ -288,6 +315,9 @@ const InlineAnalyzer = struct {
     fn singleUseCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) ?Lifted.ExprId {
         const fn_use = self.use(fn_id);
         if (fn_use.external_calls != 1 or fn_use.value_refs != 0 or fn_use.is_root) return null;
+        // One call to each of several instances is several uses of one body,
+        // so the body stays one procedure per instance.
+        if (self.used_instances[@backingInt(self.source(fn_id))] != 1) return null;
 
         const call_expr_id = fn_use.external_call_expr orelse
             Common.invariant("single-use function had no external call expression");

@@ -620,7 +620,7 @@ pub const Emitter = struct {
             },
             .nominal => |n| try self.tag("Named", &.{ try self.str(self.types.nameText(n.name)), try self.tyList(self.types.tySlice(n.args)), try self.ty(n.backing) }),
             .func => |f| try self.tag("Fn", &.{ try self.tyList(self.types.tySlice(f.params)), try self.ty(f.ret) }),
-            .opaque_ => |o| try self.tag("Opaque", &.{ try self.str(self.types.nameText(o.name)), try self.identityOf(self.typeIdentity(o.name, o.origin)), try self.tyList(self.types.tySlice(o.args)) }),
+            .opaque_ => |o| try self.tag("Abstract", &.{ try self.str(self.types.nameText(o.name)), try self.identityOf(self.typeIdentity(o.name, o.origin)), try self.tyList(self.types.tySlice(o.args)) }),
             .recursive => |name| try self.tag("Recursive", &.{try self.str(self.types.nameText(name))}),
         };
         try self.ty_cache.put(self.gpa, id, node);

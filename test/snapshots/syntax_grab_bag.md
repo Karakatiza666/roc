@@ -2222,7 +2222,7 @@ expect {
 			(ty-record)))
 	(d-let
 		(p-assign (ident "tuple"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-malformed)))
 	(s-import (mod "pf.Stdout") (alias "Stdout")

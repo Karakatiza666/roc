@@ -3,7 +3,7 @@
 //!
 //! The compiler keys primitives and nominals by their full identity
 //! (`ir.PrimOrigin`, `types.Origin`). A translator compares these 128-bit
-//! hashes of the same identities instead. `Prim.id` and `Opaque`'s type id
+//! hashes of the same identities instead. `Prim.id` and `Abstract`'s type id
 //! (`check/code_emit.zig`) and the constants `Code.prim` and `Code.type_id`
 //! (`check/code_reifier.zig`) all come from the functions here, so an id the
 //! walk emits equals the one the identity API gives for the same definition.

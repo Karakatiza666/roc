@@ -61,7 +61,7 @@ EndOfFile,
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-call (constraint-fn-var 451)
+(e-call (constraint-fn-var 297)
 	(e-lambda
 		(args
 			(p-record-destructure
@@ -85,13 +85,13 @@ EndOfFile,
 									(record-destruct (label "e") (ident "e")
 										(required
 											(p-assign (ident "e")))))))))))
-		(e-dispatch-call (method "plus") (constraint-fn-var 417)
+		(e-dispatch-call (method "plus") (constraint-fn-var 263)
 			(receiver
-				(e-dispatch-call (method "plus") (constraint-fn-var 415)
+				(e-dispatch-call (method "plus") (constraint-fn-var 261)
 					(receiver
-						(e-dispatch-call (method "plus") (constraint-fn-var 413)
+						(e-dispatch-call (method "plus") (constraint-fn-var 259)
 							(receiver
-								(e-dispatch-call (method "plus") (constraint-fn-var 411)
+								(e-dispatch-call (method "plus") (constraint-fn-var 257)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "a"))))

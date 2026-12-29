@@ -149,6 +149,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/try_suffix_test.zig"));
     std.testing.refAllDecls(@import("test/expect_control_flow_test.zig"));
     std.testing.refAllDecls(@import("test/expect_capture_test.zig"));
+    std.testing.refAllDecls(@import("test/code_identity_capture_test.zig"));
     std.testing.refAllDecls(@import("test/local_let_scoping_test.zig"));
     std.testing.refAllDecls(@import("test/uninitialized_var_test.zig"));
     std.testing.refAllDecls(@import("test/var_capture_test.zig"));

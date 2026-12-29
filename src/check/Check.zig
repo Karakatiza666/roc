@@ -34,6 +34,7 @@ const static_dispatch = @import("static_dispatch_registry.zig");
 const var_uses = @import("var_uses.zig");
 const body_analyses = @import("body_analyses.zig");
 const reify_only = @import("reify_only.zig");
+const reify_interface = @import("reify_interface.zig");
 const code_roots = @import("code_roots.zig");
 const code_opacity = @import("code_opacity.zig");
 
@@ -561,6 +562,14 @@ closed_dispatch_targets: std.AutoArrayHashMapUnmanaged(Var, ClosedDispatchTarget
 /// site selects no dispatch target instantiation, so the reify-only pass
 /// reads its edge here (design.md "Reify-Only Definitions").
 closed_dispatch_sites: std.AutoArrayHashMapUnmanaged(CIR.Expr.Idx, reify_only.Dispatch) = .empty,
+/// Where the dispatches of a relation run, for each relation whose site no
+/// dispatch edge gives (`runSite`, design.md "Reify-Only
+/// Definitions"), keyed by the relation's raw callable var. Each entry is
+/// recorded when the relation is made, never reconstructed later.
+dispatch_site_sources: collections.DenseMapUnmanaged(Var, DispatchSiteSource) = .empty,
+/// The keys of `dispatch_site_sources` in the order they were recorded, so a
+/// discarded instantiating probe removes those it recorded.
+dispatch_site_source_order: std.ArrayListUnmanaged(Var) = .empty,
 current_expect_effect_slot: ?ExpectEffectSlotId = null,
 /// Dense table of top-level patterns, and whether their defs have been processed.
 top_level_ptrns: std.ArrayListUnmanaged(?DefProcessed),
@@ -806,8 +815,9 @@ open_predeclared_schemes: std.ArrayListUnmanaged(CIR.Annotation.Idx) = .empty,
 /// returns a `Code`. Empty for a module that declares none, which is what
 /// keeps a call in an ordinary module from paying for the lookup.
 staged_templates: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, StagedCode) = .empty,
-/// The expression of the top-level definition, or the body of the top-level
-/// `expect`, being checked. Every reification site is recorded under it.
+/// The expression of the top-level definition, the body of the top-level
+/// `expect`, or the field default (`checkPendingDefaults`) being checked.
+/// Every reification site is recorded under it.
 current_code_owner: ?CIR.Expr.Idx = null,
 /// The owner of each reification site, by the site's node. Read when a site
 /// whose function type is erroneous poisons the root it was written in.
@@ -1388,6 +1398,16 @@ comptime_fixed_bindings: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, void) = .empt
 /// follows `scheme_owner_parents` from it to find the schemes around the call
 /// (design.md "Bound Instance Roots").
 bound_call_scheme_owners: std.AutoHashMapUnmanaged(CIR.Expr.Idx, Var) = .empty,
+/// The calls that bind their sites, are expression root candidates and have
+/// a promotion proof. Their sites are `other` until
+/// `finalizeBoundCallPromotions` decides the proof after promotion settles
+/// (design.md "Bound Instance Roots").
+bound_call_promotion_proofs: std.ArrayListUnmanaged(BoundCallPromotionProof) = .empty,
+/// The constraint callables of the dispatches whose selected target is a
+/// local procedure that was not promoted, and of each dispatch they derive
+/// from. This is the first source of `contextual_dispatch_fn_vars`, kept
+/// apart for `finalizeBoundCallPromotions`.
+local_procedure_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Sparse conjunctions of pending procedure-promotion facts. Children always
 /// precede parents, and summaries share IDs rather than copying dependency sets.
 hoist_promotion_dependencies: std.ArrayListUnmanaged(HoistPromotionDependency) = .empty,
@@ -2305,6 +2325,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .successful_dispatch_fn_vars = .settled,
     .closed_dispatch_targets = .settled,
     .closed_dispatch_sites = .keyed,
+    .dispatch_site_sources = .keyed,
+    .dispatch_site_source_order = .keyed,
     .current_expect_effect_slot = .lexical,
     .top_level_ptrns = .keyed,
     .bodyless_local_ptrns = .keyed,
@@ -2478,6 +2500,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .code_site_bindings = .keyed,
     .comptime_fixed_bindings = .keyed,
     .bound_call_scheme_owners = .keyed,
+    .bound_call_promotion_proofs = .keyed,
+    .local_procedure_dispatch_fn_vars = .keyed,
     .hoist_promotion_dependencies = .keyed,
     .hoist_promotion_conjunctions = .keyed,
     .pending_comptime_conditions = .settled,
@@ -3262,8 +3286,9 @@ const InstantiationEvidence = union(enum) {
     /// scheme. The use's own record is written separately, against the
     /// definition's own scheme (`replayPredeclaredSchemeUse`,
     /// `recordInFlightPredeclaredSchemeUse`), so this copy records none. It
-    /// is still a use: its copies take the use's `runs` bit.
-    predeclared_use,
+    /// is still a use: its copies take the use's `runs` bit. The payload is
+    /// the use's expression.
+    predeclared_use: CIR.Expr.Idx,
     dispatch_target: struct {
         /// The node the edge is recorded at: the expression that introduced
         /// the constraint or the pattern of the definition it selects. Zero,
@@ -3293,6 +3318,18 @@ const InstantiationEvidence = union(enum) {
             .none => true,
             .value_use, .nested_function_use, .predeclared_use, .platform_requirement => checker.creationRuns(),
             .dispatch_target => |site| site.runs,
+        };
+    }
+
+    /// The use this instantiation is for, whose `runs` bit `runsMask`
+    /// gives: the site of each constraint the instantiation copies
+    /// (`DispatchSiteSource.use`). Null for an instantiation with no use, and for
+    /// a dispatch target, whose copies have the site of its edge.
+    fn useSite(self: InstantiationEvidence) ?CIR.Expr.Idx {
+        return switch (self) {
+            .none, .dispatch_target => null,
+            .value_use, .nested_function_use, .predeclared_use => |expr| expr,
+            .platform_requirement => |site| site.expr,
         };
     }
 
@@ -3345,11 +3382,15 @@ const DispatchTargetInstantiation = struct {
     /// obligation derived for a structural comparison or hash names the
     /// comparison or hash it serves.
     intro_expr: collections.OptionalId(CIR.Expr.Idx),
-    /// The use site of this edge in this module (`dispatchSiteExpr`): the
+    /// The use site of this edge in this module (`runSite`): the
     /// expression that the dispatch runs at. A derived edge has the site of
     /// the edge it was derived from. The reify-only pass maps this site to
     /// the top-level definition or `expect` that holds it.
     site_expr: collections.OptionalId(CIR.Expr.Idx),
+    /// Whether `site_expr` runs: no description-only body encloses it
+    /// (`RunSite.runs`). An edge derived from this one, and a generated
+    /// codec call whose relation has this edge's site, take it.
+    site_runs: bool,
     /// The `runs` bit of the constraint this edge resolves.
     runs: bool,
 };
@@ -3505,7 +3546,7 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DispatchTargetInstantiation) == 96);
     std.debug.assert(@sizeOf(DispatchReplaySource) == 36);
     std.debug.assert(@sizeOf(UseInstance) == 72);
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DeferredLinkContext) == 64);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DeferredLinkContext) == 56);
     std.debug.assert(@sizeOf(UseReplaySource) == 32);
 }
 
@@ -4010,10 +4051,14 @@ fn registerInstantiatedSchemeRequirement(
     self: *Self,
     requirement: InstantiatedSchemeDispatchRequirement,
     instantiation_expr: ?CIR.Expr.Idx,
+    /// The use the requirement was copied for (`DispatchSiteSource.use`).
+    use_site: ?UseSite,
     parent_constraint_fn_var: ?Var,
     receiver_position: AmbiguityCandidate.Position,
     env: *Env,
 ) Allocator.Error!void {
+    // The copy's site holds whether or not its receiver carried it.
+    if (use_site) |use| try self.recordDispatchSiteSource(requirement.constraint.fn_var, .{ .use = use });
     // Copying the receiver registered every constraint it carries, a
     // literal's conversion with the literal's own facts.
     if (requirement.carried_by_receiver) return;
@@ -4539,6 +4584,13 @@ const HoistPromotionDependency = struct {
         both: struct { left: HoistPromotionDependencyId, right: HoistPromotionDependencyId },
     },
     available: bool = false,
+};
+
+/// A call that binds its sites and waits for its frame's promotion proof
+/// (`Check.bound_call_promotion_proofs`).
+const BoundCallPromotionProof = struct {
+    call: CIR.Expr.Idx,
+    dependency: HoistPromotionDependencyId,
 };
 
 const PendingComptimeCondition = struct {
@@ -5287,6 +5339,11 @@ const CodecDerivationFrame = struct {
     instance_copies: CodecInstanceCopies = .{},
     /// The relation the derivation satisfies, its source constraint.
     relation_fn_var: Var,
+    /// The relation's site (`runSite`), when the derivation resolves
+    /// it. The derived codec is lowered wherever code at that site is
+    /// lowered, so each call the derivation generates has this site and runs
+    /// exactly when the site runs (`instantiateGeneratedCodecMethodTarget`).
+    relation_site: RunSite,
     dispatcher_var: Var,
     runtime_fn_var: Var,
     encoding_var: Var,
@@ -7308,10 +7365,17 @@ fn reportGeneralizationNestingLimit(self: *Self, region: Region) Allocator.Error
 fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     self.contextual_dispatch_fn_vars.clearRetainingCapacity();
     self.contextual_dispatch_exprs.clearRetainingCapacity();
+    self.local_procedure_dispatch_fn_vars.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
         if (self.promoted_local_procedure_patterns.contains(pattern)) continue;
         try self.markContextualDispatch(instantiation.constraint_fn_var);
+        var lineage: ?Var = instantiation.constraint_fn_var;
+        while (lineage) |fn_var| {
+            const entry = try self.local_procedure_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
+            if (entry.found_existing) break;
+            lineage = self.dispatchDerivationParent(fn_var);
+        }
     }
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
         try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
@@ -8140,6 +8204,11 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     if (code_selection.binds_inputs) {
         if (self.active_scheme_root) |owner| try self.bound_call_scheme_owners.put(self.gpa, expr, owner);
     }
+    // A bound call with a promotion proof waits for promotion to settle
+    // (`finalizeBoundCallPromotions`). Reserve its entry here.
+    if (code_selection.binds_inputs and self_root_only and frame.promotion_dependency.get() != null) {
+        try self.bound_call_promotion_proofs.ensureUnusedCapacity(self.gpa, 1);
+    }
     const top_level_equivalent = semantically_eligible and !frame.has_contextual_dependency;
     const selection_allowed = frame.hoist_position.allowsSelection();
     const roles = if (top_level_equivalent and !passes_sites)
@@ -8221,14 +8290,23 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     // The whole right side of a polymorphic constant is no candidate, but
     // only its type can tie it to the constant: each closed instance of the
     // constant binds its inputs (design.md "Bound Instance Roots").
+    // A candidate with a promotion proof gets `other` sites now; they become
+    // `sites_only` when the proof holds after promotion settles.
+    const expr_root_candidate = frame.constant_rhs or (frame_index != 0 and can_be_root and selection_allowed);
     code_selection.commit(
         self.cir,
         &self.hoist_runtime_code_sites,
         frame.runtime_code_site_start,
         expr,
-        (frame.constant_rhs or (frame_index != 0 and can_be_root and selection_allowed)) and
-            frame.promotion_dependency.get() == null,
+        expr_root_candidate and frame.promotion_dependency.get() == null,
     );
+    if (code_selection.binds_inputs and self_root_only and expr_root_candidate) {
+        if (frame.promotion_dependency.get()) |dependency| {
+            // A proof names a callable that only a committed relation keeps.
+            std.debug.assert(self.probe_depth == 0);
+            self.bound_call_promotion_proofs.appendAssumeCapacity(.{ .call = expr, .dependency = dependency });
+        }
+    }
 
     if (builtin.mode == .debug and has_child_candidates) {
         switch (action) {
@@ -8690,6 +8768,41 @@ fn localDeclForPattern(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!?C
         self.local_decls_indexed = true;
     }
     return self.local_decl_by_pattern.get(pattern);
+}
+
+/// Decide each bound call that waits for its frame's promotion proof
+/// (`bound_call_promotion_proofs`). A proof holds for a bound call when the
+/// frame reads no local procedure that checking does not promote: a
+/// `.procedure` proof holds when the procedure is promoted, and a
+/// `.dispatch` proof when its callable selects, or derives a dispatch that
+/// selects, no unpromoted local procedure. Evidence that the scheme around
+/// the call supplies, and a name of an in-flight definition, do not withdraw
+/// a bound call: each closing use fixes those types (design.md "Bound
+/// Instance Roots"). The sites of a call whose proof holds become
+/// `sites_only`.
+fn finalizeBoundCallPromotions(self: *Self) Allocator.Error!void {
+    if (self.bound_call_promotion_proofs.items.len == 0) return;
+    const dependencies = self.hoist_promotion_dependencies.items;
+    const holds = try self.gpa.alloc(bool, dependencies.len);
+    defer self.gpa.free(holds);
+    // Append order is topological: conjunction children precede parents.
+    for (dependencies, 0..) |dependency, index| {
+        holds[index] = switch (dependency.proof) {
+            .procedure => |pattern| self.promoted_local_procedure_patterns.contains(pattern),
+            .dispatch => |fn_var| !self.local_procedure_dispatch_fn_vars.contains(fn_var),
+            .in_flight_lookup => true,
+            .both => |both| blk: {
+                std.debug.assert(@backingInt(both.left) < index and @backingInt(both.right) < index);
+                break :blk holds[@backingInt(both.left)] and holds[@backingInt(both.right)];
+            },
+        };
+    }
+    for (self.bound_call_promotion_proofs.items) |pending| {
+        std.debug.assert(@backingInt(pending.dependency) < dependencies.len);
+        if (!holds[@backingInt(pending.dependency)]) continue;
+        self.cir.markBoundCallSitesOnly(ModuleEnv.nodeIdxFrom(pending.call));
+    }
+    self.bound_call_promotion_proofs.clearRetainingCapacity();
 }
 
 fn finalizeComptimeConditions(self: *Self) Allocator.Error!void {
@@ -9705,6 +9818,8 @@ const HoistSelectionTestState = struct {
         checker.code_site_bindings = .{};
         checker.comptime_fixed_bindings = .{};
         checker.bound_call_scheme_owners = .{};
+        checker.bound_call_promotion_proofs = .empty;
+        checker.local_procedure_dispatch_fn_vars = .empty;
         checker.hoist_promotion_dependencies = .empty;
         checker.hoist_promotion_conjunctions = .empty;
         checker.pending_comptime_conditions = .empty;
@@ -9722,6 +9837,8 @@ const HoistSelectionTestState = struct {
         self.checker.code_site_bindings.deinit(self.allocator);
         self.checker.comptime_fixed_bindings.deinit(self.allocator);
         self.checker.bound_call_scheme_owners.deinit(self.allocator);
+        self.checker.bound_call_promotion_proofs.deinit(self.allocator);
+        self.checker.local_procedure_dispatch_fn_vars.deinit(self.allocator);
         self.checker.pending_comptime_conditions.deinit(self.allocator);
         self.checker.hoist_frames.deinit(self.allocator);
         self.checker.hoist_expr_candidates.deinit(self.allocator);
@@ -14981,6 +15098,8 @@ fn markBindingSchemeVar(self: *Self, var_: Var) Allocator.Error!void {
 /// stored in checked module output. Scanning node order once avoids maintaining
 /// a sorted list while dependency-order checking discovers schemes.
 fn finalizeBindingSchemeNodes(self: *Self) Allocator.Error!void {
+    // Every bound call that waited for a promotion proof is decided.
+    std.debug.assert(self.bound_call_promotion_proofs.items.len == 0);
     self.cir.binding_schemes.clearRetainingCapacity();
     var raw_node: usize = 0;
     while (raw_node < self.binding_scheme_nodes.bit_length) : (raw_node += 1) {
@@ -16458,6 +16577,7 @@ fn instantiateVarHelpFromScheme(
         .target_fn_var = if (target) |site| site.constraint_fn_var else null,
         .registers_use = registers_use,
         .instantiation_expr = self.instantiation_source_expr,
+        .use_site = useSiteOf(evidence.useSite(), instantiator.runs_mask),
         .group_index = self.currentGroupIndex(),
         .copy_origins = copy_origins,
         .deferred = if (self.scratch_deferred_callables.items.len != 0) &self.scratch_deferred_placeholders else null,
@@ -16547,6 +16667,7 @@ fn instantiateVarHelpFromScheme(
         try self.registerInstantiatedSchemeRequirement(
             requirement,
             self.instantiation_source_expr,
+            useSiteOf(evidence.useSite(), instantiator.runs_mask),
             requirement_parent,
             self.instantiatedReceiverPosition(&row_tail_copies, requirement.receiver_var),
             env,
@@ -16616,6 +16737,9 @@ const InstantiatedVarContext = struct {
     target_fn_var: ?Var,
     registers_use: bool,
     instantiation_expr: ?CIR.Expr.Idx,
+    /// The use the instantiation is for (`InstantiationEvidence.useSite`),
+    /// with the instantiation's `runs_mask`.
+    use_site: ?UseSite,
     group_index: ?u32,
     /// The instantiation's copies whose region is that of the variable each
     /// was copied from, when its copies take their regions that way.
@@ -16794,6 +16918,7 @@ inline fn registerInstantiatedVar(
                 }
             }
             if (has_other_constraint and ctx.states_dispatches) {
+                if (ctx.use_site) |use_site| try self.recordDispatchUseSites(constraints, use_site);
                 try self.registerInstantiatedAttachedDispatch(
                     fresh_var,
                     fresh_constraints,
@@ -18661,11 +18786,17 @@ fn ensureBuiltinNominalDeclEntries(self: *Self) Allocator.Error!void {
     const first_new_var: usize = @intCast(self.types.len());
 
     var statements: [CIR.builtin_type_specs.len]u32 = undefined;
-    inline for (CIR.builtin_type_specs, &statements) |spec, *statement| statement.* = @backingInt(@field(indices, spec.type_field));
+    var statement_count: usize = 0;
+    inline for (CIR.builtin_type_specs) |spec| {
+        if (spec.eager_decl_entry) {
+            statements[statement_count] = @backingInt(@field(indices, spec.type_field));
+            statement_count += 1;
+        }
+    }
     try copy_import.ensureNominalDeclsForStatements(
         &builtin_env.types,
         self.types,
-        &statements,
+        statements[0..statement_count],
         &self.var_map,
         null,
         .of(builtin_env),
@@ -19335,6 +19466,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     try self.finalizePromotedLocalProcedures();
     try self.pruneSelectedHoistedRootsAfterSolving();
     try self.finalizeComptimeConditions();
+    try self.finalizeBoundCallPromotions();
 
     try self.verifyPredeclaredSchemeUsesRecorded();
     try self.finalizeBindingSchemeNodes();
@@ -19362,6 +19494,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
             .typesAreFinal = publishedTypesAreFinal,
         }, .given)).?;
     } else self.debugAssertEarlyInterfaceComplete();
+    try self.publishReifyExports(file.published.?.definitions.items);
     try checking_interface.complete(self.cir, &file.scope, &file.published.?);
     file.deinit(self);
     self.file_check = null;
@@ -20115,7 +20248,11 @@ const ReifyOnlyName = struct {
     }
 };
 
-fn reifyOnlyDisplayName(env: *const ModuleEnv, def_idx: CIR.Def.Idx) ReifyOnlyName {
+/// The name of definition `def_idx` of this module or of the builtin module,
+/// which importers read whole. Any other imported definition's name comes
+/// from its module's export (`reifyOnlyName`).
+fn reifyOnlyDisplayName(self: *const Self, env: *const ModuleEnv, def_idx: CIR.Def.Idx) ReifyOnlyName {
+    std.debug.assert(env == @as(*const ModuleEnv, self.cir) or env.module_role == .builtin);
     for (env.method_defs.entries.items()) |entry| {
         if (entry.value.def_idx != def_idx) continue;
         const header_idx = switch (env.store.getStatement(entry.key.owner)) {
@@ -20146,6 +20283,73 @@ fn reifyOnlyDisplayName(env: *const ModuleEnv, def_idx: CIR.Def.Idx) ReifyOnlyNa
         };
     }
     return .{ .owner = null, .item = defDisplayName(env, def_idx) };
+}
+
+/// The name of `target` in reports of reify-only code. An imported
+/// definition's name is the one its module exported.
+fn reifyOnlyName(self: *const Self, target: reify_only.Target) ReifyOnlyName {
+    if (target.env == @as(*const ModuleEnv, self.cir) or target.env.module_role == .builtin) return self.reifyOnlyDisplayName(target.env, target.def);
+    const export_ = reify_interface.exported(target.env, target.def);
+    return .{ .owner = export_.owner(), .item = export_.item() };
+}
+
+/// Publish what an importer's reify-only report reads about each published
+/// definition `definitions` of this module (`ModuleEnv.reify_exports`): its
+/// name, and for an intrinsic the frame at its declaration. It runs after
+/// `publishReifyOnlyDefs`, whose text it extends.
+fn publishReifyExports(self: *Self, definitions: []const CIR.Def.Idx) Allocator.Error!void {
+    var exports: std.ArrayListUnmanaged(ModuleEnv.ReifyExport) = .empty;
+    defer exports.deinit(self.gpa);
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(self.gpa);
+    const empty_text: ModuleEnv.ReifyOnlyText = .{ .start = 0, .len = 0 };
+    for (definitions) |def_idx| {
+        const name = self.reifyOnlyDisplayName(self.cir, def_idx);
+        var record: ModuleEnv.ReifyExport = .{
+            .def = def_idx,
+            .owner = empty_text,
+            .has_owner = 0,
+            .item = empty_text,
+            .intrinsic_frame = .{ .text = empty_text, .path = empty_text, .line = 0, .column = 0, .end_line = 0, .end_column = 0 },
+            .is_intrinsic = 0,
+        };
+        if (name.owner) |owner| {
+            const start = text.items.len;
+            try text.appendSlice(self.gpa, owner);
+            record.owner = try ReifyOnlyChain.textRange(start, text.items.len);
+            record.has_owner = 1;
+        }
+        const item_start = text.items.len;
+        try text.appendSlice(self.gpa, name.item);
+        record.item = try ReifyOnlyChain.textRange(item_start, text.items.len);
+        const def = self.cir.store.getDef(def_idx);
+        if (self.cir.isIntrinsicDef(def)) {
+            const frame_start = text.items.len;
+            try text.print(self.gpa, "{f} is an intrinsic", .{name});
+            const frame_text = try ReifyOnlyChain.textRange(frame_start, text.items.len);
+            const path_start = text.items.len;
+            try text.appendSlice(self.gpa, self.cir.diagnosticSourceName());
+            const info = self.cir.calcRegionInfo(self.cir.store.getPatternRegion(def.pattern));
+            record.intrinsic_frame = .{
+                .text = frame_text,
+                .path = try ReifyOnlyChain.textRange(path_start, text.items.len),
+                .line = info.start_line_idx + 1,
+                .column = info.start_col_idx + 1,
+                .end_line = info.end_line_idx + 1,
+                .end_column = info.end_col_idx + 1,
+            };
+            record.is_intrinsic = 1;
+        }
+        try exports.append(self.gpa, record);
+    }
+    // The interface publishes each definition once, in the order it reaches
+    // them; importers look an export up by definition id.
+    std.mem.sort(ModuleEnv.ReifyExport, exports.items, {}, struct {
+        fn lessThan(_: void, a: ModuleEnv.ReifyExport, b: ModuleEnv.ReifyExport) bool {
+            return @backingInt(a.def) < @backingInt(b.def);
+        }
+    }.lessThan);
+    try self.cir.setReifyExports(exports.items, text.items);
 }
 
 /// Where a region of `env` is, as one frame of a reify-only chain.
@@ -20227,24 +20431,27 @@ fn appendReifyOnlyChain(
 ) Allocator.Error!void {
     var current = start;
     while (true) {
-        const name = reifyOnlyDisplayName(current.env, current.def);
-        if (self.viewOf(current.env).use(current.def) == .intrinsic) {
-            const text_start = chain.text.items.len;
-            try chain.text.print(self.gpa, "{f} is an intrinsic", .{name});
-            try chain.frames.append(self.gpa, .{
-                .text = try ReifyOnlyChain.textRange(text_start, chain.text.items.len),
-                .place = .{ .source = .{
-                    .env = current.env,
-                    .region = current.env.store.getPatternRegion(current.env.store.getDef(current.def).pattern),
-                } },
-            });
-            const intrinsic_start = chain.text.items.len;
-            try chain.text.print(self.gpa, "{f}", .{name});
-            chain.intrinsic = try ReifyOnlyChain.textRange(intrinsic_start, chain.text.items.len);
-            return;
-        }
+        const name = self.reifyOnlyName(current);
         if (current.env != @as(*const ModuleEnv, self.cir)) {
-            const entry = current.env.reifyOnlyDef(current.def) orelse
+            const export_ = reify_interface.exported(current.env, current.def);
+            if (export_.intrinsicFrame()) |frame| {
+                std.debug.assert(self.viewOf(current.env).use(current.def) == .intrinsic);
+                try chain.frames.append(self.gpa, .{
+                    .text = try chain.appendText(self.gpa, current.env.reifyOnlyText(frame.text)),
+                    .place = .{ .exported = .{
+                        .path = try chain.appendText(self.gpa, current.env.reifyOnlyText(frame.path)),
+                        .line = frame.line,
+                        .column = frame.column,
+                        .end_line = frame.end_line,
+                        .end_column = frame.end_column,
+                    } },
+                });
+                const intrinsic_start = chain.text.items.len;
+                try chain.text.print(self.gpa, "{f}", .{name});
+                chain.intrinsic = try ReifyOnlyChain.textRange(intrinsic_start, chain.text.items.len);
+                return;
+            }
+            const entry = export_.reify_only orelse
                 base.invariant("check invariant violated: a reify-only chain reached an imported definition that is not reify-only", .{});
             for (current.env.reifyOnlyFrames(entry)) |frame| {
                 try chain.frames.append(self.gpa, .{
@@ -20261,17 +20468,32 @@ fn appendReifyOnlyChain(
             chain.intrinsic = try chain.appendText(self.gpa, current.env.reifyOnlyText(entry.intrinsic));
             return;
         }
+        if (self.cir.isIntrinsicDef(self.cir.store.getDef(current.def))) {
+            const text_start = chain.text.items.len;
+            try chain.text.print(self.gpa, "{f} is an intrinsic", .{name});
+            try chain.frames.append(self.gpa, .{
+                .text = try ReifyOnlyChain.textRange(text_start, chain.text.items.len),
+                .place = .{ .source = .{
+                    .env = current.env,
+                    .region = current.env.store.getPatternRegion(current.env.store.getDef(current.def).pattern),
+                } },
+            });
+            const intrinsic_start = chain.text.items.len;
+            try chain.text.print(self.gpa, "{f}", .{name});
+            chain.intrinsic = try ReifyOnlyChain.textRange(intrinsic_start, chain.text.items.len);
+            return;
+        }
         const entry = findReifyOnlyEntry(local_defs, current.def) orelse
             base.invariant("check invariant violated: a reify-only chain reached a definition of this module that is not reify-only", .{});
         const witness = entry.witness;
-        const target_name = reifyOnlyDisplayName(entry.target_env, witness.target_def);
+        const target_name = self.reifyOnlyName(.{ .env = entry.target_env, .def = witness.target_def });
         const text_start = chain.text.items.len;
         switch (witness.kind) {
             .call => try chain.text.print(self.gpa, "{f} calls {f}", .{ name, target_name }),
             .lookup => try chain.text.print(self.gpa, "{f} uses {f} as a value", .{ name, target_name }),
             .dispatch => {
                 try chain.text.print(self.gpa, "{f}", .{name});
-                if (entry.via) |used| try chain.text.print(self.gpa, " calls {f}, which", .{reifyOnlyDisplayName(used.env, used.def)});
+                if (entry.via) |used| try chain.text.print(self.gpa, " calls {f}, which", .{self.reifyOnlyName(.{ .env = used.env, .def = used.def })});
                 try self.appendDispatchText(&chain.text, self.cir, witness.method_name, target_name);
             },
         }
@@ -20361,8 +20583,8 @@ fn reportExistsOnlyInReifiedCode(
     // that definition, at this site.
     if (violation.via) |via| {
         const text_start = chain.text.items.len;
-        try chain.text.print(self.gpa, "{f}", .{reifyOnlyDisplayName(via.env, via.def)});
-        try self.appendDispatchText(&chain.text, self.cir, violation.method_name, reifyOnlyDisplayName(violation.target.env, violation.target.def));
+        try chain.text.print(self.gpa, "{f}", .{self.reifyOnlyName(.{ .env = via.env, .def = via.def })});
+        try self.appendDispatchText(&chain.text, self.cir, violation.method_name, self.reifyOnlyName(violation.target));
         try chain.frames.append(self.gpa, .{
             .text = try ReifyOnlyChain.textRange(text_start, chain.text.items.len),
             .place = .{ .source = .{ .env = self.cir, .region = self.cir.store.getExprRegion(violation.site) } },
@@ -20391,7 +20613,7 @@ fn reportExistsOnlyInReifiedCode(
     const value_use: ?problem.ExtraStringIdx = switch (violation.kind) {
         .lookup => blk: {
             const text_start = chain.text.items.len;
-            try chain.text.print(self.gpa, "{f}", .{reifyOnlyDisplayName(violation.target.env, violation.target.def)});
+            try chain.text.print(self.gpa, "{f}", .{self.reifyOnlyName(violation.target)});
             break :blk try self.problems.putExtraString(chain.text.items[text_start..]);
         },
         .call, .dispatch => null,
@@ -20514,7 +20736,7 @@ const ReifyOnlyResolver = struct {
 
     fn foreignReifyOnly(context: *const anyopaque, target: reify_only.Target) bool {
         _ = context;
-        return target.env.reifyOnlyWitness(target.def) != null;
+        return reify_interface.exported(target.env, target.def).reify_only != null;
     }
 
     fn associated(context: *const anyopaque, module_identity: base.ModuleIdentity.Idx) *const ModuleEnv {
@@ -27117,6 +27339,8 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.finalizeExpectEffectSlots();
     // Expression checking suppresses root selection, but constant-condition
     // warnings still need the same finalized procedure-availability proof.
+    // With no selection, no bound call is a candidate that waits for a proof.
+    std.debug.assert(self.bound_call_promotion_proofs.items.len == 0);
     if (self.pending_comptime_conditions.items.len != 0) {
         try self.finalizePromotedLocalProcedures();
         try self.finalizeComptimeConditions();
@@ -30294,7 +30518,7 @@ fn instantiatePendingPredeclaredSchemeUse(
     // Bit"): the predeclared scheme's where-clauses are copied before the
     // body sets their bits, so they are created set and each copy takes this
     // use's bit only.
-    const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .predeclared_use);
+    const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .{ .predeclared_use = source_expr });
     const use_copies = try self.appendPredeclaredUseFreshVars(self.cir.store.getDef(target_def).annotation.?);
     _ = try self.unify(use_var, instantiated, env);
 
@@ -30431,6 +30655,7 @@ fn replayPredeclaredSchemeUse(
                 }
                 if (has_literal_constraint) try self.recordOpenLiteralVar(fresh_var, flex.constraints, pending.source_expr);
                 if (has_other_constraint) {
+                    try self.recordDispatchUseSites(constraints, .{ .expr = pending.source_expr, .runs = pending.runs });
                     try self.registerInstantiatedAttachedDispatch(
                         fresh_var,
                         flex.constraints,
@@ -30459,6 +30684,7 @@ fn replayPredeclaredSchemeUse(
         try self.registerInstantiatedSchemeRequirement(
             requirement,
             pending.source_expr,
+            .{ .expr = pending.source_expr, .runs = pending.runs },
             null, // Named value uses start their own dispatch lineage.
             self.instantiatedReceiverPosition(&row_tail_copies, requirement.receiver_var),
             env,
@@ -31156,7 +31382,7 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                                 segment = self.types.getAliasBackingVar(alias);
                                 continue;
                             },
-                            .rigid => |rigid| if (self.holdsRowVariableWhereClause(rigid.constraints, current.var_)) {
+                            .rigid => |rigid| if (self.holdsRowVariableWhereClause(rigid.constraints)) {
                                 try endings.append(self.gpa, .{ .row = current.var_, .value = resolved.var_ });
                             },
                             .flex, .err, .field_presence => {},
@@ -31187,7 +31413,7 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
         const rigid = self.types.resolveVar(ending.row).desc.content.rigid;
         stated.clearRetainingCapacity();
         for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| {
-            if (!self.isValueFirstWhereClause(constraint, ending.row)) {
+            if (constraint.receiver != .holder or constraint.origin != .where_clause) {
                 try stated.append(self.gpa, constraint);
                 continue;
             }
@@ -31216,31 +31442,11 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
 
 /// Whether a rigid's constraints include a `where` clause not yet stated on
 /// the values its row ends (`stateRowVariableRequirementsOnTheirValues`).
-fn holdsRowVariableWhereClause(self: *Self, range: StaticDispatchConstraint.SafeList.Range, row: Var) bool {
+fn holdsRowVariableWhereClause(self: *Self, range: StaticDispatchConstraint.SafeList.Range) bool {
     for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
-        if (self.isValueFirstWhereClause(constraint, row)) return true;
+        if (constraint.receiver == .holder and constraint.origin == .where_clause) return true;
     }
     return false;
-}
-
-/// Whether a constraint is a `where` clause on the row variable `row` whose
-/// method takes the value as its first argument (`r.is_eq : r, r -> Bool`),
-/// so it is about each record or tag union that ends in `row` (design.md
-/// "Methods On Open Rows").
-fn isValueFirstWhereClause(self: *Self, constraint: StaticDispatchConstraint, row: Var) bool {
-    if (constraint.receiver != .holder or constraint.origin != .where_clause) return false;
-    var signature = constraint.fn_var;
-    const func = while (true) switch (self.types.resolveVar(signature).desc.content) {
-        .structure => |flat| switch (flat) {
-            .fn_pure, .fn_effectful, .fn_unbound => |func| break func,
-            .record, .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type => return false,
-        },
-        .alias => |alias| signature = self.types.getAliasBackingVar(alias),
-        .flex, .rigid, .field_presence, .err => return false,
-    };
-    const args = self.types.sliceVars(func.args);
-    if (args.len == 0) return false;
-    return self.types.resolveVar(args[0]).var_ == self.types.resolveVar(row).var_;
 }
 
 /// A `Code` may name a function parameter's type, or what the annotated
@@ -39220,6 +39426,7 @@ fn translatorCall(self: *const Self, context: problem.Context) ?CIR.Node.Idx {
         .try_operator_value,
         .early_return,
         .statement_value,
+        .var_update_call,
         .nominal_constructor,
         .fn_args_bound_var,
         .platform_requirement,
@@ -40247,7 +40454,7 @@ fn mkBoundCaptureDispatch(
         .provenance = constraintProvenance(null),
     };
     // The expect the site stands in watches the requirement.
-    if (expect_slot) |slot| try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = constraint_fn_var });
+    if (expect_slot) |slot| try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = constraint_fn_var, .region = region });
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
     const constrained_var = try self.freshFromContent(
         .{ .flex = Flex{ .name = null, .constraints = constraint_range } },
@@ -41314,7 +41521,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             // edge is recorded against the def's own scheme,
                             // which is the scheme its template publishes.
                             try self.recordInFlightLookup(.{ .def = processing_def.def_idx }, expr_idx, frame.binding_pattern);
-                            const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .predeclared_use);
+                            const instantiated = try self.instantiateBindingVar(scheme_var, env, .use_last_var, .{ .predeclared_use = expr_idx });
                             try self.recordInFlightPredeclaredSchemeUse(
                                 referenced_def.annotation.?,
                                 processing_def.def_idx,
@@ -41566,8 +41773,8 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
         },
         .e_lookup_external => |ext| {
             // `Code.prim`, `Code.type_id` and `Code.ty_of` are only ever called.
-            if (self.direct_callee_expr != expr_idx and self.codeIdentityCallee(expr_idx) != null) {
-                try self.rejectCodeIdentityValueUse(expr_idx, expr_var, expr_region);
+            if (self.identityIntrinsicOfLookup(expr_idx) != null and self.refusesIdentityLookup(expr_idx, false)) {
+                try self.rejectCodeIdentityValueUse(expr_idx, expr_var, expr_region, .identity_not_called);
                 break :check;
             }
             // With WaitingForDependencies phase, dependencies are guaranteed to be Done
@@ -41577,11 +41784,9 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 // its binder pattern rather than a def; only a def can be a
                 // generated method marker or an annotation-only declaration.
                 const target = self.viewOf(ext_ref.other_cir);
-                const reference: ModuleView.Use = if (target.definitionAtNode(ext_ref.other_cir_node_idx)) |target_def|
-                    target.use(target_def)
-                else
-                    .value;
-                if (reference == .intrinsic) try self.recordIntrinsicValueReference(expr_idx, ext_ref.other_cir, target_def);
+                const target_def = target.definitionAtNode(ext_ref.other_cir_node_idx);
+                const reference: ModuleView.Use = if (target_def) |def_idx| target.use(def_idx) else .value;
+                if (reference == .intrinsic) try self.recordIntrinsicValueReference(expr_idx, ext_ref.other_cir, target_def.?);
                 if (reference == .derived_method) {
                     try self.checkDerivedMethodReference(expr_idx, expr_var, ext_ref.other_cir, false, reference.derived_method, expr_region, env);
                 } else if (reference.isValueless()) {
@@ -44671,7 +44876,13 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             // an ordinary call even when it returns a `Code`.
             state.callee_returns_code = self.stagedCode(state.shape_func.ret) != null and
                 !self.argsHoldCode(self.types.sliceVars(state.shape_func.args));
-            state.code_identity = if (call_arg_expr_idxs.len == 1) self.codeIdentityCallee(call.func) else null;
+            // Canonicalization decided which calls are identity calls
+            // (`NodeStore.code_identity_calls`); checking reads that record.
+            state.code_identity = if (self.cir.store.codeIdentityCallKind(ModuleEnv.nodeIdxFrom(expr_idx))) |kind| switch (kind) {
+                .prim => .code_prim,
+                .type_id => .code_type_id,
+                .ty_of => .code_ty_of,
+            } else null;
             if (state.shape_result.isEstablished() and call_arg_expr_idxs.len != 0) {
                 try self.seedCallResultFromContext(&frame.nested_expected, state.shape_func.ret, env);
             }
@@ -44736,6 +44947,9 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     // `where` of that definition's scheme introduces no requirement here.
     if (state.code_identity == .code_prim and state.arg_index == 0) {
         try self.checkCodePrimReference(call_arg_expr_idxs[0], env);
+        // The reference never relates to its formal slot, so no held
+        // relation waits for it (`unrelated_call_formals`).
+        self.relatedCallFormal(state.formals_top.?);
         state.arg_index = 1;
     }
 
@@ -44818,7 +45032,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             .code_prim => .prim,
             .code_type_id => .type_id,
             .code_ty_of => .ty_of,
-            .str_inspect, .structural_eq, .parse_tag_union, .field_names_rename_fields, .field_names_shortest_name, .field_names_longest_name, .field_names_iter, .field_names_for_size, .field_name => unreachable, // codeIdentityCallee gives only these three
+            .str_inspect, .structural_eq, .parse_tag_union, .field_names_rename_fields, .field_names_shortest_name, .field_names_longest_name, .field_names_iter, .field_names_for_size, .field_name => unreachable, // a recorded identity call is one of these three
         });
     }
 
@@ -46903,11 +47117,8 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
             // (`rejectCodeIdentityValueUse`), and a call of one with one
             // argument evaluates nothing: publication writes the constant it
             // computes, and its argument is a reference or a type proxy.
-            if (self.codeIdentityCallee(call.func) != null) {
-                if (args.len == 1) return;
-            } else if (!self.retired_derived_method_callees.contains(call.func)) {
-                try pool.append(self.gpa, call.func);
-            }
+            if (store.codeIdentityCallKind(ModuleEnv.nodeIdxFrom(expr_idx)) != null) return;
+            if (self.identityIntrinsicOfLookup(call.func) == null and !self.retired_derived_method_callees.contains(call.func)) try pool.append(self.gpa, call.func);
             try pool.appendSlice(self.gpa, args);
         },
         .e_method_call => {
@@ -47085,8 +47296,9 @@ fn codePrimitivesItemType(self: *Self, env: *Env, region: Region) Allocator.Erro
 }
 
 /// `Code.prim`, `Code.type_id` or `Code.ty_of` when `callee` is a lookup of one of them, or
-/// null for any other callee.
-fn codeIdentityCallee(self: *Self, callee: CIR.Expr.Idx) ?can.BuiltinLowLevel.IntrinsicId {
+/// null for any other expression. Only refusals and the evaluation operands
+/// read it: canonicalization records the identity calls themselves.
+fn identityIntrinsicOfLookup(self: *Self, callee: CIR.Expr.Idx) ?can.BuiltinLowLevel.IntrinsicId {
     return switch (self.cir.store.getExpr(callee)) {
         .e_lookup_external => |ext| blk: {
             const module_idx = self.cir.imports.getResolvedModule(ext.module_idx) orelse break :blk null;
@@ -47155,14 +47367,24 @@ fn codeIdentityCallee(self: *Self, callee: CIR.Expr.Idx) ?can.BuiltinLowLevel.In
     };
 }
 
-
+/// Whether a lookup of `Code.prim`, `Code.type_id` or `Code.ty_of` at
+/// `expr_idx` is refused. The callee of a recorded identity call is
+/// accepted. A lookup that came through a type alias of `Code`
+/// (`through_alias`) is never the callee of a recorded call. Any other
+/// direct callee is the callee of a call that does not have one argument,
+/// which is checked as an ordinary call and reports its arity.
+fn refusesIdentityLookup(self: *Self, expr_idx: CIR.Expr.Idx, through_alias: bool) bool {
+    if (self.cir.store.isCodeIdentityCallee(ModuleEnv.nodeIdxFrom(expr_idx))) return false;
+    if (through_alias) return true;
+    return self.direct_callee_expr != expr_idx;
+}
 
 /// `Code.prim`, `Code.type_id` and `Code.ty_of` compute a constant at each
-/// call, so a use of one that is not the callee of the call being checked is
-/// an error.
-fn rejectCodeIdentityValueUse(self: *Self, expr_idx: CIR.Expr.Idx, expr_var: Var, region: Region) Allocator.Error!void {
+/// call, so a use of one that is not the callee of an identity call is an
+/// error.
+fn rejectCodeIdentityValueUse(self: *Self, expr_idx: CIR.Expr.Idx, expr_var: Var, region: Region, reason: problem.StagedCode.Reason) Allocator.Error!void {
     _ = try self.problems.appendProblem(.{ .staged_code = .{
-        .reason = .identity_not_called,
+        .reason = reason,
         .region = region,
     } });
     try self.markErroneous(expr_var);
@@ -47839,7 +48061,7 @@ fn pinWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), outer_rank
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
     while (true) {
-        try self.pinRequirementVarsReached(&pending, &seen, outer_rank, env);
+        try self.pinRequirementVarsReached(pending, &seen, outer_rank, env);
         // A `Code` argument whose type this pins is no longer this boundary's
         // to decide: an enclosing boundary or the module end decides it, and
         // relates its type to the `a` of its `Code(a)` there. That relation
@@ -51173,8 +51395,11 @@ fn checkResolvedAssociatedTarget(
 ) Allocator.Error!void {
     const target = self.viewOf(target_env);
     // `Code.prim`, `Code.type_id` and `Code.ty_of` are only ever called.
-    if (self.direct_callee_expr != expr_idx and target.codeIdentity(@backingInt(target_def_idx)) != null) {
-        try self.rejectCodeIdentityValueUse(expr_idx, expr_var, region);
+    if (target.codeIdentity(@backingInt(target_def_idx)) != null and self.refusesIdentityLookup(expr_idx, true)) {
+        // Only checking resolves a type alias of `Code`, so canonicalization
+        // never records a call through one.
+        const reason: problem.StagedCode.Reason = if (self.direct_callee_expr == expr_idx) .identity_through_alias else .identity_not_called;
+        try self.rejectCodeIdentityValueUse(expr_idx, expr_var, region, reason);
         return;
     }
     switch (target.use(target_def_idx)) {
@@ -53089,6 +53314,7 @@ const InstantiationMark = struct {
     record_constructions_len: usize,
     accepted_nominal_constructor_backings_len: usize,
     dispatch_target_instantiations_len: usize,
+    dispatch_site_source_order_len: usize,
     dispatch_derivations_len: usize,
     context_requirement_copies_len: usize,
     nested_template_links_len: usize,
@@ -53180,6 +53406,10 @@ const InstantiationMark = struct {
         while (self.check.dispatch_target_instantiations.items.len > self.dispatch_target_instantiations_len) {
             const removed = self.check.dispatch_target_instantiations.pop().?;
             const did_remove = self.check.dispatch_target_instantiation_by_fn_var.remove(removed.constraint_fn_var);
+            std.debug.assert(did_remove);
+        }
+        while (self.check.dispatch_site_source_order.items.len > self.dispatch_site_source_order_len) {
+            const did_remove = self.check.dispatch_site_sources.remove(self.check.dispatch_site_source_order.pop().?);
             std.debug.assert(did_remove);
         }
         self.check.probe_depth -= 1;
@@ -53307,6 +53537,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .record_constructions_len = self.record_constructions.items.len,
         .accepted_nominal_constructor_backings_len = accepted_nominal_constructor_backings_len,
         .dispatch_target_instantiations_len = dispatch_target_instantiations_len,
+        .dispatch_site_source_order_len = self.dispatch_site_source_order.items.len,
         .dispatch_derivations_len = dispatch_derivations_len,
         .context_requirement_copies_len = context_requirement_copies_len,
         .nested_template_links_len = nested_template_links_len,
@@ -54139,9 +54370,14 @@ fn checkPendingDefaults(self: *Self, env: *Env) std.mem.Allocator.Error!void {
             {},
             DefaultParamVar.rigidVarLessThan,
         );
+        // A Code site written in the default is recorded under the default's
+        // expression, which a site whose `f` is erroneous poisons.
+        const saved_owner = self.current_code_owner;
+        self.current_code_owner = pending.default_expr;
         const default_does_fx = try self.checkExpr(pending.default_expr, env, &.{
             .expected_type = .{ .var_ = expected_field_type, .context = .none },
         });
+        self.current_code_owner = saved_owner;
         // The LIVE purity judgment (design.md "Defaulted Fields"): a default
         // is any pure expression, and the compiler materializes it at every
         // construction site that omits the field—running effects at those
@@ -56287,6 +56523,15 @@ fn typeSchemeRequirementIndex(
     return null;
 }
 
+fn typeSchemeHasRequirement(
+    self: *Self,
+    scheme_idx: usize,
+    receiver_var: Var,
+    constraint: StaticDispatchConstraint,
+) bool {
+    return self.typeSchemeRequirementIndex(scheme_idx, receiver_var, constraint) != null;
+}
+
 const GeneralizedSchemeRequirementKey = struct {
     receiver_root: Var,
     fn_name: Ident.Idx,
@@ -58037,6 +58282,9 @@ fn copyRelationsOutward(
         .target_fn_var = null,
         .registers_use = false,
         .instantiation_expr = expr,
+        // Each copy keeps the site of its own requirement's use, which
+        // `registerInstantiatedSchemeRequirement` records.
+        .use_site = null,
         .group_index = self.currentGroupIndex(),
         .copy_origins = .none,
         .deferred = null,
@@ -58052,8 +58300,13 @@ fn copyRelationsOutward(
     const saved_source = self.instantiation_source_expr;
     defer self.instantiation_source_expr = saved_source;
     self.instantiation_source_expr = expr;
-    for (copies_start..self.instantiated_requirements_stack.items.len) |index| {
-        try self.registerInstantiatedSchemeRequirement(self.instantiated_requirements_stack.items[index], expr, null, .value, env);
+    for (requirements, copies_start..) |requirement, index| {
+        // The copy is the same requirement, so it keeps the site of its use.
+        const use_site: ?UseSite = if (self.dispatch_site_sources.get(requirement.constraint.fn_var)) |source| switch (source) {
+            .use => |use| use,
+            .generated => null,
+        } else null;
+        try self.registerInstantiatedSchemeRequirement(self.instantiated_requirements_stack.items[index], expr, use_site, null, .value, env);
     }
 }
 
@@ -60480,6 +60733,7 @@ fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!b
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
         if (self.plainWaitUnchanged(deferred)) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
+        if (deferred.waiting_on_plain_decision and self.waitsForAnnotatedRowDecision(deferred.constraints, deferred.var_)) continue;
         if (deferred.waiting_on_call_argument and try self.heldRelationsAwaitCallArgument(deferred.constraints)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.parse, deferred)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.encode, deferred)) continue;
@@ -65111,7 +65365,7 @@ fn instantiateDispatchTargetMethodVar(
     method_lookup: StaticDispatchMethodBinding,
     cycle_method_expr_var: ?Var,
     predeclared_scheme_for_method: ?Var,
-    site_expr: ?CIR.Expr.Idx,
+    site: RunSite,
     env: *Env,
     region: Region,
 ) Allocator.Error!Var {
@@ -65219,7 +65473,8 @@ fn instantiateDispatchTargetMethodVar(
         .derivations_start = derivations_start,
         .derivations_end = derivations_end,
         .intro_expr = .of(constraintIntroExpr(constraint)),
-        .site_expr = .of(site_expr),
+        .site_expr = .of(site.expr),
+        .site_runs = site.runs,
         .runs = constraint.runs,
     });
     self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
@@ -66300,6 +66555,7 @@ fn registerLinkedCopies(self: *Self, use_idx: u32, new_copies: []const LinkedCop
         .target_fn_var = null,
         .registers_use = true,
         .instantiation_expr = link.instantiation_expr.get(),
+        .use_site = .{ .expr = @fromBackingInt(self.cir.scheme_uses.items()[use.record].node_idx), .runs = link.runs_mask },
         .group_index = link.group_index.get(),
         .copy_origins = .none,
         .deferred = null,
@@ -67092,7 +67348,7 @@ fn replayDispatchTarget(
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     method_lookup: StaticDispatchMethodBinding,
-    site_expr: ?CIR.Expr.Idx,
+    site: RunSite,
     env: *Env,
 ) Allocator.Error!?Var {
     const pending_source = self.dispatch_replay_sources.items[replay_source_idx];
@@ -67201,7 +67457,8 @@ fn replayDispatchTarget(
         .method_name = constraint.fn_name,
         .method_var = method_var,
         .intro_expr = .of(constraintIntroExpr(constraint)),
-        .site_expr = .of(site_expr),
+        .site_expr = .of(site.expr),
+        .site_runs = site.runs,
         .runs = constraint.runs,
     });
     self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
@@ -67475,7 +67732,7 @@ noinline fn attemptDispatchReplay(
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     method_lookup: StaticDispatchMethodBinding,
-    site_expr: ?CIR.Expr.Idx,
+    site: RunSite,
     env: *Env,
 ) Allocator.Error!struct { method_var: ?Var = null, shape_hash: ?u64 = null } {
     const hash = try self.encodeDispatchReplayShape(dispatcher_var, constraint, method_lookup) orelse return .{};
@@ -67488,7 +67745,7 @@ noinline fn attemptDispatchReplay(
         return .{};
     }
     if (self.findDispatchReplaySource(hash, self.scratch_replay_shape.items)) |replay_source| {
-        if (try self.replayDispatchTarget(replay_source, dispatcher_var, constraint, method_lookup, site_expr, env)) |method_var| {
+        if (try self.replayDispatchTarget(replay_source, dispatcher_var, constraint, method_lookup, site, env)) |method_var| {
             return .{ .method_var = method_var };
         }
     }
@@ -67557,7 +67814,7 @@ fn resolveDispatchTargetMethodVar(
 
     const dispatch_expr = failure_expr orelse constraintIntroExpr(constraint);
     const dispatch_value: ?Var = if (dispatch_expr) |expr_idx| ModuleEnv.varFrom(expr_idx) else null;
-    const site_expr = self.dispatchSiteExpr(constraint, failure_expr);
+    const site = self.runSite(constraint, failure_expr);
 
     // Without a same-target ancestor neither the repeated-state rule nor the
     // growth rule has anything to compare against, so selection proceeds
@@ -67586,7 +67843,7 @@ fn resolveDispatchTargetMethodVar(
         if (!can_be_ancestor) try self.normalizeDispatchStateRows(dispatcher_var, constraint.fn_var, dispatch_value, env);
         var replay_shape_hash: ?u64 = null;
         if (replay_eligible) {
-            const attempt = try self.attemptDispatchReplay(dispatcher_var, constraint, method_lookup, site_expr, env);
+            const attempt = try self.attemptDispatchReplay(dispatcher_var, constraint, method_lookup, site, env);
             if (attempt.method_var) |method_var| return method_var;
             replay_shape_hash = attempt.shape_hash;
         }
@@ -67609,7 +67866,7 @@ fn resolveDispatchTargetMethodVar(
             method_lookup,
             cycle_method_expr_var,
             predeclared_scheme_for_method,
-            site_expr,
+            site,
             env,
             region,
         );
@@ -67641,7 +67898,7 @@ fn resolveDispatchTargetMethodVar(
                 ancestor_idx,
                 state_type_key,
                 failure_expr,
-                site_expr,
+                site,
             )) |method_var| return method_var;
             try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, null);
             return null;
@@ -67682,7 +67939,7 @@ fn resolveDispatchTargetMethodVar(
         method_lookup,
         cycle_method_expr_var,
         predeclared_scheme_for_method,
-        site_expr,
+        site,
         env,
         region,
     );
@@ -67706,24 +67963,97 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(OpenRecursiveDispatch) == 28);
 }
 
-/// The use site of a dispatch edge (`DispatchTargetInstantiation.site_expr`).
-/// An edge derived from another edge (a target's own requirement, or a
-/// component of a structural comparison or hash) runs where that edge runs,
-/// so it has the site of the nearest edge it was derived from that selected
-/// a target. Any other edge has its own site: the use that the constraint
-/// was copied for (`failure_expr`), or else the expression that created it.
-/// A component of a structural comparison whose own relation selected no
-/// target copies that comparison's provenance, so its own site is the
-/// comparison's.
-fn dispatchSiteExpr(self: *const Self, constraint: StaticDispatchConstraint, failure_expr: ?CIR.Expr.Idx) ?CIR.Expr.Idx {
+/// The use site of a dispatch edge (`DispatchTargetInstantiation.site_expr`),
+/// with whether that site runs. An edge derived from another edge (a
+/// target's own requirement, or a component of a structural comparison or
+/// hash) runs where that edge runs, so it has the site of the nearest edge it
+/// was derived from that selected a target. A relation that a value use
+/// copied runs at that use, and a generated codec call runs where the
+/// relation it was generated for runs (`dispatch_site_sources`). Any other
+/// edge has its own site: the use that the constraint was copied for
+/// (`failure_expr`), or else the expression that created it. A component of
+/// a structural comparison whose own relation selected no target copies that
+/// comparison's provenance, so its own site is the comparison's.
+///
+/// Whether the site runs comes with the site, from the same record: the
+/// edge's `site_runs`, the use's bit (`UseSite.runs`), or the site that the
+/// relation of a generated call had. A constraint with its own site was not
+/// copied by a use, so its bit is the bit of its creation, which is whether
+/// its site runs (design.md "The Runs Bit").
+fn runSite(self: *const Self, constraint: StaticDispatchConstraint, failure_expr: ?CIR.Expr.Idx) RunSite {
     var current = constraint.fn_var;
-    while (self.dispatchDerivationParent(current)) |parent| {
+    var steps: usize = 0;
+    while (true) {
+        const parent = self.dispatchDerivationParent(current) orelse if (self.dispatch_site_sources.get(current)) |source| switch (source) {
+            .use => |use| return .{ .expr = use.expr, .runs = use.runs },
+            .generated => |site| return site,
+        } else break;
         if (self.dispatch_target_instantiation_by_fn_var.get(parent)) |raw_index| {
-            return self.dispatch_target_instantiations.items[raw_index].site_expr.get();
+            const edge = self.dispatch_target_instantiations.items[raw_index];
+            return .{ .expr = edge.site_expr.get(), .runs = edge.site_runs };
         }
         current = parent;
+        // Each step follows one recorded derivation, and the derivations form
+        // no cycle: a relation exists before the derivations it makes.
+        steps += 1;
+        std.debug.assert(steps <= self.dispatch_target_instantiations.items.len + self.dispatch_derivations.items.len + self.component_derivations.items.len);
     }
-    return failure_expr orelse constraintIntroExpr(constraint);
+    return .{ .expr = failure_expr orelse constraintIntroExpr(constraint), .runs = constraint.runs };
+}
+
+/// The expression a dispatch runs at, and whether that expression runs: no
+/// description-only body encloses it (design.md "The Runs Bit"). A null
+/// expression is no site; its edge gives the reify-only pass nothing.
+const RunSite = struct {
+    expr: ?CIR.Expr.Idx,
+    runs: bool,
+};
+
+/// A value use that copied relations, with its `runs` bit: the
+/// `Instantiator.runs_mask` of its instantiation.
+const UseSite = struct {
+    expr: CIR.Expr.Idx,
+    runs: bool,
+};
+
+fn useSiteOf(expr: ?CIR.Expr.Idx, runs: bool) ?UseSite {
+    return if (expr) |use_expr| .{ .expr = use_expr, .runs = runs } else null;
+}
+
+/// Where the dispatches of a relation run (`dispatch_site_sources`).
+const DispatchSiteSource = union(enum) {
+    /// The value use whose instantiation copied the relation: a scheme
+    /// requirement or an attached dispatch constraint. The copy's `runs` bit
+    /// was ANDed with this use's. A later unification that grounds the
+    /// receiver while another expression is checked does not change it.
+    use: UseSite,
+    /// The site of the relation whose codec derivation made this generated
+    /// codec call (`CodecDerivationFrame.relation_site`). The generated call
+    /// runs where that relation runs.
+    generated: RunSite,
+};
+
+/// Record `use` as the use that copied the non-literal constraints of
+/// `constraints` (`DispatchSiteSource.use`). A literal conversion has the
+/// site of its literal (`LiteralDispatchPlan`), so it is no key.
+fn recordDispatchUseSites(self: *Self, constraints: []const StaticDispatchConstraint, use: UseSite) Allocator.Error!void {
+    for (constraints) |constraint| {
+        if (self.constraintIsLiteralConversion(constraint)) continue;
+        try self.recordDispatchSiteSource(constraint.fn_var, .{ .use = use });
+    }
+}
+
+fn recordDispatchSiteSource(self: *Self, fn_var: Var, source: DispatchSiteSource) Allocator.Error!void {
+    try self.dispatch_site_source_order.ensureUnusedCapacity(self.gpa, 1);
+    const entry = try self.dispatch_site_sources.getOrPut(self.gpa, fn_var);
+    if (entry.found_existing) {
+        // Each copy and each generated call has a fresh callable, which one
+        // use or one derivation makes.
+        std.debug.assert(std.meta.eql(entry.value_ptr.*, source));
+        return;
+    }
+    entry.value_ptr.* = source;
+    self.dispatch_site_source_order.appendAssumeCapacity(fn_var);
 }
 
 /// POLICY: recursive dispatch (design.md). A state that restates its
@@ -67741,7 +68071,7 @@ fn closeRecursiveDispatch(
     ancestor_idx: u32,
     state_type_key: [32]u8,
     failure_expr: ?CIR.Expr.Idx,
-    site_expr: ?CIR.Expr.Idx,
+    site: RunSite,
 ) Allocator.Error!?Var {
     if (try self.canonical_key_writer.containsError(dispatcher_var) or
         try self.canonical_key_writer.containsError(constraint.fn_var)) return null;
@@ -67804,7 +68134,8 @@ fn closeRecursiveDispatch(
         .method_name = constraint.fn_name,
         .method_var = ancestor.method_var,
         .intro_expr = .of(constraintIntroExpr(constraint)),
-        .site_expr = .of(site_expr),
+        .site_expr = .of(site.expr),
+        .site_runs = site.runs,
         .runs = constraint.runs,
     });
     self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
@@ -68390,6 +68721,7 @@ test "a method call on an undecided tag union waits until what it waits for chan
             .fn_var = fn_var,
             .fn_name = checker.cir.idents.is_eq,
             .origin = .method_call,
+            .runs = true,
         }});
         try checker.enqueueDeferredDispatchConstraint(&env, .{ .var_ = receiver, .constraints = range }, .current_group);
         try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
@@ -68875,6 +69207,16 @@ inline fn processDeferredDispatchEntryRelations(
     // states, so the relation is checked against them as for any annotated
     // type variable.
     var annotated_row_value: ?Var = null;
+    // The annotation can state a method of the relation on a value that this
+    // receiver is not related to yet. The boundary of the definition that
+    // names the row decides it.
+    if (self.waitsForAnnotatedRowDecision(deferred_constraint.constraints, deferred_constraint.var_)) {
+        self.plain_decisions_waiting = true;
+        var waiting = deferred_constraint;
+        waiting.waiting_on_plain_decision = true;
+        try self.scratch_deferred_static_dispatch_constraints.append(waiting);
+        return .next;
+    }
     const annotated_row = self.annotatedOpenRowOf(deferred_constraint.var_);
     if (annotated_row) |rigid_row| {
         if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_) or
@@ -71796,6 +72138,29 @@ fn annotatedRowRequirementFor(self: *Self, range: StaticDispatchConstraint.SafeL
         if (self.types.classHasRoot(stated_value, value_root)) return stated.fn_var;
     }
     return null;
+}
+
+/// Whether a relation on `receiver` waits for the boundary of the definition
+/// whose annotation names the row variable it ends in: the row states a
+/// method of `range`, but on no value of the receiver's class yet. A later
+/// call in that definition can relate the receiver to the stated value, as
+/// when a local function captures one record and takes the other
+/// (design.md "Methods On Open Rows", https://github.com/roc-lang/roc/issues/15194).
+fn waitsForAnnotatedRowDecision(self: *Self, range: StaticDispatchConstraint.SafeList.Range, receiver: Var) bool {
+    const row = self.annotatedOpenRowOf(receiver) orelse return false;
+    const rigid = self.types.resolveVar(row);
+    if (rigid.desc.rank == .generalized) return false;
+    if (@backingInt(rigid.desc.rank) >= self.plainDecisionBound()) return false;
+    const stated = rigid.desc.content.rigid.constraints;
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (constraint.origin.literalKind() != null) continue;
+        if (self.recordedWhereMethodSignature(constraint.fn_var) != null) continue;
+        if (self.annotatedRowRequirementFor(stated, constraint.fn_name, receiver) != null) continue;
+        for (self.types.sliceStaticDispatchConstraints(stated)) |statement| {
+            if (statement.receiver == .open_row_value and statement.fn_name.eql(constraint.fn_name)) return true;
+        }
+    }
+    return false;
 }
 
 /// The name an annotation wrote for a row variable, or null for an
@@ -75384,6 +75749,7 @@ fn beginImplicitParse(self: *Self, request: ImplicitParseRequest, env: *Env) All
         .requirement_fn_var = if (required_by) |child| child.requirement_fn_var else null,
         .embeds_ancestor = embeds_ancestor,
         .relation_fn_var = constraint_fn_var,
+        .relation_site = self.runSite(constraint, failure_expr),
         .dispatcher_var = dispatcher_var,
         .runtime_fn_var = runtime_fn_var,
         .encoding_var = encoding_var,
@@ -75543,6 +75909,7 @@ fn satisfyImplicitEncoderForConstraint(
         .requirement_fn_var = if (required_by) |child| child.requirement_fn_var else null,
         .embeds_ancestor = embeds_ancestor,
         .relation_fn_var = constraint_fn_var,
+        .relation_site = self.runSite(constraint, owner_expr),
         .dispatcher_var = dispatcher_var,
         .runtime_fn_var = shape.runtime_fn,
         .encoding_var = encoding_var,
@@ -76471,6 +76838,11 @@ fn instantiateGeneratedCodecMethodTarget(
     else
         try self.importedMethodScheme(method_lookup);
 
+    // The derivation that makes this call is running, and the generated
+    // call runs where the relation it derives for runs.
+    const frame = self.codec_derivation_frames.items[self.active_codec_derivation_frame orelse unreachable]; // generated calls are made only while a derivation validates
+    try self.recordDispatchSiteSource(evidence_var, .{ .generated = frame.relation_site });
+
     const records_before = self.cir.scheme_uses.items().len;
     const evidence: InstantiationEvidence = .{
         .dispatch_target = .{
@@ -76480,9 +76852,12 @@ fn instantiateGeneratedCodecMethodTarget(
             .shape_validation = method_lookup.is_this_module,
             .records_scheme_use = predeclared_scheme == null,
             // A generated codec body is generated once for its nominal and
-            // shared by every use of the codec, so the method it calls runs
-            // whenever any of those uses could run. This over-approximates.
-            .runs = true,
+            // shared by every use of the codec, and lowering keeps a derived
+            // codec's worker whatever the relation's bit. So the methods it
+            // calls run wherever the relation's site runs. This
+            // over-approximates the relation's own bit, and it is exact for
+            // the site (design.md "The Runs Bit").
+            .runs = frame.relation_site.runs,
         },
     };
     const method_var = if (method_lookup.is_this_module) local: {
@@ -81067,6 +81442,7 @@ test "structure walks find a repeated row label exactly when the canonical key w
             .fn_name = a,
             .fn_var = try Case.callable(store, try store.fresh()),
             .origin = .method_call,
+            .runs = true,
         };
         const methods = try store.appendStaticDispatchConstraints(&.{ requirement, requirement });
         const fn_var = try Case.callable(store, try store.freshFromContent(.{ .flex = Flex.init().withConstraints(methods) }));

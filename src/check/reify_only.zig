@@ -31,7 +31,6 @@ const std = @import("std");
 const base = @import("base");
 const can = @import("can");
 
-
 const Allocator = std.mem.Allocator;
 const ModuleEnv = can.ModuleEnv;
 const CIR = can.CIR;
@@ -260,14 +259,10 @@ const Walker = struct {
                 try self.skipped_roots.append(self.gpa, expr_idx);
                 continue;
             }
-            // Checking recorded each lookup of an intrinsic. Where the walk
-            // still reaches one, the two agree on whether it runs.
-            if (self.input.value_references.get(expr_idx)) |reference| {
-                std.debug.assert(reference.runs == (mode == .run_time));
-            }
             // The argument of `Code.prim` is no use of the definition it
             // names: the call computes its id, and nothing reads its value.
             const target = if (store.isCodePrimArgument(ModuleEnv.nodeIdxFrom(expr_idx))) null else try self.referenceTarget(expr_idx);
+            if (std.debug.runtime_safety) self.assertIntrinsicRecorded(mode, expr_idx, target);
             if (target) |found| {
                 const call = self.callees.get(expr_idx);
                 try self.addEdge(mode, .{
@@ -282,6 +277,21 @@ const Walker = struct {
                 });
             }
             try self.pushChildren(expr_idx);
+        }
+    }
+
+    /// Checking recorded each lookup of an intrinsic that the walk reaches,
+    /// and the two agree on whether it runs.
+    fn assertIntrinsicRecorded(self: *const Walker, mode: Mode, expr_idx: CIR.Expr.Idx, target: ?Target) void {
+        if (self.input.value_references.get(expr_idx)) |reference| {
+            std.debug.assert(reference.runs == (mode == .run_time));
+            return;
+        }
+        const found = target orelse return;
+        // A static call of a method is not a lookup.
+        const expr = self.cir.store.getExpr(expr_idx);
+        if (expr == .e_lookup_local or expr == .e_lookup_external or expr == .e_lookup_associated_resolved) {
+            std.debug.assert(!self.input.is_intrinsic(self.input.resolver.context, found));
         }
     }
 

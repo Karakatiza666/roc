@@ -157,47 +157,47 @@ EndOfFile,
 ~~~clojure
 (e-tuple
 	(elems
-		(e-dispatch-call (method "plus") (constraint-fn-var 429)
+		(e-dispatch-call (method "plus") (constraint-fn-var 275)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "minus") (constraint-fn-var 431)
+		(e-dispatch-call (method "minus") (constraint-fn-var 277)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "times") (constraint-fn-var 433)
+		(e-dispatch-call (method "times") (constraint-fn-var 279)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "div_by") (constraint-fn-var 435)
+		(e-dispatch-call (method "div_by") (constraint-fn-var 281)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "rem_by") (constraint-fn-var 437)
+		(e-dispatch-call (method "rem_by") (constraint-fn-var 283)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_lt") (constraint-fn-var 440)
+		(e-dispatch-call (method "is_lt") (constraint-fn-var 286)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_gt") (constraint-fn-var 443)
+		(e-dispatch-call (method "is_gt") (constraint-fn-var 289)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_lte") (constraint-fn-var 446)
+		(e-dispatch-call (method "is_lte") (constraint-fn-var 292)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_gte") (constraint-fn-var 449)
+		(e-dispatch-call (method "is_gte") (constraint-fn-var 295)
 			(receiver
 				(e-num (value "4")))
 			(args
@@ -212,7 +212,7 @@ EndOfFile,
 				(e-num (value "4")))
 			(rhs
 				(e-num (value "2"))))
-		(e-dispatch-call (method "div_trunc_by") (constraint-fn-var 457)
+		(e-dispatch-call (method "div_trunc_by") (constraint-fn-var 303)
 			(receiver
 				(e-num (value "4")))
 			(args
