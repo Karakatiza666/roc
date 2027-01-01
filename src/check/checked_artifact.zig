@@ -7468,8 +7468,9 @@ pub const CheckedTypeStore = struct {
         source: CheckedTypeId,
         substitution: *CheckedTypeSubstitution,
     ) Allocator.Error!union(enum) { done: CheckedTypeId, clone: struct { target: CheckedTypeId, snapshot: CheckedTypePayloadBuild } } {
-        // Every formal reaches a variable, so a root settled to reach none
-        // is no formal, holds none, and is its own image.
+        // A root settled to reach none holds no formal that reaches a
+        // variable. If it is a formal, its actual is the same type. Thus it
+        // is its own image.
         if (self.rootIdentity(source) == .free) return .{ .done = source };
 
         // A formal is matched by identity: an earlier substitution that
@@ -9847,9 +9848,12 @@ pub const CheckedTypeSubstitution = struct {
     /// image.
     independent: ?*const CheckedTypeSet = null,
 
-    /// Every formal is a flex or rigid variable, or an alias a platform
-    /// requirement names one by, so every formal reaches a variable. `formals`
-    /// and `actuals` must outlive the substitution.
+    /// A formal is a flex or rigid variable, or an alias a platform
+    /// requirement names one by. The formals of an imported or builtin type
+    /// application are its solved arguments, which can be any type. A formal
+    /// that reaches no variable must have an actual that reaches none: the two
+    /// are the same type, and no root matches it. `formals` and `actuals` must
+    /// outlive the substitution.
     pub fn init(
         allocator: Allocator,
         formals: []const CheckedTypeId,
@@ -9882,8 +9886,8 @@ pub const CheckedTypeSubstitution = struct {
     fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
         if (self.formal_origins.items.len != self.formals.len) {
             try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
-            for (self.formals) |formal| {
-                std.debug.assert(store.rootIdentity(formal) != .free);
+            for (self.formals, self.actuals) |formal, actual| {
+                std.debug.assert(store.rootIdentity(formal) != .free or store.rootIdentity(actual) != .reaches);
                 self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
             }
         }
