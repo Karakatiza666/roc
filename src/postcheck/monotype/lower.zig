@@ -5518,23 +5518,10 @@ const CheckedSpanKey = struct {
     len: usize,
 };
 
-/// Whether evidence names a local procedure context anywhere, which belongs
-/// to the context that selected it.
-fn evidenceVectorHasLocalProcContext(vector: []const SpecEvidence) bool {
-    for (vector) |entry| {
-        switch (entry) {
-            .target => |target| {
-                if (target.local_proc_context != null) return true;
-                switch (target.nested) {
-                    .resolved => |nested| if (evidenceVectorHasLocalProcContext(nested)) return true,
-                    .synthesize => {},
-                }
-            },
-            .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
-        }
-        if (evidenceVectorHasLocalProcContext(evidenceCallableContracts(entry))) return true;
-    }
-    return false;
+/// `specEvidenceSelfContained` for every entry of `vector`.
+fn evidenceVectorSelfContained(vector: []const SpecEvidence) bool {
+    for (vector) |entry| if (!specEvidenceSelfContained(entry)) return false;
+    return true;
 }
 
 /// `Builder.const_evidence_memo`'s key: an evidence chain's innermost vector
@@ -60796,7 +60783,12 @@ const BodyContext = struct {
         var contract: []const SpecEvidence = &.{};
         const vector = try self.deriveCheckedEvidenceVectorKeepingContract(schema, subst, site_view, refs, purpose, &contract);
         if (key) |shared| {
-            if (!evidenceVectorHasLocalProcContext(contract) and !evidenceVectorHasLocalProcContext(vector)) {
+            // The memo outlives this body: a lane keeps it for the bodies it
+            // lowers later, before the coordinator accepts this one. Evidence
+            // that names this body's state, such as a target substitution
+            // recorded in its graph, which commits only with this body, does
+            // not go in it.
+            if (evidenceVectorSelfContained(contract) and evidenceVectorSelfContained(vector)) {
                 try self.builder.site_evidence_memo.put(shared, .{ .contract = contract, .vector = vector });
             }
         }
