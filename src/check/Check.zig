@@ -51071,13 +51071,6 @@ fn copyImportedBindingSchemeCodecRequirements(
     for (source_requirements) |source_requirement| {
         const source_constraint = source.store().getStaticDispatchConstraintAt(source_requirement.constraint_index);
 
-        // Generated codec requirements cannot carry any metadata shape; each
-        // belongs to another method family and would require its own
-        // source-node/value-pool rebasing rules at this boundary.
-        std.debug.assert(source.store().derivedMapPlan(source_constraint.fn_var) == null);
-        std.debug.assert(source_constraint.interpolationIdx() == .none);
-        std.debug.assert(source_constraint.numeralIdx() == .none);
-
         const receiver_var = try copy_import.copyVar(
             source.store(),
             self.types,
@@ -51090,24 +51083,17 @@ fn copyImportedBindingSchemeCodecRequirements(
             self.gpa,
             .keep,
         );
-        var constraint = source_constraint;
-        constraint.fn_var = try copy_import.copyVar(
+        const constraint = try copy_import.copyConstraint(
             source.store(),
             self.types,
-            source_constraint.fn_var,
+            source_constraint,
             &self.var_map,
-            null,
             null,
             copy_import.SourceNames.ofView(source),
             .of(self.cir),
             self.gpa,
             .keep,
         );
-        const method_text = copy_import.SourceNames.ofView(source).idents.getText(source_constraint.fn_name);
-        constraint.fn_name = try self.cir.insertIdent(Ident.for_text(method_text));
-        // Source expression indices are module-local. Every instantiated copy
-        // records its destination use expression separately as `failure_expr`.
-        constraint.provenance = .{};
 
         if (self.typeSchemeRequirementIndex(scheme_idx, receiver_var, constraint)) |requirement_idx| {
             const existing = &self.type_schemes.items[scheme_idx].dispatch_requirements.items[requirement_idx];
