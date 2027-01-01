@@ -65710,23 +65710,26 @@ fn findDispatchReplaySource(self: *const Self, hash: u64, shape: []const u8) ?u3
 /// (`Store.mayStillLift`), no error, and no invalid declaration. The roots it
 /// visits stay in `closed_walk_seen` until the next walk.
 fn varIsReplayGround(self: *Self, var_: Var) Allocator.Error!bool {
-    return self.varIsGroundWith(var_, .ground);
+    return self.varIsGroundWith(var_, null);
 }
 
 /// Whether a use's copy of its scheme root is ground for whole-use replay:
 /// a function's arguments and result hold no variable of any kind, and its
-/// effect dependencies none but open effects, which only the use's own
-/// relations reach; any other root holds no variable of any kind.
-fn useRootSettledGround(self: *Self, root: Var) Allocator.Error!bool {
+/// effect dependencies none but open effects of the callables of its own
+/// relations (`owned`), which only those relations reach; any other root
+/// holds no variable of any kind. Any other open effect can be a variable
+/// of the enclosing scope, such as a local function that the scheme calls:
+/// a caller's annotation can make it pure later.
+fn useRootSettledGround(self: *Self, root: Var, owned: []const Var) Allocator.Error!bool {
     switch (self.types.resolveVar(root).desc.content) {
         .structure => |flat| switch (flat) {
             .fn_pure, .fn_effectful, .fn_unbound => |func| {
                 for (self.types.sliceVars(func.args)) |arg| {
-                    if (!try self.varIsGroundWith(arg, .ground)) return false;
+                    if (!try self.varIsGroundWith(arg, null)) return false;
                 }
-                if (!try self.varIsGroundWith(func.ret, .ground)) return false;
+                if (!try self.varIsGroundWith(func.ret, null)) return false;
                 for (self.types.sliceVars(func.effect_deps)) |dep| {
-                    if (!try self.varIsGroundWith(dep, .unbound_effects)) return false;
+                    if (!try self.varIsGroundWith(dep, owned)) return false;
                 }
                 return true;
             },
@@ -65734,10 +65737,12 @@ fn useRootSettledGround(self: *Self, root: Var) Allocator.Error!bool {
         },
         .flex, .rigid, .err, .field_presence, .alias => {},
     }
-    return self.varIsGroundWith(root, .ground);
+    return self.varIsGroundWith(root, null);
 }
 
-fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator.Error!bool {
+/// `varIsReplayGround`, except that a function in `open_effects` may keep
+/// its effect open.
+fn varIsGroundWith(self: *Self, var_: Var, open_effects: ?[]const Var) Allocator.Error!bool {
     self.scratch_ground_vars.clearRetainingCapacity();
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
@@ -65756,10 +65761,10 @@ fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator
             .structure => |flat| switch (flat) {
                 .empty_record, .empty_tag_union => {},
                 .fn_unbound => |func| {
-                    switch (functions) {
-                        .ground => return false,
-                        .unbound_effects => {},
-                    }
+                    const allowed = open_effects orelse return false;
+                    for (allowed) |callable| {
+                        if (self.types.sameClass(callable, resolved.var_)) break;
+                    } else return false;
                     try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceVars(func.args));
                     try self.scratch_ground_vars.append(self.gpa, func.ret);
                     try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
@@ -67011,7 +67016,7 @@ fn recordUseReplaySource(self: *Self, use_idx: u32) Allocator.Error!void {
             if (!try self.dispatchReplaySourceReady(edge)) return;
         }
     }
-    if (!try self.useRootSettledGround(use.instance_root)) return;
+    if (!try self.useRootSettledGround(use.instance_root, self.use_owned_fns.items[use.owned_start..][0..use.owned_len])) return;
     if (!use.has_shape) {
         try self.use_replayable_schemes.put(self.gpa, self.types.resolveVar(use.scheme_root).var_, {});
         return;

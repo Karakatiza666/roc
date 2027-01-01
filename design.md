@@ -19451,7 +19451,11 @@ source would when its relations settled processing only its own relations,
 with none of them touched before its first was processed, every one of them
 and every requirement they selected settled without rejection, and its
 root's arguments and result ground and its effect dependencies ground except
-for effects still open, which only its own relations reach. A root holding a row
+for the open effects of the callables of its own relations, which only those
+relations reach. Any other open effect is not ground: it can belong to a
+function of the enclosing scope that the scheme calls, which a caller's
+annotation can still make pure (pinned by "ground sharing: a purity demand
+does not write the shared type of a local closure"). A root holding a row
 that may still lift is not ground: the use's own operands decide after
 settling whether it lifts, and into which nominal type (pinned by "cross-module
 - each nested use of an inferred closed union lifts it into its own nominal
@@ -19466,11 +19470,11 @@ since equal shapes make settling the same function. The first replay freezes
 a copy of the source's instance, as concrete dispatch replay does: the root's
 parts, every variable the source's scheme-use substitution names, and every
 requirement its relations derived. Functions whose effect is still open may
-be frozen there, because those classes are reached only through relations no
-later relation revisits. The source's substitution, the dispatch-target
-records its relations wrote, and the payload each of its derived `map`/`map!`
-relations selected are restated over the copy. The replayed use
-then relates its root's parts, and every variable of its own substitution
+be frozen there only as the callables of the source's own relations, because
+those classes are reached only through relations no later relation revisits.
+The source's substitution, the dispatch-target records its relations wrote,
+and the payload each of its derived `map`/`map!` relations selected are
+restated over the copy. The replayed use then relates its root's parts, and every variable of its own substitution
 that carries a relation, to the frozen node at the same position. Its own
 relations are skipped wherever they are queued, including in an entry whose
 receiver also carries another use's relations (two uses that pass the same
