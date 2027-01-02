@@ -37,7 +37,7 @@ pub const fuzz_gen = @import("fuzz_gen.zig");
 /// builtin table change only with it, so a `Code` value carries it and a
 /// translator can put it in a cache key. `recorded` pins the fingerprint
 /// each version was recorded with.
-pub const normal_form_version: u32 = 53;
+pub const normal_form_version: u32 = 54;
 
 /// A fingerprint of what the normal-form version covers: the rule table,
 /// the builtin table with its speculatable list, the speculatable list of
@@ -454,6 +454,9 @@ const recorded = [_]Recorded{
     // `negations`, and `unordered_leaves` moves after `sunk_ops`. Normal
     // forms are unchanged; the fingerprint names the measure's components.
     .{ .version = 53, .fingerprint = 0x8af4ca361facc32a },
+    // N13g over each output of a switch with several: an output that every
+    // arm gives as one value from outside the switch leaves it.
+    .{ .version = 54, .fingerprint = 0xabb28356dad01db8 },
 };
 
 const std = @import("std");

@@ -86,7 +86,7 @@ nums : List
 (can-ir
 	(d-let
 		(p-assign (ident "nums"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-lookup (name "List") (builtin)))))
 ~~~

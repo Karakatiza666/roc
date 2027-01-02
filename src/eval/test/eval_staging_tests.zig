@@ -1075,6 +1075,21 @@ const staged_iteration_inclusive = iteration_stage ++
     \\main = Iterations.describe(total)
 ;
 
+const staged_iteration_continue = iteration_stage ++
+    \\total : List(U64) -> U64
+    \\total = |xs| {
+    \\    var $sum = 0
+    \\    for x in xs {
+    \\        if x == 4 {
+    \\            continue
+    \\        }
+    \\        $sum = $sum + x
+    \\    }
+    \\    $sum
+    \\}
+    \\main = Iterations.describe(total)
+;
+
 const staged_iteration_general = iteration_stage ++
     \\total : U64 -> U64
     \\total = |n| {
@@ -2394,6 +2409,12 @@ pub const tests = [_]TestCase{
         .name = "staging - a while over the indices of a list iterates over the list, reading the item and not the index",
         .source_kind = .module,
         .source = staged_iteration_index_while,
+        .expected = .{ .inspect_str = "\"OverList(exits_early=False, item=Read, index=Unread)\"" },
+    },
+    .{
+        .name = "staging - a for with a continue over a list does not exit early",
+        .source_kind = .module,
+        .source = staged_iteration_continue,
         .expected = .{ .inspect_str = "\"OverList(exits_early=False, item=Read, index=Unread)\"" },
     },
     .{

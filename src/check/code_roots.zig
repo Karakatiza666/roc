@@ -73,7 +73,9 @@ pub const Selection = struct {
     /// when it is a pending site. Capacity for that is reserved by `selectFrame`, so
     /// this cannot fail. `expr_root_candidate` tells that the frame became
     /// an expression root candidate, or is the whole right side of a
-    /// polymorphic constant, and reads no local binding root.
+    /// polymorphic constant, and has no pending promotion proof. The checker
+    /// decides a candidate with a proof after promotion settles
+    /// (`Check.finalizeBoundCallPromotions`).
     pub fn commit(
         self: Selection,
         cir: *ModuleEnv,
@@ -176,6 +178,7 @@ fn stopKind(cir: *const ModuleEnv, expr: CIR.Expr.Idx) ChainStop {
         .e_binop,
         .e_block,
         .e_break,
+        .e_continue,
         .e_bytes_literal,
         .e_call,
         .e_closure,
@@ -285,6 +288,7 @@ fn callCarriesSites(cir: *const ModuleEnv, expr: CIR.Expr.Idx, sites: []const Pe
         .e_binop,
         .e_block,
         .e_break,
+        .e_continue,
         .e_bytes_literal,
         .e_closure,
         .e_crash,
@@ -408,6 +412,7 @@ pub fn boundCallFnVar(cir: *const ModuleEnv, expr: CIR.Expr.Idx) types_mod.Var {
         .e_binop,
         .e_block,
         .e_break,
+        .e_continue,
         .e_bytes_literal,
         .e_closure,
         .e_crash,

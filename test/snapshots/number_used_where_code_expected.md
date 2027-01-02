@@ -98,7 +98,7 @@ NO CHANGE
 				(ty-lookup (name "Str") (builtin)))))
 	(d-let
 		(p-assign (ident "for_code"))
-		(e-call (constraint-fn-var 403)
+		(e-call (constraint-fn-var 387)
 			(e-lookup-local
 				(p-assign (ident "describe")))
 			(e-runtime-error (tag "erroneous_value_expr")))))

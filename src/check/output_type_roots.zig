@@ -116,6 +116,7 @@ pub fn forEachRecordedTypeRoot(module_env: *const ModuleEnv, visitor: anytype) A
             try visitor.visit(fn_var);
             try visitor.visit(module_env.comparedOperandVar(fn_var));
         }
+    }
     // The `f` of each `Code(f)` site, which the description step reads.
     for (module_env.store.codeReificationSites()) |site| {
         try visitor.visit(@fromBackingInt(site.fn_var));

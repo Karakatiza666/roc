@@ -230,6 +230,10 @@ pub const BuiltinTypeSpec = struct {
     /// cannot name it, generated docs do not list it, and diagnostics use the
     /// owner to point at the corresponding public constraint.
     internal_kind: ?InternalBuiltinTypeKind = null,
+    /// False for a nominal type that the checker never applies by itself. The
+    /// checker does not copy its declaration into each module's type store,
+    /// so a module has it only when its types reach it.
+    eager_decl_entry: bool = true,
 };
 
 /// Whether `name` is an internal builtin type, or a type nested inside one.
@@ -348,7 +352,7 @@ pub const builtin_type_specs = [_]BuiltinTypeSpec{
     .{ .display_name = "Hasher", .qualified_name = "Builtin.Crypto.SHA256.Hasher", .type_field = "crypto_sha256_hasher_type", .ident_field = "crypto_sha256_hasher_ident", .lookup = .{ .qualified = "Builtin.Crypto.SHA256.Hasher" }, .auto_import = false },
     .{ .display_name = "Digest", .qualified_name = "Builtin.Crypto.BLAKE3.Digest", .type_field = "crypto_blake3_digest_type", .ident_field = "crypto_blake3_digest_ident", .lookup = .{ .qualified = "Builtin.Crypto.BLAKE3.Digest" }, .auto_import = false },
     .{ .display_name = "Hasher", .qualified_name = "Builtin.Crypto.BLAKE3.Hasher", .type_field = "crypto_blake3_hasher_type", .ident_field = "crypto_blake3_hasher_ident", .lookup = .{ .qualified = "Builtin.Crypto.BLAKE3.Hasher" }, .auto_import = false },
-    .{ .display_name = "Code", .qualified_name = "Builtin.Code", .type_field = "code_type", .ident_field = "code_ident", .lookup = .{ .top_level = "Code" } },
+    .{ .display_name = "Code", .qualified_name = "Builtin.Code", .type_field = "code_type", .ident_field = "code_ident", .lookup = .{ .top_level = "Code" }, .eager_decl_entry = false },
     // A translator names these through `Code`, which keeps `Node` or
     // `Region` free for a module of the same name.
     .{ .display_name = "Ty", .qualified_name = "Builtin.Code.Ty", .type_field = "code_ty_type", .ident_field = "code_ty_ident", .lookup = .{ .nested = .{ .parent = "Code", .name = "Ty" } }, .auto_import = false },

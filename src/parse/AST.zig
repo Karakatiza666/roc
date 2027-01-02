@@ -2132,6 +2132,15 @@ pub const Expr = union(enum) {
         expr: Expr.Idx,
         region: TokenizedRegion,
     },
+    /// A list, tuple, argument list or record that does not close where it
+    /// must and that has an item with an `incomplete_access` in it. It is a
+    /// syntax error, reported when it is parsed, that keeps those items.
+    unclosed: struct {
+        /// The items that hold an `incomplete_access`, in source order.
+        items: Expr.Span,
+        reason: Diagnostic.Tag,
+        region: TokenizedRegion,
+    },
     arrow_call: ArrowCall,
     /// Var update call, written `$x->method(args)`.
     var_update_call: VarUpdateCall,
@@ -2228,7 +2237,7 @@ pub const Expr = union(enum) {
     /// Extract the region from any Expr variant
     pub fn to_tokenized_region(self: @This()) TokenizedRegion {
         return switch (self) {
-            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
+            inline .ident, .int, .frac, .typed_int, .typed_frac, .string, .multiline_string, .typed_string, .typed_multiline_string, .tag, .list, .record, .tuple, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .var_update_call, .lambda, .record_updater, .bin_op, .unary_op, .suffix_single_question, .apply, .if_then_else, .if_without_else, .match, .dbg, .crash, .block, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"continue", .@"return", .for_expr, .malformed, .string_part, .single_quote => |v| v.region,
         };
     }
 
@@ -3244,6 +3253,13 @@ fn pushExprToSExprWork(
             const attrs = tree.beginNode();
             try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
             try work_stack.append(gpa, .{ .expr_idx = a.expr });
+        },
+        .unclosed => |a| {
+            const begin = try ast.beginSexprNodeAt(env, tree, "e-unclosed", a.region);
+            try tree.pushStringPair("reason", @tagName(a.reason));
+            const attrs = tree.beginNode();
+            try work_stack.append(gpa, .{ .end_node = .{ .begin = begin, .attrs = attrs } });
+            try appendReversedSlice(work_stack, gpa, Expr.Idx, ast.store.exprSlice(a.items), makeExprWorkItem);
         },
         .suffix_single_question => |a| {
             const begin = try ast.beginSexprNodeAt(env, tree, "e-question-suffix", a.region);

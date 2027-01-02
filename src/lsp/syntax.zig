@@ -16,7 +16,6 @@ const types = @import("types");
 const Diagnostics = @import("diagnostics.zig");
 const uri_util = @import("uri.zig");
 const compiled_builtins = @import("compiled_builtins");
-const scope_map = @import("scope_map.zig");
 const BuildSession = @import("build_session.zig").BuildSession;
 const cir_queries = @import("cir_queries.zig");
 const module_lookup = @import("module_lookup.zig");
@@ -25,6 +24,7 @@ const lookup_target = @import("lookup_target.zig");
 const anno_targets = @import("anno_targets.zig");
 const hover = @import("hover.zig");
 const completion_context = @import("completion/context.zig");
+const completion_builtins = @import("completion/builtins.zig");
 const completion_builder = @import("completion/builder.zig");
 const BuildEnvHandle = @import("build_env_handle.zig").BuildEnvHandle;
 const DocumentView = @import("document_view.zig").DocumentView;
@@ -859,7 +859,7 @@ pub const SyntaxChecker = struct {
         };
         defer build.deinit();
 
-        const module_env = self.getModuleEnvByPathInEnv(build.env, build.absolute_path) orelse return null;
+        const module_env = self.getModuleEnvByPathInEnv(build.handle, build.absolute_path) orelse return null;
         build.handle.retain(owner_semantic_tokens);
         return .{ .module_env = module_env, .handle = build.handle };
     }
@@ -2343,9 +2343,17 @@ pub const SyntaxChecker = struct {
     ) QueryError!source_symbols.Preservation {
         var edit = try symbols.edit(pattern, new_name);
         defer edit.deinit();
+        // The edit changes the module's source. A staged document's module
+        // holds the staged source, and the candidate build stages the
+        // document's text again.
+        const document_text = if (original.handle.staged_document) |staged|
+            (try staged.editedDocumentText(self.allocator, &edit)) orelse return .changed
+        else
+            try self.allocator.dupe(u8, edit.text.items);
+        defer self.allocator.free(document_text);
         const candidate = try self.createBuildEnv();
         defer candidate.release(owner_build);
-        var session = try BuildSession.init(self.allocator, self.std_io, candidate, uri, edit.text.items, self.workspace_root, self.cache_config);
+        var session = try BuildSession.init(self.allocator, self.std_io, candidate, uri, document_text, self.workspace_root, self.cache_config);
         defer session.deinit();
         if (!session.build_succeeded or !documentParsedCleanly(candidate, session.absolute_path)) return .changed;
         const env = session.getModuleEnv() orelse return .changed;
@@ -2358,7 +2366,7 @@ pub const SyntaxChecker = struct {
 
         const errors = try self.documentErrors(&session);
         defer self.allocator.free(errors);
-        return if (try symbols.addsErrors(after, &edit, original.handle.document_errors, errors)) .changed else .preserved;
+        return if (try symbols.addsErrors(after, &edit, original.handle.document_errors, errors, original.handle.staged_document, candidate.staged_document)) .changed else .preserved;
     }
 
     fn resolveSourceMethod(env: *ModuleEnv, receiver: CIR.Expr.Idx, method: base.Ident.Idx) source_symbols.MethodTarget {
@@ -2511,7 +2519,6 @@ pub const SyntaxChecker = struct {
         const module_env = module_env_opt orelse return null;
         return module_envs.forQualifier(module_lookup_env, module_env, doc_path, qualifier);
     }
-    }
 
     /// Get completion suggestions at a specific position in a document.
     /// Returns completions from the current module's exposed items and imports.
@@ -2557,14 +2564,14 @@ pub const SyntaxChecker = struct {
         // The document's module as this build parsed and checked it. Type
         // errors leave explicit error types in it, and syntax errors leave
         // explicit runtime errors, so it answers for the text as it stands.
-        const module_env_opt: ?*ModuleEnv = self.getModuleEnvByPathInEnv(env, build.absolute_path);
+        const module_env_opt: ?*ModuleEnv = self.getModuleEnvByPathInEnv(build.handle, build.absolute_path);
 
         self.logDebug(.completion, "completion: context={any}, module_env_opt={any}, build_succeeded={}", .{ context, module_env_opt != null, build.build_succeeded });
 
-        // Offsets and the path move into the module. A cursor in a header
+        // Offsets and the path move into the module. An offset in a header
         // that staging rewrote has nothing in the module.
         const module_path = build.handle.modulePath(build.absolute_path);
-        const module_context: CompletionContext, const module_cursor: u32 = document_view.completionContext(build.handle.staged_document, context, cursor_offset) orelse
+        const module_context: CompletionContext = document_view.completionContext(build.handle.staged_document, context) orelse
             return .{ .items = &.{}, .is_incomplete = false, .arena = arena };
 
         // Initialize CompletionBuilder for deduplication and organized completion item building
@@ -2769,21 +2776,4 @@ fn truncateTypeLabel(rendered: []const u8) []const u8 {
     // Back off any UTF-8 continuation bytes so the cut lands on a boundary.
     while (end > 0 and (rendered[end] & 0xC0) == 0x80) : (end -= 1) {}
     return rendered[0..end];
-}
-
-test "bidi diagnostic range uses original UTF-16 source positions" {
-    const source = "# \u{1F642} \u{5D0}\u{5D1}\u{202E}\n";
-    const start = std.mem.find(u8, source, "\u{202E}").?;
-    var report = try reporting.Report.init(std.testing.allocator, "Bidi Test", "A control is forbidden.", .runtime_error, .source);
-    defer report.deinit();
-    try report.document.addSourceRegion(.{
-        .start_line_idx = 0,
-        .start_col_idx = @intCast(start),
-        .end_line_idx = 0,
-        .end_col_idx = @intCast(start + "\u{202E}".len),
-    }, .error_highlight, "Probe.roc", source, &.{0});
-    const range = SyntaxChecker.rangeFromReport(report);
-    try std.testing.expectEqual(@as(u32, 0), range.start.line);
-    try std.testing.expectEqual(@as(u32, 7), range.start.character);
-    try std.testing.expectEqual(@as(u32, 8), range.end.character);
 }

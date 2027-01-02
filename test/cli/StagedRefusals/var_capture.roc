@@ -1,5 +1,6 @@
-# A `var` read from around a lambda at a `Code.Binds` place. The value of a
-# `var` at the call is not always the value the description reads, so it
+# A lambda at a `Code.Binds` place reads a constant that holds the value of a
+# `var`. The description replays the constant and reads the `var`. The value
+# of a `var` at the call is not always the value the description reads, so it
 # cannot be an input slot.
 app [main!] { pf: platform "../../fx/platform/main.roc" }
 
@@ -20,7 +21,8 @@ wobble : U64 -> Str
 wobble = |n| {
 	var $total = n
 	$total = $total + 1
-	Stage.render(|x| x + $total).value()
+	amount = $total
+	Stage.render(|x| x + amount).value()
 }
 
 main! = || {

@@ -7,11 +7,11 @@ Q := [Q(Str)].{
 	filter : Q, Code(U16 -> Bool) -> Q
 	filter = |Q(text), code| {
 		root = code.graph().root_row()
-		refused = root.nodes.find_first_index(|node| match node.op {
+		found = root.nodes.find_first_index(|node| match node.op {
 			Prim(p) => p.method == "times"
 			_ => Bool.False
 		})
-		match refused {
+		match found {
 			Ok(index) => code.refuse_or({ row: root.id, node: index.to_u32_wrap() }, "this target has no multiplication", |_| crash "this target has no multiplication")
 			Err(_) => Q("${text} WHERE ?")
 		}

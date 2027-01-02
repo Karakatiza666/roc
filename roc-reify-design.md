@@ -329,7 +329,7 @@ apply random refactors and assert equal normal forms (`src/reify/fuzz_gen.zig`,
 
 Every node carries its `Code.Ty`. A `Ty` is one of the scalar types, `Bool`,
 `Str`, `ListOf`, `Record`, `Tuple`, `Fn`, `TagUnion`, `Named`, `Recursive` and
-`Opaque`.
+`Abstract`.
 
 - A type alias is resolved. It never appears in a `Ty`.
 - A transparent nominal is `Named(name, args, backing)`. `args` are the type
@@ -339,7 +339,7 @@ Every node carries its `Code.Ty`. A `Ty` is one of the scalar types, `Bool`,
   `Id(Customer)` carries `Customer` in `args`, so a translator knows which
   table it points to.
 - An opaque nominal, and a builtin with no shape (`Dict`, `Set`, `Box`,
-  `Iter`, the SIMD vectors), is `Opaque(name, id, args)`. It has no backing.
+  `Iter`, the SIMD vectors), is `Abstract(name, id, args)`. It has no backing.
   The `id` is its `Code.TypeId` (section 5).
 - A recursive type is a `Named` whose backing holds `Recursive(name)` where it
   reaches back. A translator resolves the name against the innermost enclosing
@@ -569,7 +569,7 @@ expanding it would describe the hidden representation.
 
 A name is for messages. Two packages can each have a `Time.is_before`, and a
 module can declare its own `Bool` with its own `not`. So each `Prim` carries a
-`Code.PrimId`, and each `Opaque` type carries a `Code.TypeId`. Both are 128-bit
+`Code.PrimId`, and each `Abstract` type carries a `Code.TypeId`. Both are 128-bit
 hashes of the identity the compiler already keys the definition by. They are
 made only in `src/reify/identity.zig`:
 
@@ -595,7 +595,7 @@ time_proxy = Code.proxy()
 
 is_time : Code.Ty -> Bool
 is_time = |ty| match ty {
-    Opaque(_, id, _) => id == Code.type_id(time_proxy)
+    Abstract(_, id, _) => id == Code.type_id(time_proxy)
     _ => Bool.False
 }
 ```

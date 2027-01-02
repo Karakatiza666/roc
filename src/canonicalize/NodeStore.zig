@@ -1201,6 +1201,7 @@ literal_dispatch_plans: collections.SafeList(LiteralDispatchPlan), // Checked li
 literal_pattern_contexts: collections.SafeList(LiteralPatternContext),
 code_reification_sites: collections.SafeList(CodeReificationSite), // Function expressions the checker reified into a `Code`
 code_identity_uses: collections.SafeList(CodeIdentityUse), // Calls of `Code.prim`, `Code.type_id` and `Code.ty_of` the checker accepted
+code_identity_calls: collections.SafeList(CodeIdentityCall), // Identity calls canonicalization found, in node order
 interpolation_data: collections.SafeList(InterpolationData), // Canonical and checked data owned by interpolation expressions
 span2_data: collections.SafeList(Span2), // Typed storage for (start, len) span pairs
 span_with_node_data: collections.SafeList(SpanWithNode), // Typed storage for (start, len, node) triples
@@ -1405,10 +1406,14 @@ pub const CodeReificationSite = extern struct {
         /// A run-time value outside its sites, a local binding, a value of
         /// the enclosing function, or a `Code.Bound` call no frame can root.
         other,
-        /// Nothing at run time but through its sites, and no binding of the
-        /// enclosing function. Only its type can tie it to that function,
-        /// so a call in a generic function has one compile-time root per
-        /// closing use (design.md "Bound Instance Roots").
+        /// Nothing at run time but through its sites, no binding of the
+        /// enclosing function, and no local procedure that checking does not
+        /// promote. Only its type can tie it to that function, so a call in
+        /// a generic function has one compile-time root per closing use
+        /// (design.md "Bound Instance Roots"). A call whose frame has a
+        /// promotion proof gets this value only after promotion settles
+        /// (`Check.finalizeBoundCallPromotions`), so the value is final only
+        /// when checking ends.
         sites_only,
     };
 
@@ -1476,6 +1481,22 @@ pub const CodeIdentityUse = extern struct {
     kind_padding: [3]u8 = .{ 0, 0, 0 },
 
     pub const Kind = enum(u8) { prim, type_id, ty_of };
+};
+
+/// A call that canonicalization found to be a Code identity call: one
+/// argument, and a callee that is the lookup of `Code.prim`, `Code.type_id`
+/// or `Code.ty_of` through the builtin import (design.md "Code
+/// Reification"). Capture planning and checking read this record, so they
+/// agree on which calls are identity calls.
+pub const CodeIdentityCall = extern struct {
+    /// The call.
+    call: u32,
+    /// Its one argument.
+    arg: u32,
+    kind: CodeIdentityUse.Kind,
+    /// Written so the record's tail bytes are the same on every build: this
+    /// list is serialized into the module cache.
+    kind_padding: [3]u8 = .{ 0, 0, 0 },
 };
 
 comptime {
@@ -2076,6 +2097,21 @@ pub fn markCodeSiteBound(store: *NodeStore, node_idx: Node.Idx, call_idx: Node.I
     items[at].bound_root = root;
 }
 
+/// Record that the call at `call_idx`, whose promotion proof holds, reads
+/// nothing but through its sites: each site it binds becomes `sites_only`.
+pub fn markBoundCallSitesOnly(store: *NodeStore, call_idx: Node.Idx) void {
+    const raw = @backingInt(call_idx);
+    var marked = false;
+    for (store.code_reification_sites.items()) |*site| {
+        if (site.bound_call != raw) continue;
+        std.debug.assert(site.bound_reads == .other);
+        site.bound_reads = .sites_only;
+        marked = true;
+    }
+    // A call that waits for its proof binds its sites.
+    std.debug.assert(marked);
+}
+
 /// Record that the value site at `node_idx` was decided after its frame
 /// finished (`CodeReificationSite.decided_late`).
 pub fn markCodeSiteDecidedLate(store: *NodeStore, node_idx: Node.Idx) void {
@@ -2155,6 +2191,47 @@ pub fn recordCodeIdentityUse(store: *NodeStore, call: Node.Idx, arg: Node.Idx, k
         .arg = @backingInt(arg),
         .kind = kind,
     });
+}
+
+/// Record a call that canonicalization found to be a Code identity call.
+/// Canonicalization builds calls in node order, so the list stays sorted.
+pub fn recordCodeIdentityCall(store: *NodeStore, call: Node.Idx, arg: Node.Idx, kind: CodeIdentityUse.Kind) Allocator.Error!void {
+    const items = store.code_identity_calls.items();
+    std.debug.assert(items.len == 0 or items[items.len - 1].call < @backingInt(call));
+    _ = try store.code_identity_calls.append(store.gpa, .{
+        .call = @backingInt(call),
+        .arg = @backingInt(arg),
+        .kind = kind,
+    });
+}
+
+fn codeIdentityCallAt(store: *const NodeStore, call: Node.Idx) ?CodeIdentityCall {
+    const items = store.code_identity_calls.items();
+    const raw = @backingInt(call);
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (items[mid].call < raw) lo = mid + 1 else hi = mid;
+    }
+    if (lo < items.len and items[lo].call == raw) return items[lo];
+    return null;
+}
+
+/// The kind of the identity call at `call`, when canonicalization recorded
+/// one there.
+pub fn codeIdentityCallKind(store: *const NodeStore, call: Node.Idx) ?CodeIdentityUse.Kind {
+    return if (store.codeIdentityCallAt(call)) |found| found.kind else null;
+}
+
+/// Whether `func` is the callee of a recorded identity call.
+pub fn isCodeIdentityCallee(store: *const NodeStore, func: Node.Idx) bool {
+    for (store.code_identity_calls.items()) |found| {
+        const call: CIR.Expr.Idx = @fromBackingInt(found.call);
+        const expr = store.getExpr(call);
+        if (expr == .e_call and @backingInt(expr.e_call.func) == @backingInt(func)) return true;
+    }
+    return false;
 }
 
 /// Every call of `Code.prim` and `Code.type_id` the checker accepted, in the
@@ -2999,7 +3076,9 @@ inline fn exprVariant(store: *const NodeStore, node_idx: Node.Idx, comptime tag:
 }
 
 /// Replaces an associated lookup whose checked target is a binding of this
-/// module with a lookup of that binding.
+/// module, or a local lookup whose name stands for another binding, with a
+/// lookup of that binding. The lookup keeps the member region it was written
+/// with.
 pub fn replaceExprWithLocalLookup(
     store: *NodeStore,
     expr_idx: CIR.Expr.Idx,
@@ -3007,11 +3086,16 @@ pub fn replaceExprWithLocalLookup(
 ) void {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(expr_idx)));
     const replaced = store.nodes.get(node_idx);
-    std.debug.assert(replaced.tag == .expr_associated_lookup_local);
+    const member_region_plus_one = if (replaced.tag == .expr_associated_lookup_local)
+        replaced.getPayload().expr_associated_lookup_local.member_region_plus_one
+    else if (replaced.tag == .expr_var)
+        replaced.getPayload().expr_var.member_region_plus_one
+    else
+        unreachable; // checking replaces only the lookups it resolved
     var node = Node.init(.expr_var);
     node.setPayload(.{ .expr_var = .{
         .pattern_idx = @backingInt(pattern_idx),
-        .member_region_plus_one = replaced.getPayload().expr_associated_lookup_local.member_region_plus_one,
+        .member_region_plus_one = member_region_plus_one,
     } });
     store.nodes.set(node_idx, node);
 }
@@ -6752,6 +6836,7 @@ pub const Serialized = extern struct {
     literal_pattern_contexts: collections.SafeList(LiteralPatternContext).Serialized,
     code_reification_sites: collections.SafeList(CodeReificationSite).Serialized,
     code_identity_uses: collections.SafeList(CodeIdentityUse).Serialized,
+    code_identity_calls: collections.SafeList(CodeIdentityCall).Serialized,
     interpolation_data: collections.SafeList(InterpolationData).Serialized,
     nodes: Node.List.Serialized,
     replaced_source_nodes: Node.List.Serialized,

@@ -16,6 +16,54 @@ pub fn isBuiltinModule(env: *const ModuleEnv) bool {
     return env.module_role == .builtin;
 }
 
+/// The name a top-level definition or exposed binder of `module_env` binds.
+fn patternIdentInModule(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ?base.Ident.Idx {
+    // An exposed name bound by a top-level destructure is reached through its
+    // binder pattern rather than a def.
+    const tag = module_env.store.nodes.get(ModuleEnv.nodeIdxFrom(def_idx)).tag;
+    const pattern_idx: CIR.Pattern.Idx = if (tag == .def)
+        module_env.store.getDef(def_idx).pattern
+    else if (tag == .pattern_identifier or tag == .pattern_var_identifier or tag == .pattern_as)
+        @fromBackingInt(@intCast(@backingInt(def_idx)))
+    else
+        return null;
+    const pattern = module_env.store.getPattern(pattern_idx);
+    return switch (pattern) {
+        inline .assign, .var_assign, .as => |assign| assign.ident,
+        .applied_tag,
+        .nominal,
+        .nominal_external,
+        .record_destructure,
+        .list,
+        .tuple,
+        .num_literal,
+        .small_dec_literal,
+        .dec_literal,
+        .frac_f32_literal,
+        .frac_f64_literal,
+        .num_from_numeral_literal,
+        .str_literal,
+        .str_interpolation,
+        .underscore,
+        .runtime_error,
+        => null,
+        .deferred_import_ref => base.invariant("invariant violated: a deferred import reference pattern in a checked module", .{}),
+    };
+}
+
+/// `Code.prim`, `Code.type_id` or `Code.ty_of` when the node `target` of `module_env` is the
+/// builtin declaration of one of them. Canonicalization and checking both
+/// read identity calls from this one table.
+pub fn codeIdentityOfDef(module_env: *const ModuleEnv, target: u32) ?IntrinsicId {
+    if (!isBuiltinModule(module_env)) return null;
+    const ident = patternIdentInModule(module_env, @fromBackingInt(@intCast(target))) orelse return null;
+    const intrinsic = intrinsicAnnotation(module_env, ident) orelse return null;
+    return switch (intrinsic) {
+        .code_prim, .code_type_id, .code_ty_of => intrinsic,
+        .str_inspect, .structural_eq, .parse_tag_union, .field_names_rename_fields, .field_names_shortest_name, .field_names_longest_name, .field_names_iter, .field_names_for_size, .field_name => null,
+    };
+}
+
 /// Numeric builtin type names without the IEEE floats. These are the types
 /// that register `is_eq` (float equality is only the explicit `is_float_eq`)
 /// and the `to`/`until` bounded ranges (which need `minus_try`).
@@ -1097,51 +1145,4 @@ test "intrinsic call-site protocol classifies every intrinsic" {
     try std.testing.expectEqual(@as(?u8, 1), IntrinsicId.field_names_iter.callsiteArity());
     try std.testing.expectEqual(@as(?u8, 2), IntrinsicId.field_names_for_size.callsiteArity());
     try std.testing.expectEqual(@as(?u8, 1), IntrinsicId.field_name.callsiteArity());
-}
-
-/// `Code.prim`, `Code.type_id` or `Code.ty_of` when the node `target` of `module_env` is the
-/// builtin declaration of one of them.
-pub fn codeIdentityOfDef(module_env: *const ModuleEnv, target: u32) ?IntrinsicId {
-    if (!isBuiltinModule(module_env)) return null;
-    const ident = patternIdentInModule(module_env, @fromBackingInt(@intCast(target))) orelse return null;
-    const intrinsic = intrinsicAnnotation(module_env, ident) orelse return null;
-    return switch (intrinsic) {
-        .code_prim, .code_type_id, .code_ty_of => intrinsic,
-        .str_inspect, .structural_eq, .parse_tag_union, .field_names_rename_fields, .field_names_shortest_name, .field_names_longest_name, .field_names_iter, .field_names_for_size, .field_name => null,
-    };
-}
-
-/// The name a top-level definition or exposed binder of `module_env` binds.
-fn patternIdentInModule(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ?base.Ident.Idx {
-    // An exposed name bound by a top-level destructure is reached through its
-    // binder pattern rather than a def.
-    const tag = module_env.store.nodes.get(ModuleEnv.nodeIdxFrom(def_idx)).tag;
-    const pattern_idx: CIR.Pattern.Idx = if (tag == .def)
-        module_env.store.getDef(def_idx).pattern
-    else if (tag == .pattern_identifier or tag == .pattern_var_identifier or tag == .pattern_as)
-        @fromBackingInt(@intCast(@backingInt(def_idx)))
-    else
-        return null;
-    const pattern = module_env.store.getPattern(pattern_idx);
-    return switch (pattern) {
-        inline .assign, .var_assign, .as => |assign| assign.ident,
-        .applied_tag,
-        .nominal,
-        .nominal_external,
-        .record_destructure,
-        .list,
-        .tuple,
-        .num_literal,
-        .small_dec_literal,
-        .dec_literal,
-        .frac_f32_literal,
-        .frac_f64_literal,
-        .num_from_numeral_literal,
-        .str_literal,
-        .str_interpolation,
-        .underscore,
-        .runtime_error,
-        => null,
-        .deferred_import_ref => base.invariant("deferred import reference pattern reached a checked module", .{}),
-    };
 }

@@ -952,6 +952,12 @@ top-level `expect`, a destructuring top-level definition, or a REPL expression
 has no enclosing name, and its name is the part after the dot alone. Every
 consumer reads these names; none derives one.
 
+A function written at a `Code` position is described, not compiled, so it is
+no procedure and supplies no name. A local function that checking promotes
+out of a described body takes its name from the position of the `Code` site:
+in `local = Stage.describe(|s| { g = |y| y + 1; g(s.count_utf8_bytes()) })`
+it is `local.g`.
+
 Both native backends put the name in debug information as the subprogram's name
 (`DW_AT_name`); a procedure with no source name is named by its symbol. A
 subprogram never has a linkage name (`DW_AT_linkage_name`): tools that find one,
@@ -2716,13 +2722,18 @@ behaves in any module.
 `to_hash` and accessors do not shadow `Code`'s. `Code.Binds` stays an alias
 inside `Code`. Checking finds `CodeInlined`, `CodeOutlined`, `CodeLawful`,
 `CodeBound` and `CodeProxy` by the nominal name (`CommonIdents`), and a
-reified builtin `Opaque` of one of them is spelled with that name
+reified builtin `Abstract` of one of them is spelled with that name
 (`CodePrimId`).
 
 - The builtin type registry (`CIR.builtin_type_specs`) lists the aliases,
   like every other type the `Builtin` block declares, which puts the bare
   names (`Utf8Problem`) in scope and gives them their display names. It does
   not list the private nominal types.
+- The checker copies the declaration of each registry entry into each module's
+  type store, because it applies some builtins by itself. `Code` has
+  `eager_decl_entry = false`: the checker never applies it by itself, so a
+  module's store has its declaration (and its backing types and tags) only
+  when the module's types reach it.
 - Printed types. A type reached through the alias is the alias, so it prints
   under the alias's name. Builtin.roc's own annotations name these types
   through the aliases, including inside the nominal types' blocks, so
@@ -4512,6 +4523,15 @@ The receiver is complete syntax, so every later stage sees it: it is
 canonicalized and checked like any other expression, and source tools read its
 checked type.
 
+A list, tuple, argument list or record that does not close where it must is
+also reported where it is parsed. Each of its items that holds an
+`incomplete_access` is complete syntax, so the parser commits an `unclosed`
+node that keeps these items in source order. The text `f(value.` is such a
+list at the end of a block or file: the parser reads the tokens after it as
+more items. The node keeps no item without an `incomplete_access`, because such
+an item can come from this later text. When no item holds one, the parser
+commits a malformed node.
+
 The expression kernel in `src/canonicalize` turns every AST expression into a
 CIR expression. A malformed AST expression becomes a runtime-error expression
 carrying `expr_syntax_error`, and that diagnostic is not registered for
@@ -5402,6 +5422,18 @@ either, because that code can run any number of times and one slot holds one
 value. A captured value whose rendering is `<function>` is dropped by
 the reporter, since naming a function's position tells the reader nothing.
 The same subexpression written twice is captured, and drawn, twice.
+
+The argument of a Code identity call (`Code.prim`, `Code.type_id`,
+`Code.ty_of`, see "Code Reification") is not captured, and nothing inside
+it is, because that code never runs: publication writes the call's
+constant in place of the call. The call itself is captured as any call.
+This is the only capture rule that reads name resolution. `Can`
+canonicalizes the callee of every call whose callee is a name, with or
+without parentheses, before the arguments; this includes a `|>` step,
+whose piped value is the first argument. When the callee is an identity
+intrinsic, `Can` withdraws the argument's position before it reaches it.
+Capture planning and checking read the same record of identity calls
+(`NodeStore.code_identity_calls`), so they cannot disagree.
 
 The slot patterns and captured-value declarations have synthetic names
 beginning with `#`, which no source identifier can spell. A capture block has
@@ -7030,7 +7062,9 @@ Checking a module has three parts, run in this order for every module:
    function's error comes from, whether an imported default was rejected. Every
    import must be completely checked. It ends by computing the module's checking
    dependency digest, which covers the interface, those facts about its own
-   published definitions, and the types of published record defaults.
+   published definitions, and the types of published record defaults. In the
+   reify fork it also covers the reify facts of each published definition
+   (`reify_interface.hashDefinition`, "Reify-Only Definitions").
 
 An interface is published early only when it is settled: no problem has been
 reported, every published variable is quantified by a scheme, no published type
@@ -7940,6 +7974,26 @@ type mismatch. A permitted lift relates the anonymous row to the
 declaration's backing, so the tail commits or absorbs there, and an
 uncommitted tail of a record lifted into a nominal whose backing is `{}`
 commits to the empty record.
+
+Fork difference (upstream RFC roc-lang/roc#14884, not yet decided upstream):
+a use's row that does not end in an uncommitted tail (a field access, a
+record update, a `..` pattern, an inferred parameter) lifts through a chain
+of nominal backings to the first record. Given `Member := { name : Str }`
+and `Linked(row) := row`, `l.name` with `l : Linked(Member)` reads `Member`'s
+field, and the value keeps its type `Linked(Member)`: the row merges into the
+outer nominal and its fields relate to the innermost record's fields
+(`Unifier.unifyRecordWithNominal`). Each step needs the same capability as
+one level (`canLiftInner`), so a `::` type of another module stops the
+chain. An alias is transparent at each step: the chain reads an alias of
+a record, of a nominal or of the outer type as the type the alias names. A
+chain that stops at a `::` type of another module, at a type variable, or
+at a type that is not a record is a type mismatch whose refusal names the outer type,
+the last type opened, and where the chain stopped
+(`RecordTailRefusal.nominal_chain_end`). A construction's row, which ends in
+an uncommitted tail, still lifts one level only, so `p : Outer = { x: 1 }`
+with `Outer := Inner` and `Inner := { x : I64 }` is a type mismatch. Methods
+are found on the outer nominal only. This is a unification case, not a
+rewrite of solved types, so it has no `RedirectRule`.
 
 Annotations therefore mean exactly what they say: annotated plain records
 and tag unions are never used as named types. Given `Counter := { count :
@@ -9009,6 +9063,20 @@ instance by its constant and type, never by the root
 (`stored_fn.Tag.constant_instance`), and a lowering restoring it reads the
 root its own modules hold. The storing module's import closure always holds
 one, since the closed use the instance came from lies in it.
+A descriptor names the methods of its type with no written use, so a type
+occurrence of an owner whose `is_eq`, `to_hash` or eligible `to_inspect` is
+bound to a polymorphic callable binding is an edge that instantiates the
+binding's entry wrapper so that the method takes the owner first
+(`LiteralEdge.implicit`). At a closed owner the edge is held by no template
+and its instance is a root. At an owner over the variables of a scheme
+around the occurrence, the innermost such scheme holds the edge, and the
+instance is forwarded as any open use's is. A body that composes the
+owner's descriptor at its own variables reads the instance from that edge
+(`Builder.implicitLiteralEdge`); a descriptor at a closed owner derives it
+from its type. An implicit edge that a scheme holds is at an owner over that
+scheme's variables. Lowering enters it at its recorded substitution in the
+enclosing frame, as it enters a use. Only an edge with no holder is entered
+at its sealed callable type.
 
 An instance root's value is stored whatever it holds: an image for data, and
 nodes for a value holding a function. The evaluator of the compilation's own
@@ -9026,10 +9094,7 @@ of the reading program (`WorkerKey.root_restore`, `Program.rootRestoreWorker`),
 not the root's entry wrapper: it restores the root's stored value where it
 is read, and is named by that value's content (the stored value's digest
 and its type), so every unit restoring one instance defines one procedure,
-which a link keeps once. One program has one restore worker for each
-such identity too (`Program.restores_by_identity`): two roots can hold one value
-at one type, as the roots of one constant in two modules do, and a
-program can read both. No unit emits the wrapper of a stored instance, and
+which a link keeps once. No unit emits the wrapper of a stored instance, and
 a unit reading an instance another module holds embeds the value, so a
 module's importer-facing digest covers the stored value of each of its
 unsealed instance roots (`boxy_interface.Digests.hashStoredValues`): a
@@ -9045,27 +9110,7 @@ edges of the scopes the instance is forwarded through until one names a root
 sealing would fix in the reading body, as `pick : [Purple, Mauve]` read by
 nothing that closes its row. The lookup of a destructuring scheme alias,
 lowered at a use of a name it binds, is named by that use's edge
-(`BodyContext.destructured_alias_use`). A forwarded use in the evaluation of an
-instance root is named in the same way: the root's frame is entered by the
-chain of edges its literal argument takes, from the root's edge to the use
-of the constant (`instanceRootEntry`). A variable of the constant's scheme
-that the instance's type does not reach is fixed only when the graph is
-sealed, so the type of such a use cannot name its instance
-(roc-lang/roc#13598). A canonical instantiation records its literal
-arguments for this (`canonicalEdgeArgs`); Boxy's canonical frame derives
-them from its types. A forwarded use in a specialization of a top-level
-scheme is named in the same way: the specialization's root frame is
-entered by the use that requested it (`enteredAtUse`, carried on the
-request and on `PendingSpecJob`), when that use's edge has literal
-arguments. Its type cannot name the instance where the instance has a
-variable of the scheme that the procedure's type does not reach, which
-only the graph's sealing fixes (the second case of roc-lang/roc#13598).
-A read follows this entry only when its type is not resolved. The entry
-is not part of the specialization's identity, and uses in different
-modules can request one specialization: every such use names roots at
-one closed type, since no caller can constrain a variable the
-procedure's type does not reach, and every root of one constant at one
-type holds one value. Any other forwarded use in a specialization of
+(`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
 a top-level scheme, and a call of a method bound to a polymorphic callable
 binding, read the instance the constant's own type names at the substitution
 the read's type gives the constant's scheme (`BodyContext.constantInstanceNode`),
@@ -9109,7 +9154,10 @@ declared field order and select its methods and inspect override. The use's
 substitution gives the scheme's variables alone, which spell the plain record,
 so the edge also relates the scheme's type to the type checking recorded for
 the use, and instantiates each record or tag union of a forwarded instance's
-type at the type the use has there (`RowInstanceRelation`). Where a generic
+type at the type the use has there (`RowInstanceRelation`). That type is the
+type of the value the use reads. At a value site (Value Code Positions) it is
+the value's type that the site records, not the `Code(a)` its node holds
+(`CheckedBodies.exprTypeOpeningValueSite`). Where a generic
 function forwards the instance, that type is a row node of the function's own
 signature (Methods On Open Rows), so the function's callers give it their whole
 types in turn. A forwarded type keeps each record of an enclosing function
@@ -12073,7 +12121,9 @@ records its operand sequence exactly as it does for a call it retires, so the
 sweep truncates the sequence at an erroneous receiver by the rule above. Such
 a node is source structure, so the sweep keeps it as written in
 `replaced_source_nodes` like any other node it replaces, and `getSourceExpr`
-still answers the receiver when the swept sequence ends before it.
+still answers the receiver when the swept sequence ends before it. An
+`unclosed` parser node becomes the same runtime error, and its `evaluated`
+operands are the items that the node keeps.
 
 A rejected static dispatch retires its owner by the same rule
 (`replaceRejectedOperationWithRuntimeError`). An owner that dispatches on its
@@ -15981,7 +16031,11 @@ unification rejects a value there.
   holds. A custom literal written as a whole value site converts at the
   value's type in the same way: its conversion plan, its conversion root and
   its literal requirement read the site opened
-  (`CheckedBodies.literalConversion`, `ExprSite.conversionLiteral`). In a generic function a bound value whose type is a variable of the
+  (`CheckedBodies.literalConversion`, `ExprSite.conversionLiteral`). A use of a
+  polymorphic constant written as a whole value site is instantiated at the
+  value's type in the same way: its edge relates the constant's type to the
+  site's type (`recordedUse`), so the constant is evaluated at `a`, not at
+  `Code(a)`. In a generic function a bound value whose type is a variable of the
   function makes its call a generic bound call (rule "Bound Instance
   Roots"): the call's function type holds the site's `Code(a)`, so each
   closing use binds the value at its own type.
@@ -16027,7 +16081,10 @@ lambda, binds at each closing use), `test/cli/StagedBinds/value.roc` (an
 opaque value at `Code.Binds` is encoded), `test/cli/StagedBinds/fixed_value.roc`
 (a fixed opaque value at `Code.Binds` is one encoded input slot, written
 directly, through a name and through a local function, and a fixed `U64`
-there stays a literal), `test/cli/StagedBinds/custom_numeral.roc` (at a
+there stays a literal), `test/cli/StagedBinds/polymorphic_constant.roc` (a polymorphic constant at a
+`Code.Binds` position whose `a` is known, whose `a` is a variable, through an
+annotated name and through a destructure, is one encoded input slot at the
+value's type), `test/cli/StagedBinds/custom_numeral.roc` (at a
 `Code.Binds(Code(Time))` position a custom numeral with and without its
 suffix, and a call generic in what it returns, are decided at the frame
 finish and are one encoded input slot each). Rejected side: `test/cli/StagedValueSites/late.roc` (a late-fixed
@@ -16035,6 +16092,9 @@ unannotated pass on is a type mismatch at the later line),
 `test/cli/StagedValueSites/function_content.roc` (a variable at a function
 position is a `Code`, so a call of it is an error),
 `test/cli/StagedBinds/value_refused.roc` (an opaque value at plain `Code`),
+`test/cli/StagedBinds/polymorphic_constant_refused.roc` (a constant at a
+`Code.Binds` position whose `a` is another record is a type mismatch at the
+argument),
 `test/cli/StagedValueSites/opaque_refused.roc` (a fixed value whose type
 holds an opaque type), `test/cli/StagedBinds/fixed_top_refused.roc` (a fixed
 opaque value at `Code.Binds` in a top-level constant),
@@ -19071,20 +19131,16 @@ twice and never field by field at the call site of the method:
 - a row variable an annotation names (`..r`, a rigid) carries exactly the
   requirements its `where` clause states, as every annotated type variable
   does: a method call needing one the annotation lacks is reported against the
-  annotation. A clause whose method takes the value as its first argument
-  (`r.is_eq : r, r -> Bool`, `r.foo : r -> Str`) is restated, when the
-  annotation is generated, as a requirement on each record or tag union
-  ending in `r` (Rewrite Inventory), so a use reads it as it reads an
-  inferred one. A clause whose method does not take the value first
-  (`r.encoder_for : Format -> (r, State -> ...)`, a parser, `r.default :
-  {} -> r`) is not a method call on the value: it is about the fields or tags
-  `r` stands for, as a derivation's requirement is (below), so it stays on
-  `r` and is published as a pathless `row_remainder` evidence parameter. So
-  in `create : Table({ id : Str, ..r }), r -> Str where [r.Encodable]`
-  the body encodes the bare `r` through that requirement, and a call
-  supplies it for the fields `r` stands for. A codec derived for a record
-  that ends in `r` (`{ id : Str, ..r }`, `{ ..r }`) needs the record's exact
-  fields, so it is still refused.
+  annotation. The clause is restated, when the annotation is generated, as a
+  requirement on each record or tag union ending in `r` (Rewrite Inventory),
+  so a use reads it as it reads an inferred one. A relation on such a value
+  whose method `r` states, but states on no value of the receiver's class
+  yet, stays pending until the boundary of the definition whose annotation
+  names `r`: a local function that captures one of two records relates its
+  argument to the other one only at its call. That boundary decides it, and
+  with no match it is the same missing-method error
+  (`waitsForAnnotatedRowDecision`,
+  https://github.com/roc-lang/roc/issues/15194).
 
 A value binding's open row closes when its module finishes checking (Value
 Rows: Uses Share One Row), which decides the requirements still pending on
@@ -19875,7 +19931,11 @@ source would when its relations settled processing only its own relations,
 with none of them touched before its first was processed, every one of them
 and every requirement they selected settled without rejection, and its
 root's arguments and result ground and its effect dependencies ground except
-for effects still open, which only its own relations reach. A root holding a row
+for the open effects of the callables of its own relations, which only those
+relations reach. Any other open effect is not ground: it can belong to a
+function of the enclosing scope that the scheme calls, which a caller's
+annotation can still make pure (pinned by "ground sharing: a purity demand
+does not write the shared type of a local closure"). A root holding a row
 that may still lift is not ground: the use's own operands decide after
 settling whether it lifts, and into which nominal type (pinned by "cross-module
 - each nested use of an inferred closed union lifts it into its own nominal
@@ -19890,11 +19950,11 @@ since equal shapes make settling the same function. The first replay freezes
 a copy of the source's instance, as concrete dispatch replay does: the root's
 parts, every variable the source's scheme-use substitution names, and every
 requirement its relations derived. Functions whose effect is still open may
-be frozen there, because those classes are reached only through relations no
-later relation revisits. The source's substitution, the dispatch-target
-records its relations wrote, and the payload each of its derived `map`/`map!`
-relations selected are restated over the copy. The replayed use
-then relates its root's parts, and every variable of its own substitution
+be frozen there only as the callables of the source's own relations, because
+those classes are reached only through relations no later relation revisits.
+The source's substitution, the dispatch-target records its relations wrote,
+and the payload each of its derived `map`/`map!` relations selected are
+restated over the copy. The replayed use then relates its root's parts, and every variable of its own substitution
 that carries a relation, to the frozen node at the same position. Its own
 relations are skipped wherever they are queued, including in an entry whose
 receiver also carries another use's relations (two uses that pass the same
@@ -20342,7 +20402,13 @@ accept code that it must reject.
 - A use through a predeclared scheme copies the where-clauses before the body
   sets their bits. The copy therefore takes the use's bit only.
 - A generated codec body is generated once for its nominal and shared by each
-  use of the codec, so the methods it calls run.
+  use of the codec, and lowering keeps a derived codec's worker whatever the
+  bit of its relation. So each call that a relation's derivation generates
+  runs exactly when the site of that relation runs (see "Reify-Only
+  Definitions"), even when the relation's own bit is clear, for example
+  because the where clause it was copied from is clear. A relation sited in a
+  description-only body is never lowered there, so its generated calls do not
+  run.
 - An inspect override runs, because run-time code can inspect a value of its
   type.
 - A call of an imported template is claimed after its callee is checked, so
@@ -20374,14 +20440,30 @@ only data that checking produced:
   method. The argument of a `Code.prim` call is no use of the definition it
   names (`NodeStore.isCodePrimArgument`), so it is no lookup here.
 - The dispatch edges. Each `DispatchTargetInstantiation` records its use site
-  (`site_expr`) and the `runs` bit of the constraint it resolves. The site is
-  the use that the constraint was copied for (`failure_expr`), else the
-  expression that created the constraint. An edge derived from another edge
-  has the site of that edge. Only an edge with a set bit counts, and the walk
-  gives it to the definition or `expect` whose body holds its site.
+  (`site_expr`) and the `runs` bit of the constraint it resolves. An edge
+  derived from another edge has the site of that edge. A constraint that a
+  value use copied (a scheme requirement or an attached constraint) has the
+  site of that use, which the instantiation records with the copy
+  (`dispatch_site_sources`). This is the use whose bit the copy's bit was
+  ANDed with. A later unification that grounds the receiver while another
+  expression is checked, such as the lambda of a `Code` argument later in a
+  method chain, does not change it. A generated codec call has the site of
+  the relation whose derivation made it, as the derivation computed it when
+  it resolved that relation (`CodecDerivationFrame.relation_site`). Any other
+  constraint has the site of the use that the constraint was copied for
+  (`failure_expr`), else of the expression that created it. Only an edge with
+  a set bit counts, and the walk gives it to the definition or `expect` whose
+  body holds its site.
+- Whether a site runs comes with the site, from the same record (`RunSite`):
+  the `runs_mask` of the use that copied the relation (`UseSite`), the
+  `site_runs` of the edge that a derived edge has the site of, or the bit of
+  creation of a constraint with its own site, which no use masked. A
+  generated codec call takes the site bit of its relation as its `runs` bit
+  (see "The Runs Bit"), so its edges and their derived edges have a set bit
+  exactly when their site runs.
 
 A reference whose target is an intrinsic, or a reify-only definition of an
-imported module (read from that module's `reify_only_defs`), seeds the
+imported module (read through `reify_interface.exported`), seeds the
 fixpoint. The fixpoint is breadth-first. Round 0 marks each definition with
 a reference to a seed. Round `n` marks each unmarked definition with a
 reference to a definition that a round before `n` marked. Each marked
@@ -20410,6 +20492,12 @@ a later merge could set.
 runs. Debug builds also walk each description-only subtree and assert that no
 dispatch edge below its root has a set bit, and that each recorded lookup of
 an intrinsic runs exactly when the walk reaches it outside these subtrees.
+The first assertion compares two records that checking makes separately: the
+bits, which come from the count of enclosing description-only bodies when
+each use or constraint was checked, and the sites, which come from
+expressions. No edge is exempt, the edges of generated codec calls included,
+so an edge that runs and whose site names an expression in a
+description-only body fails it.
 
 #### The Roots Rule
 
@@ -20495,11 +20583,30 @@ the local witnesses, and at an imported reify-only definition it appends the
 chain that the imported module exported. So an importer reports the full
 chain from explicit exported data, whichever modules it imports: an app that
 imports `Lib` and not `Text` still names `Text.is_email` and its place. The
-module cache keeps these lists, and the checking interface hashes the bit,
-the witness and the chain of each exported definition, and the line and
-column of each intrinsic, so an importer is checked again when a frame that
-it reports changes. The cached checking outcome keeps the frames of each
-report (`refusal_calls`). The reify-only `expect`s are not exported.
+reify-only `expect`s are not exported.
+
+An importer reads the kind of an imported definition from the published
+interface: an intrinsic is `Definition.Use.intrinsic`, a value that the
+interface tier gives in the first two parts of checking. Every other fact it
+reads waits for the import to be completely checked, in the third part:
+whether the definition is reify-only, its exported chain, the names of
+foreign definitions in a report, and an intrinsic's declaration frame. The
+producer writes the names and the frame in `ModuleEnv.reify_exports`, one
+entry for each published definition, and importers read them and
+`reify_only_defs` only through `src/check/reify_interface.zig`. An importer
+never reads them from the producer's syntax. `checking_interface.complete`
+hashes what an importer reads, and only that: the names, the intrinsic flag,
+every field of the intrinsic frame and of each chain frame, and the
+intrinsic name. The witness is private to its module and is not hashed. So
+an importer is checked again when a frame that it reports changes, and not
+when only a witness region moves. The module cache keeps these lists. The
+cached checking outcome keeps the frames of each report (`refusal_calls`).
+
+The builtin module is the one exception. It publishes no interface and has
+no reify facts: its intrinsics are values, it has no reify-only definition,
+and it has no `reify_exports` (`complete` asserts the last two). Importers read
+the names of its definitions from the builtin module itself, and its content
+identity covers them.
 
 ### Field Kinds (All-Dynamic Optional Fields)
 
@@ -24043,8 +24150,8 @@ kind `bound_call`: one rule for both kinds (see "Bound Instance Roots").
   target's arguments derive from its instantiation (below). A module's
   object exports the entry wrappers of the roots its alias lookups read, so
   another unit can read them (`recordExports`).
-- A call of a generated codec contract is an edge of its own,
-  `LiteralEdge.derivation_call`, keyed by the contract
+- A call of a generated codec contract (parser or encoder) is an edge of
+  its own, `LiteralEdge.derivation_call`, keyed by the contract
   (`GeneratedCodecDerivationId`, a nested contract for a call of a nested
   codec) and the call's evidence node. Evidence nodes are interned, so the
   node alone does not name one instance. A contract derives one relation at
@@ -24061,9 +24168,15 @@ kind `bound_call`: one rule for both kinds (see "Bound Instance Roots").
   checks it. Boxy's codec family reads the edge's arguments as
   module-level constants (`Gen.callResolved` with the call's own
   derivation), so families stay shared by content digest.
+- A call of a comparison contract (equality or hash) is the `.node` edge of
+  its evidence node, as a written dispatch is: publication builds the
+  contract at its holder's own types with no renaming, and in a recursive
+  group those types are the group's variables, so the edge forwards as any
+  open edge does (`EvidenceEdgeWalk.derivation`).
 - The literal collector and the reifier's edge scan find the edges with one
   walk (`static_dispatch.EvidenceEdgeWalk`): each evidence node of a use,
-  nested nodes and contract calls included, the nested evidence of a `for`
+  nested nodes and codec contract calls included (a comparison contract's
+  calls are nodes), the nested evidence of a `for`
   loop's `iter` call, the `next` call's own node, and the targets of the
   dispatches a `Code.Binds` site runs (`fmt.default()` and the
   `encoder_for` of each captured value), which no use names.
@@ -24299,6 +24412,51 @@ a nested use, which a closing use further out fixes. Boxy follows the rule of
 literal arguments: the template is lowered once, and the caller that fixes
 the types supplies the table.
 
+Each frame that lowering enters for a scheme holds the table of the scheme's
+holder, taken from the edge or the declaration context that entered it, and
+the table in force at an expression is the table of the innermost frame whose
+scheme holds the expression (`Builder.tableInForce`). A generalized local
+function is in the table of the template whose body holds it, so its frame
+holds the table of the frame of the scope that declares it. A declaration
+context of a call instance (`enterLexicalScope`) passes the callee's own
+table: a dictionary that one body builds can call a local method of another
+template's body, also one of another module, and that method's Code sites and
+forward uses read the callee's table, never the table of the body being
+lowered.
+
+A literal chain of a root in a template's body enters the template's frame at
+the root's types (`declaringFrame`), which fix none of the template's
+variables. No instance of the template is in reach, so that frame holds no
+table. A root whose edge has a forward entry reads its own table
+(`forward_root`).
+
+A defaulted-field expression is a holder too (`CodeInventories.Holder.default`,
+by its index of `default_schemes`): its instance sites, forward uses and
+`implicit` entries are entries of its own inventory, at the variables of its
+`DefaultScheme`, and a table's `TableTemplate.kind` says which kind of holder
+it serves. Each omission of a default with an inventory is the edge
+`CodeEdge.omission`: a closing edge where its substitution mentions no
+variable of a holder around the construction, else a forward entry of the
+innermost holder. Boxy passes the table as the default worker's last input
+(`Builder.omissionInstanceWord`), and Monotype gives it to the default's root
+frame (`BodyContext.omissionInstances`). A stored function keeps the table of
+each frame it was stored with, so a lambda in a default that a compile-time
+constant holds reads its omission's table when it is restored. A derived
+parser fills a missing field with no omission edge, so a parser contract
+whose record shape has a field whose default has an inventory is refused at
+the first use that reaches it (`default_instance_in_parser`,
+`CodeInventories.refused_parsers`), and both lowerings make the fill a crash.
+A generic bound call in a default has no worker name yet, so a default's
+inventory has no bound call entries.
+
+A table that reaches a refused description, through any chain of forward
+entries, is a refused table: it serves no template and has no entry
+(`TableBuilder.refuseTablesReachingRefusals`). No use passes such a table,
+and Boxy emits a worker only for a table that serves a template. So every
+table that a worker reads serves a template. A polymorphic constant whose
+use leaves open the proxy of a `Code.ty_of` in a function it calls has
+such a table (test/cli/StagedTyOfOpenConstant.roc).
+
 A method selected at an evidence edge is described at that edge. More
 generally, a template selected at an edge is described at that edge. An
 edge (`CodeEdge`, which is `checked.LiteralEdge` with no `literal`) is one
@@ -24350,8 +24508,27 @@ for that instance, and the root's evaluation reads that one table:
   chain that is no forward entry and no edge to a generalized local
   function reaches a template with no inventory. No template after it on
   the chain has one, so the constant has no table.
-- `derivation_call`: a call of a generated codec contract, keyed by
-  `{derivation, node}` (see "Literal Arguments").
+- An instance root at a forward edge reads its own table. The root's type
+  is closed, but the edge's own substitution is open (`f(1.U8, v)` in a
+  generic `g`, where only `f`'s first variable fixes the constant). The
+  edge stays forward: it has an entry in its holder's inventory and no
+  table, and no frame of the root's chain has one. So the description step
+  builds the constant's table at the root's type (`closeRootTables`, the
+  `root_tables` column, `CodeOutput.rootTable`), as `closeCanonicals`
+  builds the canonical one. This is the table a chain from a closing use
+  reaches, because a table is a function of its template and its
+  instance. Boxy enters the chain with no table and gives the root table to
+  the entry wrapper (`lowerLiteralArgumentRoot`, `callConstantWrapper`).
+  Monotype reads it first (`constantInstanceRootTable`). A refused root
+  table makes the root crash. The closing use that reaches the same table
+  reports the refusal. A literal root at a forward edge enters its chain
+  with no table too: the conversion reads no Code site. A root of a generic
+  bound call is never at a forward edge: its type holds the function type
+  of the call's template, which is closed only where every variable of
+  that template is fixed (see "Bound Instance Roots").
+  test/cli/StagedForwardRootTable/ pins both kinds of root.
+- `derivation_call`: a call of a generated codec contract (parser or
+  encoder), keyed by `{derivation, node}` (see "Literal Arguments").
 
 **A closed type occurrence of an owner is an edge of each descriptor method
 that a polymorphic callable binding implements.** The compiler calls
@@ -24359,7 +24536,10 @@ that a polymorphic callable binding implements.** The compiler calls
 "A descriptor method is described where a type of its owner occurs" below).
 So no `use` or `node` edge names the instance of a binding such as
 `to_inspect = make({})` at an owner with type arguments, and no instance
-root can exist at that type. Thus:
+root can exist at that type. A component of a derived comparison is a
+dispatch with an evidence node, so a comparison contract's call of such a
+method is a `.node` edge; implicit edges are for the descriptor reads that no
+node names. Thus:
 
 - Publication finds the occurrences (`ImplicitEdgeScan`). It reads the type
   of each reached expression and each use substitution of the module,
@@ -24368,7 +24548,7 @@ root can exist at that type. Thus:
   (`ImplicitScan`). A pattern's type is a part of the type of an expression
   that it matches. The scan runs only when a registry that the module reads
   binds a method to a computed callable.
-- Each method, binding and closed owner type gives one
+- Each method, binding, owner type and holder gives one
   `LiteralEdge.implicit` edge, an index of
   `CheckedProcedureTemplateTable.literal_implicit_edges`. The record holds
   the method, the binding, its entry wrapper, the owner, the method's
@@ -24388,12 +24568,44 @@ root can exist at that type. Thus:
   instance, which is the root of the implicit edge
   (`Program.constantInstance`), and the entry reads it. Monotype reads the
   root by its closed type (`restoredConstantInstance`).
-- An owner at a body's variables has no such edge. Monotype's inspection
-  computes the binding in place (`InstanceRead.open_inspect_override`).
+- An owner at a body's variables gives an edge that the innermost scheme
+  around the occurrence holds (`LiteralImplicitEdge.holder`). The literal
+  fixpoint forwards the instance to that scheme's callers. Boxy's
+  descriptor slot at such an owner fills the wrapper's literal arguments
+  from the edge (`implicitLiteralEdge`), and `closeImplicitEdges` skips the
+  edge. Where the edge's entry wrapper has an inventory and a template
+  holds the edge, the template's inventory has an `implicit` entry for the
+  edge, keyed by the edge (`forwardIndex(.implicit)`). Every requirement
+  chain (Boxy `enterEdge`, Monotype `constantInstanceRootTable`, the
+  description step's `requirementEntry`) forwards through it as through a
+  use's forward entry. At a generalized local scope's variables such an
+  edge is refused (`instance_in_local_generic`). Monotype's inspection
+  still computes the binding in place there
+  (`InstanceRead.open_inspect_override`).
+- The table of a descriptor method at a closed owner is any module's record
+  of it (`Program.implicitTable`), since every table of one method at one
+  owner type holds the same entries. The description step records the
+  table of each implicit entry it builds, so a closed owner that only a
+  chain reaches has a record in the chain's module.
+- The wrapper's own `constant_instance` requirement and the forwarded
+  requirement of the owner in its own body stay apart: the first is the
+  instance root's evaluation slot, which the root never fills. So the own
+  requirement is not in the index by which an edge finds a requirement it
+  forwards again. An edge whose substitution leaves the type unchanged
+  (upstream's `SubstitutionReach`) still gets a requirement of its own.
+  src/compile/test/implicit_edges_test.zig pins both sides.
 
 test/cli/StagedFragmentImplicitComputed/ and
 test/cli/ImplicitCallableBinding/inspect.roc pin this in both lowerings, and
 test/cli/ImplicitCallableBinding/main.roc and local.roc pin `is_eq` in Boxy.
+test/cli/ImplicitCallableBinding/unused.roc, procedure_entry.roc,
+generic_inspect.roc, imported.roc and inspect_one.roc, and
+test/cli/StagedFragmentImplicitComputed/held.roc and open2.roc pin the open
+owners: an unused binding, a method entry, forwarding through two schemes,
+an owner of another module, an instance computed only through a held edge,
+and a held edge to a wrapper with a Code inventory.
+test/cli/StagedFragmentImplicitComputed/closed2.roc pins a closed owner
+that only another module's bodies hold.
 Monotype's structural equality of such an owner fails at a type read in a
 derivation, as upstream does.
 
@@ -24408,7 +24620,9 @@ that the literal collector uses (`static_dispatch.EvidenceEdgeWalk`, see
 - A closed edge gets a table (`closeEdge`, called by `closeWrittenUses`,
   `closeRequirements` and `closeEvidenceEdges`).
 - An edge at its holder's own variables is a forward entry of the holder's
-  inventory (`forward_edges`), which a closing edge further out fixes.
+  inventory (`forward_edges`), which a closing edge further out fixes. A
+  held edge has a forward entry and no closing table (`closeImplicitEdges`).
+  Boxy and Monotype check this in debug builds where they read the entry.
 - An edge at the variables of a lambda that a block generalized is refused
   (`instance_in_local_generic`).
 
@@ -24489,7 +24703,11 @@ which hold no site and no literal requirement
   `Program.instanceInputs`): a word of its type table, like its other inputs
   ("Type Tables"). The lambdas of such a template take the same input, a
   method entry takes its target's, and the entry of a computed callable
-  takes its entry wrapper's inputs, the wrapper's table included.
+  takes its entry wrapper's inputs, the wrapper's table included. The body
+  of such an entry reads that table as its wrapper's: the inventory it
+  serves and the scope its variables are read in are the wrapper's
+  (`Body.servedWorker`), as a method entry's are its target's
+  (test/cli/ImplicitCallableBinding/entry_table.roc).
 - A closed table's word is static: the immortal callable of the table worker
   `WorkerKey.code_instances` (module and table), with no captures. A refused
   table's word is the crash callable `checked_error`, and a refused closing
@@ -24632,7 +24850,7 @@ which hold no site and no literal requirement
   type (`closeImplicits`, `ChainStep.implicit`); the description step
   records it in `CodeOutput.implicit_instances` with the owner type as a
   term that other modules can read (`owner_terms`, `owner_bindings`,
-  `owner_members`, `owner_member_terms`, `owner_modules`). A frame binds a
+  `owner_members`, `owner_member_terms`, `owner_modules`). A frame can bind a
   row variable to the whole row its use matched, so the owner term binds a
   row variable that ends a row to a row term of exactly the rest of that
   row: the fields or tags no nearer link names, through each binding of a
@@ -24694,15 +24912,26 @@ per instance:
 
 - Hoist selection marks what a bound call reads besides its sites
   (`CodeReificationSite.bound_reads`). It is `sites_only` when the call
-  binds its sites, is an expression root candidate, and reads no local
-  binding root (no promotion dependency). Then only its type can tie the
-  call to the enclosing function. Any other bound call is `other`.
+  binds its sites, is an expression root candidate (or the whole right side
+  of a polymorphic constant), and its frame reads no local procedure that
+  checking does not promote. Then only its type can tie the call to the
+  enclosing function. Any other bound call is `other`. A frame with no
+  promotion proof is decided when it finishes. A frame with one is decided
+  after promotion settles (`Check.finalizeBoundCallPromotions`), from the
+  proofs it recorded: a `.procedure` proof holds when checking promotes the
+  procedure, a `.dispatch` proof when the dispatch selects, or derives a
+  dispatch that selects, no unpromoted local procedure
+  (`Check.local_procedure_dispatch_fn_vars`), and an `.in_flight_lookup`
+  proof always. Evidence that the scheme around the call supplies, and a
+  name of a definition whose recursive group is open, do not withdraw a
+  bound call, though they withdraw a compile-time condition: each closing
+  use fixes those types and that evidence. So `bound_reads` is final only
+  when checking ends.
 - **A bound call that is the whole right side of a polymorphic constant
   binds its inputs at each closed instance.** The constant is a root of its
   own, so the call is no candidate, but only its type ties it to the
   constant, as for a candidate. So hoist selection marks it `sites_only`
-  when it binds its sites and reads no local binding root
-  (`HoistFrame.constant_rhs`). Its function type mentions the variables of
+  by the same rule (`HoistFrame.constant_rhs`). Its function type mentions the variables of
   the constant's entry wrapper where the constant's type does, so it is a
   generic bound call of that scheme, and each instance root of the constant
   roots it at its own type with the table of its instance (see "An instance
@@ -24738,6 +24967,16 @@ per instance:
   value site and a lambda site whose types alone hold the variable, at two
   closing types each; `test/cli/StagedValueSites/generic_refused.roc` and
   `test/cli/StagedFragmentRefused.roc` pin calls that are `other`.
+- A site that checking replaced with a runtime error is no code site
+  (`ModuleIndex.isCodeSite`). Publication and the reifier read the same bit:
+  such a site makes no call a generic bound call and gives the call no leaf,
+  so the call has no own requirement and binds nothing, and the compilation
+  reports the error of checking. An example is a site whose type is a record
+  with a row variable where the callee's where clause asks for a method that
+  does not take the value first (`from_numeral`): checking does not keep that
+  requirement on the row (see "Methods On Open Rows") and reports the missing
+  method (test/cli/StagedValueSites/generic_where_unmet.roc and
+  generic_where_unmet_forwarded.roc).
 - A descriptor method (see "Code Instance Tables") whose scheme has a
   `bound_call` literal requirement is refused at the method
   (`bound_call_in_implicit_method`, "Cannot Bind Inputs In A Method The
@@ -24842,8 +25081,10 @@ Boxy:
   call, calls the call's worker (`WorkerKey.bound_call`,
   `Builder.callBoundCallWorker`) with the words of the frames of the call's
   scopes: each variable's descriptor at the frame's type for it, each row
-  node its position in the root's type (else the plain node), each
-  dictionary and literal argument of each scope (the call's own literal
+  node the frame's type for its checked record or tag union
+  (`Program.workerRowNodes`: the holder template's row nodes, then each
+  generalized local scope's), each dictionary and literal argument of each
+  scope (the call's own literal
   argument is never read), and the innermost frame's Code instance table.
   The worker's body lowers the call as an ordinary call
   (`Builder.bound_call_lowering`). The value is the `Code.Bound` the
@@ -24853,6 +25094,12 @@ Boxy:
   union. Both store their values the same way, so the debug check compares
   the two types with each closed row node read as its plain type
   (`Program.withPlainRowNodes`; test/cli/StagedValueSites/generic_closed_row.roc).
+  The frames hold the whole value of each row node that the chain's uses gave
+  it (`Builder.frameRows`), also one the call's result does not mention, such
+  as a record that only the call's `Code(a)` argument and a `from_numeral`
+  requirement of `a` name. So the worker reads a nominal's declared field
+  order and methods there, as a lambda worker reads its creator's positions
+  (test/cli/StagedValueSites/generic_whole_row.roc).
 - Each frame of a chain holds the Code instance table of the use that
   entered it (`AliasScope.instances`): the closing use's table, or the
   forward entry of the outer frame's table, and for a generalized local
@@ -27421,6 +27668,11 @@ Named-instance groups retain both their backing relation and their declaration
 identity. Shared backing witnesses can connect distinct declarations in the live
 graph; capture partitions those groups by the declaration checks used by nominal
 identity queries so replay never asserts equality between distinct declarations.
+Capture gives one node to each class, so distinct backing witnesses of one class
+(for example the backings of `Key(A)` and `Key(B)` for a phantom `Key(t) := I64`)
+would become one node. Capture therefore records each named node's exact backing
+witness, and replay gives each witness its own cell in the class of the captured
+backing, so replay never joins the identities of distinct applications.
 Imported finished-type witnesses remain finished after replay, preserving the prohibition
 on rewriting a finalized representation. Import and summary replay register each
 witness on its singleton cell before relating it. Summary replay imports each
@@ -29211,7 +29463,8 @@ restores the value and calls it with its own arguments, which every generated
 call names. Boxy restores it through `restore_callable_eval`, whose read is the
 dispatch's evidence node, and makes an erased call. A Boxy dictionary or
 descriptor that names such a method holds its erased entry worker
-(`WorkerKey.callable_eval_entry`), which restores the value when called, never
+(`WorkerKey.callable_eval_entry`; the entry is a worker of its binding's
+module, as its wrapper's scopes are), which restores the value when called, never
 the value itself: the value may hold the owner's descriptor (a computed
 callable over a type variable takes its descriptor), and the descriptor holds
 the method, so restoring while composing would evaluate the binding's root to
@@ -30038,7 +30291,8 @@ the site's half.
 A decided variable has exactly one instantiation: its row default when it
 carries one, and the empty tag union otherwise. Every consumer gives it that
 type and no other: Monotype's `lowerCheckedTypeVariable`, Boxy's
-`Converter.sealVariable`, and checked-module construction's
+`Converter.sealVariable`, the reifier's `Reifier.isDecided` inside a
+description ("Code Reification"), and checked-module construction's
 `sealDecidedVariables`, which writes it into the types of the roots below.
 
 Hoist selection reads the same rule before publication. The dispatcher of a
@@ -36088,6 +36342,16 @@ and the take binding's unit stays live through the alias's uses while the
 root's residual shell dies at its own last use. Only the groups an alias leaves
 are re-resolved, so a program whose aliases all stay in their group pays one
 pass over its aliases.
+Dismantle materializes an alias by rewriting the read's statement to read
+the representative, and it lists every statement it rewrites, owned rereads
+included. The uniqueness settlement runs after dismantle, but its use-order
+topology was built with the solve, from the statements before the rewrite.
+The solution therefore adopts the rewritten statements. When there are any,
+it rebuilds the topology's read rows from the current statements. The
+definition of a materialized alias then reads the representative. A transfer
+edge out of the representative's place sees the alias's later uses and does
+not carry the unit. An example is a loop variable initialized from a field
+take that the loop reads again through its record.
 The solution likewise adopts every binding solved borrowed whose read
 dismantle committed as a take: a held view, a held tag-union field read, or
 a projected container that receives its root's unit. In the emissions its
@@ -39476,7 +39740,7 @@ rules are in `roc-reify-proposal.md`, `roc-reify-normal-form.md` and
 | Checking | Types a function at a `Code` position as usual, records a `CodeReificationSite` (and each identity call in `code_identity_uses`), and rejects a `Code` anywhere except a parameter of the annotation's outermost function or what that function returns (see the position rules below). The module index gives each site and identity call the code-site bit, so `CheckedBodies.exprData` reads it as `.code_site` before and after evaluation | `src/check/Check.zig` (`stagedCode`, `checkStagedCodePositions`); `ModuleIndex.isCodeSite` |
 | Slots | `codeCuts` (the cut table of each nominal's `code_primitives`, with its problems as data) and `codeInventories` (instance sites, per template its inventory, recipes, generic bound calls and their leaves, inventory refusals as data). Pure functions of sealed data, computed on first demand, never cached, never reporting | `src/check/code_analyses.zig`; `moduleCuts` and `planModule` in `src/check/code_reifier.zig` |
 | Description step | The first step of compile-time evaluation of each module whose code output is `pending`. Walks each site's checked bodies, solved types and dispatch plans, builds the normal form with `src/reify`, builds each `Code` value as a description tree, and records the node it gets in the module's `CodeOutput`. Once the step of every module of the batch is done, each node is the value's image in the module's `ConstStore` (`code_images.ImageStage`, see "Stored Images"). It walks a site once, or, for an instance site, once per closing use, in the module of the use (see the instance invariant below). A refusal is one `staged_code` problem in the module's problem store, and the site, identity call or closing use keeps its CIR shape: `CodeOutput` records it as refused | `describeModule` in `src/eval/code_descriptions.zig` |
-| Lowering | Restores the node `CodeOutput` records for the site as a constant, or, for an instance site, the node the instance table in force names. It walks no function. A refused site, identity call or closing use lowers to a crash that carries `checked_error`, in place of the expression; its operands are not evaluated | `.code_site` in `src/postcheck/monotype/lower.zig` (`restoreCodeSiteAtNode`) and `lowerCodeSite` in `src/postcheck/boxy/body.zig` |
+| Lowering | Restores the node `CodeOutput` records for the site as a constant, or, for an instance site, the node the instance table in force names. It walks no function. The nested procedure scan stops at a site. It records only the parent of each local function promoted out of the described body (`NestedProcSiteBuilder.recordDescribedPromotions`). A refused site, identity call or closing use lowers to a crash that carries `checked_error`, in place of the expression; its operands are not evaluated | `.code_site` in `src/postcheck/monotype/lower.zig` (`restoreCodeSiteAtNode`) and `lowerCodeSite` in `src/postcheck/boxy/body.zig` |
 | Root evaluation | Runs a translator as any other Roc. `Code.refuse_or` calls `code_refuse_if_reported`, an ordinary low-level call in every stage, which reports only inside a compile-time evaluation (`in_process_host.enterCompileTime`, the interpreter's `code_refusals`): it records the node and crashes, and compile-time evaluation reports it at the source regions of the node. Anywhere else it returns, and the translator's fallback runs | `src/builtins/in_process_host.zig` (`enterCompileTime`), `roc_builtins_code_refuse_if_reported` in `src/builtins/dev_wrappers.zig`, `CodeOutput.provenance` (`CodeProvenanceTable`) |
 
 The regime of a refusal is a fact of the running evaluation, not of the
@@ -39568,8 +39832,20 @@ Invariants:
   variables (`y` in `|x, y| x + y`). A variable still open after that seals
   to its recorded `numeric_default_phase` by
   `literal_defaulting.defaultTargetForPhase` (`x` in `|x| x * 2` is `Dec`). A
-  variable with no default (`same = |x| x`), or a dispatcher whose selected
-  target does not fit its callable (`x` in `|x| x * 2.U8`), is refused. A
+  decided variable ("Decided Variables") inside the description is its one
+  instantiation, the type lowering gives it. In `match Ok(input) { Ok(a) =>
+  a + 1, Err(_) => 0 }` nothing constructs the `Err` and no scheme quantifies
+  its payload variable, so the scrutinee is `[Ok(U64), Err([])]` (Free Payload
+  Variables Close Per Use). The walk reads the variable's own half from
+  `CheckedTypePayload.variableSealsWithoutSpecialization` and the site's half
+  from the variables that the module's schemes quantify
+  (`Reifier.isDecided`). In the signature of the site's root row, which is the
+  `f` of its `Code(f)`, and in the proxy type of `Code.ty_of`, no variable is
+  decided: what stands open there is for the place that receives the
+  description to fix. Such a variable (`_ignored` in `|_ignored, n| n + 1`),
+  a variable that a scheme quantifies and no use fixes (`same = |x| x`), and a
+  dispatcher whose selected target does not fit its callable (`x` in
+  `|x| x * 2.U8`) are refused. A
   variable that an enclosing template quantifies is never sealed: the site
   is an instance site, described at each closing use. A dispatcher that no
   use pins (a parameter of a lambda nothing calls) has the resolution
@@ -39928,7 +40204,7 @@ Invariants:
   of an opaque type is built only by a primitive; a walked body that builds one from its fields is
   refused with a message that names that fix (`nominalExpr`, `recordExpr`).
   The design is `roc-reify-opaque-proposal.md` D1 and D3.
-- Each `Prim` carries its `Code.PrimId`, and each `Opaque` carries its
+- Each `Prim` carries its `Code.PrimId`, and each `Abstract` carries its
   `Code.TypeId` (D4). Both are 128-bit hashes of the identity the compiler
   already keys them by, made only in `src/reify/identity.zig`:
 
@@ -39950,16 +40226,29 @@ Invariants:
   `Code.type_id(proxy)` are intrinsics (`code_prim`, `code_type_id` in
   `src/canonicalize/BuiltinLowLevel.zig`), and so is `Code.ty_of(proxy)`
   (`code_ty_of`, D6 of `roc-reify-structural-proposal.md`), the `Code.Ty`
-  of the proxy's type, which equals the `result` of `|x| x` at that type. The checker does not check or
-  instantiate the argument of `Code.prim`, so a generic function with a
-  `where` clause can be named; it records each call in
-  `NodeStore.code_identity_uses`. An argument that is no lookup of a
+  of the proxy's type, which equals the `result` of `|x| x` at that type.
+  An identity call is a call with one argument whose canonical callee is
+  the lookup of an identity intrinsic through the builtin import:
+  `Code.prim(f)`, `(Code.prim)(f)`, `f |> Code.prim`, `f |> Code.prim()`.
+  Canonicalization records each one, with its argument and kind, in
+  `NodeStore.code_identity_calls` when it builds the call. It reads the
+  intrinsic from `BuiltinLowLevel.codeIdentityOfDef`, the producer table of
+  the Builtin module. Only a name, with or without parentheses,
+  canonicalizes to such a lookup, and canonicalization makes the callee of
+  such a call before its arguments. Checking reads the record and does not
+  find identity calls by itself. The checker does not check or instantiate
+  the argument of `Code.prim`, so a generic function with a `where` clause
+  can be named; it records each call it accepts in
+  `NodeStore.code_identity_uses`. A call through a type alias of `Code` is
+  not recorded, because only checking resolves the alias:
+  `identity_through_alias`. Any other use of an identity intrinsic that is
+  not the callee of a recorded call is `identity_not_called`. An argument
+  that is no lookup of a
   top-level or imported definition is `prim_not_a_definition`, unless
-  canonicalization already reported it as a runtime error, and an
-  identity intrinsic read as a value is `identity_not_called`. A retired
+  canonicalization already reported it as a runtime error. A retired
   identity call evaluates no operand: `appendEvaluationOperands` in
-  `src/check/Check.zig` never lists the identity callee, nor the argument of
-  a one-argument call, so the runtime error that replaces the call never
+  `src/check/Check.zig` lists no operand of a recorded identity call and
+  never lists an identity callee, so the runtime error that replaces the call never
   lowers the intrinsic as a value. The description step
   (`describeIdentities` in `src/check/code_reifier.zig`) computes each call's
   id with the same functions the emitter uses, and records its constant node
@@ -39975,7 +40264,12 @@ Invariants:
   inventory, as an instance site is (recipe kinds `type_id` and `ty_of`,
   Q8): each closing use computes it at the use's instance, and a refusal is
   reported at the use. `describeIdentities` skips these calls: the
-  `codeInventories` slot holds them.
+  `codeInventories` slot holds them. A row variable stands for the rest of
+  its row only, so `Code.ty_of` of `new` in `{ id : k, ..new }` is the
+  fields without `id`. A use binds a row variable to the copy the checker
+  recorded for it at that use (`siteSubstitution`), which is exactly the
+  rest, before it matches its type (`Reifier.instantiationOf`). A match
+  can bind a row variable only to the whole row of the use.
 - Each `Prim` carries `evidence`: for each `where` requirement of the
   primitive's scheme, the method the checker chose at the call (D7,
   `Code.Evidence` and `Code.Target`). The order is the template's evidence
@@ -40088,16 +40382,15 @@ Invariants:
   the author's own type that it converts (`Walk.noteRead` in
   `src/check/code_reifier.zig`). The description step stores the roots with
   the site's description (`reads` of the site's `CodeOutput` entry,
-  `CheckedCodeRead.rootId`), and
-  lowering reads them where the site stands (`restoreCodeSiteAtNode` in
-  `src/postcheck/monotype/lower.zig`), which demands each root. The
-  checked root graph adds the same reads as edges
-  (`src/eval/checked_root_graph.zig`). A
+  `CheckedCodeRead.rootId`), and the checked root graph adds them as edges
+  (`src/eval/checked_root_graph.zig`). Every compilation evaluates each
+  such root, as it evaluates every root it requests (see "Every Requested
+  Root Is Evaluated"). A
   `from_numeral` or `from_quote` literal already had such a root. A literal
   with an interpolation gets an `interpolation_conversion` root
   (the builder's literal conversion root step):
   it runs the first stage of `from_interpolation`, keeps no value (its payload
-  is `discarded` and its result `{}`), and only a read demands it. A rejected
+  is `discarded` and its result `{}`), and every compilation evaluates it. A rejected
   literal is reported at the literal, in `roc check` and in `roc build`,
   whether or not anything calls the function it is in.
 - Later stages treat a description as a constant. They never read its rows,
@@ -40170,6 +40463,8 @@ Invariants:
   lowering fills.
 - The walk makes an input slot only at a marked site, only in the root row,
   and never for a `var` (`inputSlot` in `src/check/code_reifier.zig`).
+  A function cannot close over a `var`, so only a replayed `decl` that reads
+  a `var` can get the walk to that refusal.
   The description step records the slots of a call that checking hoisted as
   an expression root, whose type is closed, by the call node
   (`CodeOutput.bindings`, `bindCodeInputs` in

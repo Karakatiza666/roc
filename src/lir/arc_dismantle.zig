@@ -440,6 +440,12 @@ pub const Dismantles = struct {
     /// Later complete projections rewritten to explicit aliases of the
     /// dominating projected container that owns their representation.
     projection_aliases: collections.DenseMap(LIR.LocalId, LIR.LocalId),
+    /// Every statement rewritten from a field read into an alias of its
+    /// representative (`projection_aliases` and the committed rereads,
+    /// borrowed or owned). Each one reads the representative after the
+    /// rewrite, so facts derived from the earlier statements are stale until
+    /// `arc_solve.Solution.adoptRewrittenReads` refreshes them.
+    rewritten_reads: std.ArrayList(LIR.CFStmtId) = .empty,
     /// Views into committed containers, keyed by the view binding: borrowed
     /// struct field reads and borrowed pure aliases of them.
     views: collections.DenseMap(LIR.LocalId, View),
@@ -458,6 +464,7 @@ pub const Dismantles = struct {
         self.projection_units.deinit();
         self.complete_takes.deinit();
         self.projection_aliases.deinit();
+        self.rewritten_reads.deinit(gpa);
         self.views.deinit();
         self.owned_only_binding_roots.deinit(gpa);
         self.arena.deinit();
@@ -7430,6 +7437,7 @@ fn computeInto(
         const stmt = store.getCFStmtPtr(@fromBackingInt(stmt_index));
         if (stmt.* != .assign_ref) dismantleInvariant("projected alias definition stopped being a reference read");
         stmt.assign_ref.op = .local(representative_local);
+        try result.rewritten_reads.append(gpa, @fromBackingInt(stmt_index));
         try result.projection_aliases.put(@fromBackingInt(@intCast(@as(u32, @intCast(local_index)))), representative_local);
     }
     // A committed reread reads the value its representative's take holds.
@@ -7439,6 +7447,7 @@ fn computeInto(
             dismantleInvariant("reread alias definition stopped being a field read");
         }
         stmt.assign_ref.op = .local(alias.representative);
+        try result.rewritten_reads.append(gpa, @fromBackingInt(stmt_index));
         // A borrowed reread, which is bound once, borrows through its
         // representative from now on.
         if (solution.isBorrowed(alias.target)) {

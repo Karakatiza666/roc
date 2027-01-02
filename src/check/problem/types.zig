@@ -636,6 +636,12 @@ pub const StagedCode = struct {
         /// where the compiler runs it, and the compiler's own calls of the
         /// method are not written (Q17, design.md "Bound Instance Roots").
         bound_call_in_implicit_method,
+        /// A derived parser fills a missing field with its `??` default, and
+        /// the default holds a `Code` site or a use of a function with one
+        /// at its own type variables. Checking records no omission for the
+        /// fill, so no use describes the site (design.md "Code Instance
+        /// Tables").
+        default_instance_in_parser,
         /// A platform requirement leaves a type variable open with a
         /// constraint, at an app binding that holds a `Code` site at its own
         /// type variables. The program gives the variable no type that meets
@@ -661,6 +667,10 @@ pub const StagedCode = struct {
         /// `Code.prim` or `Code.type_id` is used other than as the callee of
         /// a call. Each call is a constant the compiler computes (D6).
         identity_not_called,
+        /// `Code.prim`, `Code.type_id` or `Code.ty_of` is called through a
+        /// type alias of `Code`. Only checking resolves the alias, so
+        /// canonicalization does not know the call is an identity call.
+        identity_through_alias,
         /// The type `Code.type_id` reads off its `Code.Proxy` is no nominal
         /// type the call fixes (D6).
         type_id_not_nominal,
@@ -1081,6 +1091,10 @@ pub const RecordTailRefusal = union(enum) {
     /// and the type may gain others (design.md "Non-Exhaustive Nominal Tag
     /// Unions"). The payload is the nominal type.
     closed_tags_non_exhaustive: Ident.Idx,
+    /// A use's open row read through a chain of nominal backings, and the
+    /// chain stopped before it got to a record (fork difference, upstream
+    /// RFC roc-lang/roc#14884).
+    nominal_chain_end: NominalChainEnd,
 
     /// Which refusal this is.
     pub const Kind = std.meta.Tag(RecordTailRefusal);
@@ -1125,13 +1139,33 @@ pub const RecordTailRefusal = union(enum) {
         pub const Side = enum { expected, actual };
     };
 
+    /// Where a chain of nominal backings stopped.
+    pub const NominalChainEnd = struct {
+        /// The nominal type the use's row met: the first type of the chain.
+        outer: Ident.Idx,
+        /// The last nominal type of the chain whose backing was opened.
+        last: Ident.Idx,
+        /// What the backing of `last` is.
+        end: End,
+
+        pub const End = union(enum) {
+            /// A nominal type whose backing this module cannot open: an
+            /// opaque type of another module, or a type with no declaration.
+            nominal: Ident.Idx,
+            /// A type that is not a record.
+            not_record,
+            /// A type variable.
+            type_variable,
+        };
+    };
+
     /// Whether the record is one the binding takes apart with a record
     /// pattern, rather than one it builds.
     pub fn takenApart(self: RecordTailRefusal) bool {
         return switch (self) {
             .padded_nominal => |padded| padded.taken_apart,
             .added_field => |added| added.taken_apart,
-            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive => false,
+            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive, .nominal_chain_end => false,
         };
     }
 };

@@ -31,7 +31,6 @@ const std = @import("std");
 const base = @import("base");
 const can = @import("can");
 
-
 const Allocator = std.mem.Allocator;
 const ModuleEnv = can.ModuleEnv;
 const CIR = can.CIR;
@@ -260,14 +259,10 @@ const Walker = struct {
                 try self.skipped_roots.append(self.gpa, expr_idx);
                 continue;
             }
-            // Checking recorded each lookup of an intrinsic. Where the walk
-            // still reaches one, the two agree on whether it runs.
-            if (self.input.value_references.get(expr_idx)) |reference| {
-                std.debug.assert(reference.runs == (mode == .run_time));
-            }
             // The argument of `Code.prim` is no use of the definition it
             // names: the call computes its id, and nothing reads its value.
             const target = if (store.isCodePrimArgument(ModuleEnv.nodeIdxFrom(expr_idx))) null else try self.referenceTarget(expr_idx);
+            if (std.debug.runtime_safety) self.assertIntrinsicRecorded(mode, expr_idx, target);
             if (target) |found| {
                 const call = self.callees.get(expr_idx);
                 try self.addEdge(mode, .{
@@ -282,6 +277,21 @@ const Walker = struct {
                 });
             }
             try self.pushChildren(expr_idx);
+        }
+    }
+
+    /// Checking recorded each lookup of an intrinsic that the walk reaches,
+    /// and the two agree on whether it runs.
+    fn assertIntrinsicRecorded(self: *const Walker, mode: Mode, expr_idx: CIR.Expr.Idx, target: ?Target) void {
+        if (self.input.value_references.get(expr_idx)) |reference| {
+            std.debug.assert(reference.runs == (mode == .run_time));
+            return;
+        }
+        const found = target orelse return;
+        // A static call of a method is not a lookup.
+        const expr = self.cir.store.getExpr(expr_idx);
+        if (expr == .e_lookup_local or expr == .e_lookup_external or expr == .e_lookup_associated_resolved) {
+            std.debug.assert(!self.input.is_intrinsic(self.input.resolver.context, found));
         }
     }
 
@@ -401,6 +411,7 @@ const Walker = struct {
             .e_derived_method,
             .e_return,
             .e_break,
+            .e_continue,
             .e_for,
             .e_hosted_lambda,
             .e_run_low_level,
@@ -512,7 +523,7 @@ const Walker = struct {
                         },
                         .s_return => |ret| try self.push(ret.expr),
                         .s_runtime_error => |runtime_error| try self.pushSpan(runtime_error.evaluated),
-                        .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break => {},
+                        .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break, .s_continue => {},
                     }
                 }
                 try self.push(block.final_expr);
@@ -547,6 +558,7 @@ const Walker = struct {
             },
             .e_runtime_error => |runtime_error| try self.pushSpan(runtime_error.evaluated),
             .e_break,
+            .e_continue,
             .e_num,
             .e_frac_f32,
             .e_frac_f64,

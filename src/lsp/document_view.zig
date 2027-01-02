@@ -123,30 +123,25 @@ pub const DocumentView = struct {
     }
 };
 
-/// A completion context and cursor found in the document's current text,
-/// moved into the module of a build made from earlier text. Null when an
-/// offset lies in a header that staging rewrote.
+/// A completion context found in the document's current text, moved into
+/// the module of a build made from earlier text. Null when an offset lies in
+/// a header that staging rewrote.
 pub fn completionContext(
     staged_opt: ?*const StagedDocument,
     context: completion_context.CompletionContext,
-    cursor: u32,
-) ?struct { completion_context.CompletionContext, u32 } {
-    const staged = staged_opt orelse return .{ context, cursor };
+) ?completion_context.CompletionContext {
+    const staged = staged_opt orelse return context;
     const moved: completion_context.CompletionContext = switch (context) {
-        .after_module_dot, .after_colon, .expression => context,
+        .after_module_dot, .after_namespace_dot, .type_name, .tag_declaration => context,
         .after_value_dot => |value_dot| .{ .after_value_dot = .{
-            .access_chain = value_dot.access_chain,
-            .chain_start = staged.editedTextOffset(value_dot.chain_start) orelse return null,
-            .receiver_segment_start = staged.editedTextOffset(value_dot.receiver_segment_start) orelse return null,
             .dot_offset = staged.editedTextOffset(value_dot.dot_offset) orelse return null,
+            .optional = value_dot.optional,
         } },
-        .after_receiver_dot => |receiver_dot| .{ .after_receiver_dot = .{
-            .dot_offset = staged.editedTextOffset(receiver_dot.dot_offset) orelse return null,
-            .call_chain = receiver_dot.call_chain,
-            .chain_start = staged.editedTextOffset(receiver_dot.chain_start) orelse return null,
+        .expression => |expression| .{ .expression = .{
+            .scope_offset = staged.editedTextOffset(expression.scope_offset) orelse return null,
         } },
     };
-    return .{ moved, staged.editedTextOffset(cursor) orelse return null };
+    return moved;
 }
 
 fn stagedOffset(staged: *const StagedDocument, line: u32, character: u32, past_line_end: pos.PastLineEnd) ?u32 {

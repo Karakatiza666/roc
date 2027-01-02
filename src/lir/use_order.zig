@@ -157,6 +157,32 @@ pub const UseOrder = struct {
         unresolved: std.bit_set.DynamicBitSetUnmanaged,
         unresolved_list: []u32,
 
+        /// Rebuilds the read rows from the current statements of `lists`.
+        /// Dismantle rewrites a complete field read into an alias of its
+        /// representative after the topology exists, which makes the old
+        /// rows stale. Definitions, joins and edges keep their shape, so
+        /// only the read rows change.
+        pub fn rebuildReads(self: *@This(), allocator: Allocator, lists: []const []const LIR.CFStmtId) Allocator.Error!void {
+            var seen = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, self.store.cfStmtCount());
+            defer seen.deinit(allocator);
+            var members = std.ArrayList(u32).empty;
+            defer members.deinit(allocator);
+            for (lists) |list| {
+                for (list) |stmt_id| {
+                    const raw = @backingInt(stmt_id);
+                    if (seen.isSet(raw)) continue;
+                    seen.set(raw);
+                    try members.append(allocator, raw);
+                }
+            }
+            // The new rows reuse the shared row index, so the old rows give
+            // up their entries first and are freed once the new ones exist.
+            self.reads_of.clearIndex();
+            const rebuilt = try buildRows(allocator, self.store, members.items, &self.tables.reads_index, .reads);
+            self.reads_of.deinit();
+            self.reads_of = rebuilt;
+        }
+
         pub fn deinit(self: *@This(), allocator: Allocator) void {
             if (self.owns_tables) {
                 if (self.tables.domain) |domain| domain.destroy(allocator);
@@ -1437,4 +1463,33 @@ fn referenceAfter(
     }
     if (push.failed) return error.OutOfMemory;
     return false;
+}
+
+test "use order read rows follow a statement rewritten to read another local" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    // `view = container` is rewritten to `view = representative`, as
+    // dismantle rewrites a complete field read into an alias of the take
+    // that dominates it. The rebuilt rows name the representative.
+    const container = try store.addLocal(.{ .layout_idx = .u64 });
+    const representative = try store.addLocal(.{ .layout_idx = .u64 });
+    const view = try store.addLocal(.{ .layout_idx = .u64 });
+    const done = try store.addCFStmt(.{ .ret = .{ .value = view } }, .test_fixture);
+    const read = try store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(container), .next = done } }, .test_fixture);
+    const first = try store.addCFStmt(.{ .assign_ref = .{ .target = representative, .op = .local(container), .next = read } }, .test_fixture);
+    const lists = [_][]const LIR.CFStmtId{&.{ first, read, done }};
+    var order = try UseOrder.init(allocator, &store, &lists);
+    defer order.deinit();
+    // Rows list statement ids in ascending order.
+    try testing.expectEqualSlices(u32, &.{ @backingInt(read), @backingInt(first) }, order.topology.reads_of.row(container));
+    try testing.expectEqualSlices(u32, &.{}, order.topology.reads_of.row(representative));
+
+    store.getCFStmtPtr(read).assign_ref.op = .local(representative);
+    try order.topology.rebuildReads(allocator, &lists);
+    try testing.expectEqualSlices(u32, &.{@backingInt(first)}, order.topology.reads_of.row(container));
+    try testing.expectEqualSlices(u32, &.{@backingInt(read)}, order.topology.reads_of.row(representative));
+    try testing.expectEqualSlices(u32, &.{@backingInt(done)}, order.topology.reads_of.row(view));
+    try testing.expect(try order.usesAfter(@backingInt(first), representative));
 }

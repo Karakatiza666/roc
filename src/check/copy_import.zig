@@ -406,7 +406,13 @@ pub const FinishedTypes = struct {
     }
 };
 
-const IdentityResult = enum { flex, rigid };
+/// What an identity frame makes of the constraints it copies.
+const IdentityResult = union(enum) {
+    flex: Fill,
+    rigid: Fill,
+    /// One constraint that no variable holds, for `copyConstraint`.
+    detached: *StaticDispatchConstraint,
+};
 
 const FuncKind = enum { pure, effectful, unbound };
 const FieldAxis = enum { type_var, presence_var };
@@ -446,7 +452,6 @@ const AliasSubstitutionFrame = struct {
 /// A flex or rigid var, copying its static-dispatch constraint list one
 /// constraint at a time.
 const IdentityFrame = struct {
-    fill: Fill,
     result: IdentityResult,
     name: ?base.Ident.Idx,
     source_constraints: []const StaticDispatchConstraint,
@@ -583,6 +588,44 @@ pub fn copyVar(
     return copyVarCtx(&ctx, source_var);
 }
 
+/// Copy a constraint that no variable of the source store holds, as a
+/// published binding-scheme requirement is kept. Every index it names in the
+/// source store (its callable, its open row value, its pooled facts) is copied
+/// as for a constraint on a variable; `copyVar` documents the other arguments.
+pub fn copyConstraint(
+    source_store: *const TypesStore,
+    dest_store: *TypesStore,
+    source_constraint: StaticDispatchConstraint,
+    var_mapping: *VarMapping,
+    finished: ?*FinishedTypes,
+    source_names: SourceNames,
+    dest_names: DestNames,
+    allocator: std.mem.Allocator,
+    unquantified_rigids: UnquantifiedRigids,
+) std.mem.Allocator.Error!StaticDispatchConstraint {
+    var ctx = CopyContext{
+        .source_store = source_store,
+        .dest_store = dest_store,
+        .var_mapping = var_mapping,
+        .alias_source_mapping = null,
+        .finished = finished,
+        .source_names = source_names,
+        .dest_names = dest_names,
+        .allocator = allocator,
+        .unquantified_rigids = unquantified_rigids,
+    };
+    defer ctx.deinit();
+    var copied: StaticDispatchConstraint = undefined;
+    try ctx.scratch.frames.append(allocator, .{ .identity = .{
+        .result = .{ .detached = &copied },
+        .name = null,
+        .source_constraints = &.{source_constraint},
+        .cons_base = 0,
+    } });
+    try drive(&ctx, 0);
+    return copied;
+}
+
 fn copyVarCtx(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!Var {
     const frames_base = ctx.scratch.frames.items.len;
     const values_base = ctx.scratch.values.items.len;
@@ -703,11 +746,11 @@ fn pushContent(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
                 try ctx.copyIdent(name_ident)
             else
                 null;
-            return try pushIdentity(ctx, fill, .flex, translated_name, flex.constraints);
+            return try pushIdentity(ctx, .{ .flex = fill }, translated_name, flex.constraints);
         },
         .rigid => |rigid| {
             const translated_name = try ctx.copyIdent(rigid.name);
-            return try pushIdentity(ctx, fill, .rigid, translated_name, rigid.constraints);
+            return try pushIdentity(ctx, .{ .rigid = fill }, translated_name, rigid.constraints);
         },
         .alias => |alias| {
             const translated_ident = try ctx.copyIdent(alias.ident.ident_idx);
@@ -791,7 +834,6 @@ fn pushContent(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
 
 fn pushIdentity(
     ctx: *CopyContext,
-    fill: Fill,
     result: IdentityResult,
     name: ?base.Ident.Idx,
     constraints: StaticDispatchConstraint.SafeList.Range,
@@ -799,15 +841,14 @@ fn pushIdentity(
     const machine = &ctx.scratch;
     if (constraints.len() == 0) {
         const empty = StaticDispatchConstraint.SafeList.Range.empty();
-        const content: Content = switch (result) {
-            .flex => Content{ .flex = Flex{ .name = name, .constraints = empty } },
-            .rigid => Content{ .rigid = Rigid{ .name = name.?, .constraints = empty } },
-        };
-        try finishFrame(ctx, fill, content);
+        switch (result) {
+            .flex => |fill| try finishFrame(ctx, fill, .{ .flex = Flex{ .name = name, .constraints = empty } }),
+            .rigid => |fill| try finishFrame(ctx, fill, .{ .rigid = Rigid{ .name = name.?, .constraints = empty } }),
+            .detached => unreachable, // `copyConstraint` copies one constraint
+        }
         return true;
     }
     try machine.frames.append(ctx.allocator, .{ .identity = .{
-        .fill = fill,
         .result = result,
         .name = name,
         .source_constraints = ctx.source_store.sliceStaticDispatchConstraints(constraints),
@@ -958,7 +999,10 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                 frame.stage = .finish_constraint;
             },
             .finish_constraint => {
-                if (ctx.source_store.constraintNumeralInfo(frame.source_constraints[frame.idx])) |info| {
+                // A scheme requirement that only names a literal's variable
+                // has the literal's origin and no facts.
+                if (frame.source_constraints[frame.idx].numeralIdx() != .none) {
+                    const info = ctx.source_store.constraintNumeralInfo(frame.source_constraints[frame.idx]).?;
                     frame.pending.extra = .ofNumeral(try ctx.dest_store.appendNumeralInfo(info));
                 }
                 // A copy of a derived `map`/`map!` relation's callable joins
@@ -979,15 +1023,19 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                 frame.stage = .head;
             },
             .finish => {
-                const dest_range = try ctx.dest_store.appendStaticDispatchConstraints(
-                    machine.pending_constraints.items[frame.cons_base..],
-                );
+                const copied = machine.pending_constraints.items[frame.cons_base..];
+                switch (frame.result) {
+                    .flex => |fill| {
+                        const dest_range = try ctx.dest_store.appendStaticDispatchConstraints(copied);
+                        try finishFrame(ctx, fill, .{ .flex = Flex{ .name = frame.name, .constraints = dest_range } });
+                    },
+                    .rigid => |fill| {
+                        const dest_range = try ctx.dest_store.appendStaticDispatchConstraints(copied);
+                        try finishFrame(ctx, fill, .{ .rigid = Rigid{ .name = frame.name.?, .constraints = dest_range } });
+                    },
+                    .detached => |out| out.* = copied[0],
+                }
                 machine.pending_constraints.items.len = frame.cons_base;
-                const content: Content = switch (frame.result) {
-                    .flex => Content{ .flex = Flex{ .name = frame.name, .constraints = dest_range } },
-                    .rigid => Content{ .rigid = Rigid{ .name = frame.name.?, .constraints = dest_range } },
-                };
-                try finishFrame(ctx, frame.fill, content);
                 return true;
             },
         }

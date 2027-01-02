@@ -770,7 +770,7 @@ pub const CheckedBodies = struct {
         const plan = plans.plans.items()[@backingInt(plans.lookupByNode(@backingInt(id)) orelse return null)];
         switch (self.exprData(id)) {
             .dispatch_call, .method_eq, .type_dispatch_call => {},
-            .lookup_local, .lookup_external, .numeral, .code_site, .str_segment, .str, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+            .lookup_local, .lookup_external, .numeral, .code_site, .str_segment, .str, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         }
         return switch (plan.resolution) {
             .direct_closed, .direct_parametric => |direct| direct.evidence,
@@ -897,6 +897,25 @@ pub const CheckedBodies = struct {
         // A `Code` site is its description (`NodeStore.code_reification_sites`,
         // `NodeStore.code_identity_uses`).
         if (self.readsAsCodeSite(id, cir_kind)) return .code_site;
+        return self.exprDataOfKind(id, cir_kind);
+    }
+
+    /// `exprData` of the node of a `Code` site, read as the expression written
+    /// there rather than as its description. Only `NestedProcSiteBuilder`
+    /// reads it, to record the parent of each local function the checker
+    /// promoted out of a described body (design.md "Code Reification"). The
+    /// description step reads a site with `codeSiteLambda` and
+    /// `openingValueSite`.
+    pub fn exprDataPastCodeSite(self: *const CheckedBodies, id: ExprId) ExprData {
+        const cir_kind = self.store().exprKind(id);
+        std.debug.assert(isCodeSiteExpr(self.store(), id, cir_kind));
+        if (self.exprIsRetired(id)) return .{ .runtime_error = .{} };
+        return self.exprDataOfKind(id, cir_kind);
+    }
+
+    /// `exprData` of an expression whose CIR kind is `cir_kind`, past the
+    /// retired and code site checks.
+    fn exprDataOfKind(self: *const CheckedBodies, id: ExprId, cir_kind: CIR.Expr.Kind) ExprData {
         inline for (comptime std.enums.values(CIR.Expr.Kind)) |k| {
             if (cir_kind == k) return if (comptime exprDataKindOf(k)) |kind|
                 @unionInit(ExprData, @tagName(kind), self.exprDataPayload(id, k))
@@ -1409,6 +1428,15 @@ pub const CheckedBodies = struct {
     /// omits.
     pub fn recordOmittedDefaultsOf(self: *const CheckedBodies, construction: CIR.Expr.Idx) []const ModuleEnv.RecordOmittedDefault {
         return ModuleEnv.RecordOmittedDefault.ofExpr(self.env.record_omitted_defaults.items(), construction);
+    }
+
+    /// The index of `omitted`, an entry of `recordOmittedDefaults`: the
+    /// omission's `LiteralEdge.omission`.
+    pub fn omissionIndex(self: *const CheckedBodies, omitted: *const ModuleEnv.RecordOmittedDefault) u32 {
+        const all = self.env.record_omitted_defaults.items();
+        const position = (@intFromPtr(omitted) - @intFromPtr(all.ptr)) / @sizeOf(ModuleEnv.RecordOmittedDefault);
+        std.debug.assert(position < all.len); // `omitted` is an entry of this module's omissions
+        return @intCast(position);
     }
 
     /// One omitted default in the checked module's names.

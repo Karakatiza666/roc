@@ -464,11 +464,11 @@ The normal form also reorders a literal to the last place of an integer `plus`,
 - [x] `while Bool.True { .. }`, which reaches the walk as a form of its own
       and carries what a `while` carries, so the three share one call
       (`src/check/code_reifier.zig` (`walkStatement`)).
-- [x] `break`, and a `return` that crosses a loop, as the region ends `Break`
-      and `Return` (`src/check/code_reifier.zig` (`breakTransfer`, `returnTransfer`)). These are the
-      two whose continuation is the turns of the loop that have not run, which
-      no branch says. A target with its own `break` emits one, and a target
-      that folds lowers them itself.
+- [x] `break`, `continue`, and a `return` that crosses a loop, as the region
+      ends `Break`, `Continue` and `Return` (`src/check/code_reifier.zig`
+      (`breakTransfer`, `continueTransfer`, `returnTransfer`)). Each one leaves
+      the rest of the turn, which no branch says. A target with its own `break`
+      and `continue` emits them, and a target that folds lowers them itself.
 - [x] `return` as an early exit. A branch that can leave the row makes its
       `Switch` an exiting switch, whose arms end in `Return` or in a `Jump` to
       the join that holds the statements written after it

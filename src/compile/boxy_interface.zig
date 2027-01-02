@@ -362,6 +362,7 @@ pub const Digests = struct {
         hashTag(hasher, "code_bindings");
         hasher.update(std.mem.sliceAsBytes(output.bindings.items()));
         hasher.update(std.mem.sliceAsBytes(output.root_bounds.items()));
+        hasher.update(std.mem.sliceAsBytes(output.root_tables.items()));
         hasher.update(std.mem.sliceAsBytes(output.bound_entries.items()));
         hasher.update(std.mem.sliceAsBytes(output.first_slots.items()));
         hasher.update(std.mem.sliceAsBytes(output.slots.items()));
@@ -600,7 +601,8 @@ pub const Digests = struct {
         hashTag(hasher, "code_inventories");
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(inventories.inventories.len))));
         for (inventories.inventories) |inventory| {
-            hasher.update(std.mem.asBytes(&@as(u32, @backingInt(inventory.template))));
+            hasher.update(std.mem.asBytes(&@as(u32, @backingInt(inventory.holder.kind()))));
+            hasher.update(std.mem.asBytes(&inventory.holder.id()));
             // An importer names the worker of each generic bound call by its
             // position among its template's (`WorkerKey.bound_call`).
             hasher.update(std.mem.asBytes(&@as(u32, @intCast(inventory.bound_calls.len))));

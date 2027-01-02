@@ -2684,7 +2684,7 @@ pub const BuildEnv = struct {
         for (report.document.elements.items) |*element| {
             try self.remapSyntheticRootDocumentElement(&report.document, element, original_line_starts);
         }
-        const line_count = original_line_starts.items().len;
+        const line_count = original_line_starts.len;
         if (report.primary) |*location| try self.remapSyntheticRootLocation(report, location, line_count);
         if (report.reached_from) |*location| try self.remapSyntheticRootLocation(report, location, line_count);
         for (report.related.items) |*related| try self.remapSyntheticRootLocation(report, &related.location, line_count);

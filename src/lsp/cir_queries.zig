@@ -457,11 +457,15 @@ const FindAccessReceiverContext = struct {
     fn visitExprPre(ctx: *FindAccessReceiverContext, expr_idx: CIR.Expr.Idx, expr: CIR.Expr) VisitAction {
         switch (expr) {
             // An access with nothing after its dot: a runtime error written
-            // in source that ends with the dot and evaluates its receiver.
+            // in source that ends with the dot and evaluates its receiver,
+            // which ends before the dot. An unclosed list, tuple, argument
+            // list or record can end with the same dot, but the item it
+            // evaluates ends with the dot too.
             .e_runtime_error => |runtime_error| {
                 const operands = ctx.store.sliceExpr(runtime_error.evaluated);
                 if (operands.len != 1) return .continue_traversal;
                 if (ctx.store.getExprRegion(expr_idx).end.offset != ctx.dot_offset + 1) return .continue_traversal;
+                if (ctx.store.getExprRegion(operands[0]).end.offset > ctx.dot_offset) return .continue_traversal;
                 ctx.result = ModuleEnv.varFrom(operands[0]);
                 return .stop;
             },

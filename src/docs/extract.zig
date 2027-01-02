@@ -3770,6 +3770,7 @@ test "issue 13541: inferred where clause shares flex var names with the signatur
         .fn_name = try env.getIdentStore().insert(gpa, Ident.for_text("foo")),
         .fn_var = foo_fn,
         .origin = .method_call,
+        .runs = true,
     }});
     try store.setVarContent(b, .{ .flex = types_mod.Flex.init().withConstraints(constraints) });
     const outer = try store.freshFromContent(.{ .structure = .{ .fn_pure = .{ .args = try store.appendVars(&.{ a, b }), .ret = c } } });
@@ -3812,6 +3813,7 @@ test "issue 13541: inferred constrained open record tail does not leak its name"
         .fn_name = try env.getIdentStore().insert(gpa, Ident.for_text("foo")),
         .fn_var = foo_fn,
         .origin = .method_call,
+        .runs = true,
     }});
     try store.setVarContent(ext, .{ .flex = types_mod.Flex.init().withConstraints(constraints) });
     const fields = try store.appendRecordFields(&.{.{

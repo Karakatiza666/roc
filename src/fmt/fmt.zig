@@ -2024,6 +2024,7 @@ const Formatter = struct {
             .nominal_apply => |apply| apply.mapper,
             .nominal_record => |record| record.mapper,
             .incomplete_access,
+            .unclosed,
             .malformed,
             .ident,
             .tag,
@@ -2145,6 +2146,7 @@ const Formatter = struct {
             .nominal_record,
             => false,
             .incomplete_access,
+            .unclosed,
             .malformed,
             .ident,
             .tag,
@@ -2385,6 +2387,7 @@ const Formatter = struct {
                 .block,
                 .for_expr,
                 .incomplete_access,
+                .unclosed,
                 .malformed,
                 => return false,
             }
@@ -2784,6 +2787,7 @@ const Formatter = struct {
                         .block,
                         .for_expr,
                         .incomplete_access,
+                        .unclosed,
                         .malformed,
                         => {
                             // Method-insertion syntax is intentionally ungrouped.
@@ -3511,6 +3515,7 @@ const Formatter = struct {
                             .block,
                             .for_expr,
                             .incomplete_access,
+                            .unclosed,
                             .malformed,
                             => {
                                 // Fallback - shouldn't happen for valid record builders
@@ -3602,7 +3607,7 @@ const Formatter = struct {
                     else => return fmt.finishExpr(f),
                 }
             },
-            .malformed => {
+            .malformed, .unclosed => {
                 // Output nothing for malformed node
                 return fmt.finishExpr(f);
             },
@@ -5372,6 +5377,7 @@ const Formatter = struct {
             .method_call,
             .tuple_access,
             .incomplete_access,
+            .unclosed,
             .suffix_single_question,
             .arrow_call,
             .var_update_call,
@@ -5436,6 +5442,7 @@ const Formatter = struct {
             .ident,
             .tag,
             .block,
+            .unclosed,
             .malformed,
             => false,
         };
@@ -5505,6 +5512,7 @@ const Formatter = struct {
                 .@"continue",
                 .@"return",
                 .incomplete_access,
+                .unclosed,
                 .malformed,
                 => return true,
             };
@@ -5589,6 +5597,7 @@ const Formatter = struct {
                 .@"continue",
                 .@"return",
                 .incomplete_access,
+                .unclosed,
                 .malformed,
                 => return false,
             };
@@ -5921,6 +5930,7 @@ const Formatter = struct {
             .@"break",
             .@"continue",
             .malformed,
+            .unclosed,
             => false,
         };
     }
@@ -6273,7 +6283,7 @@ fn groupedNode(ast: *const AST, node: u32) ?u32 {
             return if (items.len == 1) @backingInt(items[0]) else null;
         },
         .ty_parens => return @backingInt(ast.store.getTypeAnno(@fromBackingInt(node)).parens.anno),
-        .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .@"continue", .@"return", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .arrow_method_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .continue_expr, .return_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => return null,
+        .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .@"continue", .@"return", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .arrow_method_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .continue_expr, .return_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => return null,
     }
 }
 
@@ -6341,7 +6351,7 @@ fn normalizeDeliberateRewrites(gpa: std.mem.Allocator, ast: *AST) FormatAstError
                 }
                 nodes.set(@fromBackingInt(@as(u32, @intCast(i))), nodes.get(@fromBackingInt(operand)));
             },
-            .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .@"continue", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_parens, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .arrow_method_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .continue_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => unreachable, // parsing marks only return statements and expressions
+            .malformed, .root, .app_header, .module_header, .hosted_header, .package_header, .platform_header, .type_module_header, .default_app_header, .statement, .decl, .@"var", .expr, .crash, .dbg, .expect, .@"for", .for_bang, .@"while", .@"break", .@"continue", .import, .file_import, .type_decl, .type_decl_nominal, .type_decl_opaque, .type_decl_where_alias, .type_anno, .exposed_item_lower, .exposed_item_upper, .exposed_item_upper_star, .ty_apply, .ty_var, .ty_underscore_var, .ty_ty, .ty_record, .ty_tuple, .ty_union, .ty_fn, .ty_underscore, .ty_parens, .ty_record_field, .ty_record_field_defaulted, .where_mod_alias, .where_mod_method, .ty_header, .ident_patt, .var_ident_patt, .tag_patt, .int_patt, .frac_patt, .typed_int_patt, .typed_frac_patt, .string_patt, .single_quote_patt, .record_patt, .record_field_patt, .list_patt, .list_rest_patt, .tuple_patt, .underscore_patt, .alternatives_patt, .as_patt, .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .record_field, .tag, .lambda, .apply, .record_update, .field_access, .method_call, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .arrow_method_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .record_builder, .nominal_record, .nominal_apply, .block, .for_expr, .for_bang_expr, .break_expr, .continue_expr, .ellipsis, .branch, .collection_exposed, .collection_packages, .collection_where_clause, .targets_section, .target_entry, .symbol_map_entry, .target_file_string, .target_file_ident, .target_config, .target_config_entry, .target_config_value, .for_clause_type_alias, .requires_entry => unreachable, // parsing marks only return statements and expressions
         }
     }
 
@@ -6367,7 +6377,7 @@ fn normalizeDeliberateRewrites(gpa: std.mem.Allocator, ast: *AST) FormatAstError
         if (apply.args.span.len != 0) continue;
         switch (ast.store.getExpr(apply.@"fn")) {
             .apply, .method_call, .nominal_apply => continue,
-            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => nodes.set(@fromBackingInt(right), nodes.get(@fromBackingInt(@backingInt(apply.@"fn")))),
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .unclosed, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .ellipsis, .@"break", .@"continue", .@"return", .block, .for_expr, .malformed => nodes.set(@fromBackingInt(right), nodes.get(@fromBackingInt(@backingInt(apply.@"fn")))),
         }
     }
 
@@ -8895,6 +8905,31 @@ test "issue 11928: invalid string escapes never overwrite source or emit partial
             try std.testing.expectError(error.ParsingFailed, format(ast.*, &formatted.writer));
             try std.testing.expectEqualStrings("", formatted.written());
         }
+    }
+}
+
+test "a bracket that keeps an unfinished access never overwrites source" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sources = [_][]const u8{
+        "x = |p| {\n  Str.concat(p.\n}\n",
+        "x = |p| {\n  [1,   p.\n}\n",
+        "x = |p| {\n  (1,   p.\n}\n",
+        "x = |p| f({ a:   p.)\n",
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (sources) |source| {
+        const file = try tmp.dir.createFile(io, "unclosed.roc", .{});
+        try file.writeStreamingAll(io, source);
+        file.close(io);
+
+        var stderr = std.Io.Writer.Allocating.init(gpa);
+        defer stderr.deinit();
+        try std.testing.expectError(error.ParsingFailed, formatFilePath(gpa, tmp.dir, "unclosed.roc", null, .{}, io, &stderr.writer));
+        const after = try tmp.dir.readFileAlloc(io, "unclosed.roc", gpa, .limited(1024));
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(source, after);
     }
 }
 

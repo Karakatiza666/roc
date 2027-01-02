@@ -135,6 +135,10 @@ pub const Algorithm = enum {
     /// N13x: a switch whose every arm ends in the same op, with the same
     /// operands in every position but one, is that op over a switch.
     hoist_op,
+    /// N13g over one output of a switch that has several: an output that
+    /// every arm gives as one value from outside the switch is that value
+    /// (`rebuild.zig`). The table row is the switch with one output.
+    invariant_output,
     /// N15d: a `Bool.is_eq` is one canonical parity chain (`parity.zig`).
     parity_chain,
     /// N13y: a `Bool` switch whose arms are a value and its negation is

@@ -1,7 +1,7 @@
-# A `where` clause on a tail-only row variable whose method does not take the
-# value first is about the fields the variable stands for: the call is
-# checked against the rest of the record, `{ n: Dec }`, not against the
-# method's first argument or the whole record (roc-lang/roc#13565).
+# A `where` clause on a tail-only row variable is about each record that ends
+# in it, whatever the shape of its method: the call is checked against the
+# whole record, `{ id: Str, n: Dec }`, not against the method's first argument
+# or the rest of the record (roc-lang/roc#13565).
 
 NotValueFirstOnTailRejected :: [].{}
 

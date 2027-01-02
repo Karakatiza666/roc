@@ -54,6 +54,7 @@ fn runMain(lowered: *const lir.CheckedPipeline.LoweredProgram) (eval.LirInterpre
         &program.layouts,
         static_strings.view(),
         host.get_ops(),
+        .fall_back,
     );
     defer interpreter.deinit();
     if (static_data) |*data| {

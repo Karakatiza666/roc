@@ -425,8 +425,14 @@ const AliasScope = struct {
     owner: FrameOwner = .alias,
     saved_env: types.Env,
     /// A literal chain frame's Code instance table, where its scheme has an
-    /// inventory (design.md "Bound Instance Roots").
+    /// inventory (design.md "Bound Instance Roots"), or the table of a
+    /// frame `enterLexicalScope` enters (`lexical`).
     instances: ?Builder.InstanceTable = null,
+    /// Set on a frame `enterLexicalScope` enters: a scope of a declaration
+    /// context, or of a worker of this worker's chain. Its `instances` is
+    /// the table of the scope's holder there, which the Code sites and
+    /// forward uses of the scope read (`Builder.tableInForce`).
+    lexical: bool = false,
     /// Set on a literal chain's frame of an exact procedure alias: the
     /// instance table word of the use that entered the alias, which the
     /// alias's forwarded lookup passes on where checking keyed no table of
@@ -824,6 +830,10 @@ const OwnLiterals = std.AutoHashMapUnmanaged(struct { site: checked.LiteralSite,
 const DestructuredUse = struct { module: ModuleIndex, lookup: ExprId, use: ExprId };
 const PatternBase = struct { module: ModuleIndex, lookup: ExprId, root: checked.ComptimeRootId };
 
+/// The chain of a `literal_argument` root at a forward edge: the root's
+/// own table (`CodeOutput.rootTable`), where its constant has an inventory.
+const ForwardRoot = struct { table: ?Word };
+
 /// The lowering state a literal chain restores once its tasks have run.
 const SavedScope = struct {
     module: ModuleIndex,
@@ -958,6 +968,11 @@ pub const Builder = struct {
     /// how many of the scopes in reach lie outside its frames. An edge argument or
     /// dictionary naming a scope outside them is one the chain never reads.
     thunk_frames: ?usize = null,
+    /// While entering the chain of a `literal_argument` root at a forward
+    /// edge (design.md "Code Instance Tables"): its frames carry no table,
+    /// and a polymorphic constant at the end of the chain reads the root's
+    /// own table.
+    forward_root: ?ForwardRoot = null,
     /// The scheme alias scopes entered while lowering an alias's right-hand
     /// side at one of its uses, innermost last. Each is a generalized scope
     /// nested inside the worker's own scopes.
@@ -1167,7 +1182,7 @@ pub const Builder = struct {
         _ = try self.materialize(word);
         return switch (self.recipes.get(id)) {
             .input => |index| .{ .word = index },
-            .scope_table, .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => .{
+            .scope_table, .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block, .instance_entry => .{
                 .word = @intCast(self.program.inputCount(self.worker_id) + (std.mem.findScalar(Tables.RecipeId, self.slots.items, id) orelse invariant("a hand-on table read from this worker's table has no slot of it"))),
             },
         };
@@ -2521,8 +2536,8 @@ pub const Builder = struct {
             // gave it.
             .forwarded => {},
             .structural => |inner| try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .contract = inner } }),
-            .callable => |node| try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .{ .direct = node } } } }),
-            .checked_error => try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .checked_error } } }),
+            .callable => |node| try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .description_only_target = false, .resolution = .{ .direct = node } } } }),
+            .checked_error => try walk.sources.append(self.allocator, .{ .slot = slot, .env = env, .component = .{ .evidence = .{ .dispatcher_ty = call.dispatcher_ty, .description_only_target = false, .resolution = .checked_error } } }),
         };
     }
 
@@ -2717,12 +2732,14 @@ pub const Builder = struct {
     /// order, or null when it has none. A procedure's override is its
     /// dictionary entry capturing the descriptors of the types its scheme
     /// takes, the dictionaries of its requirements resolved from those
-    /// types, and literal thunks derived from them (a descriptor records no
-    /// checked edge, design.md "Literal Arguments"), where a `to_inspect`
-    /// taking either is the entry of inspection's use instead
-    /// (`lower.WorkerKey.inspect_use`); a method declared in a
-    /// function body is its local procedure's function value at the method's
-    /// interface. Each is reserved before its captures are built, since an
+    /// types, and its literal arguments: at a closed `ty`, thunks derived
+    /// from those types (a descriptor records no checked edge, design.md
+    /// "Literal Arguments"); at a `ty` over this body's variables, the body's
+    /// own scope literals that the owner's implicit edge forwards
+    /// (`implicitLiteralEdge`). A `to_inspect` taking either is the entry of
+    /// inspection's use instead (`lower.WorkerKey.inspect_use`). A method
+    /// declared in a function body is its local procedure's function value
+    /// at the method's interface. Each is reserved before its captures are built, since an
     /// override generic in its receiver captures `ty`'s descriptor.
     pub fn overrideWords(self: *Builder, ty: TypeId) Allocator.Error!?[3]?Word {
         if (self.override_words.get(ty)) |known| return known;
@@ -2755,7 +2772,12 @@ pub const Builder = struct {
                     const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count + target_worker.instanceWords());
                     for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descWord(bound_ty);
                     for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfGraph(.{ .requirement = requirement }, .checked_error);
-                    try self.derivedLiteralArgs(procedure.target, procedure.bound, hidden[procedure.bound.len + procedure.dicts.len ..][0..literal_count], null);
+                    const literals = hidden[procedure.bound.len + procedure.dicts.len ..][0..literal_count];
+                    if (literal_count != 0 and self.overrideIsPolymorphicConstant(procedure) and !try self.closed(ty)) {
+                        try self.fillLiteralArgs(procedure.target, .{ .implicit = try self.implicitLiteralEdge(method, ty) }, literals);
+                    } else {
+                        try self.derivedLiteralArgs(procedure.target, procedure.bound, literals, null);
+                    }
                     if (target_worker.instances != null) hidden[hidden.len - 1] = instances orelse invariant("a descriptor slot's target with an inventory takes no table");
                     try self.recipes.set(id.?, try self.dictionaryRecipe(procedure.entry, hidden));
                 },
@@ -4165,16 +4187,32 @@ pub const Builder = struct {
     pub fn fieldDefaultValue(self: *Builder, default: types.FieldDefault, field_ty: TypeId, edge: ?checked.LiteralEdge) Allocator.Error!LocalId {
         const worker_id = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
         const worker = self.program.worker(worker_id).*;
+        // A derived parser's fill of a default with an inventory has no
+        // omission edge, and the description step refused the parser for it
+        // (decision D2, `CodeInventories.refused_parsers`).
+        if (edge == null and worker.instances != null) return try self.crashLocal("runtime error", field_ty);
+        // A refused omission lowers as a crash; the description step
+        // reported it.
+        if (edge) |omission| if (worker.instances != null) if (self.code().edgeTable(.{ .omission = omission.omission })) |closing| {
+            if (closing == .refused) return try self.crashLocal("runtime error", field_ty);
+        };
         const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = field_ty, .effectful = false } });
         const bound = try self.boundTypesAt(worker_id, &.{}, &.{}, fn_ty);
         defer self.allocator.free(bound);
-        const inputs = try self.allocator.alloc(Word, bound.len + worker.literal_params);
+        const instance_words: usize = if (worker.instances != null) 1 else 0;
+        const inputs = try self.allocator.alloc(Word, bound.len + worker.literal_params + instance_words);
         defer self.allocator.free(inputs);
         for (bound, inputs[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+        const literal_args = inputs[bound.len..][0..worker.literal_params];
         if (edge) |omission| {
-            try self.fillLiteralArgs(worker_id, omission, inputs[bound.len..]);
+            try self.fillLiteralArgs(worker_id, omission, literal_args);
         } else {
-            try self.derivedLiteralArgs(worker_id, bound, inputs[bound.len..]);
+            try self.derivedLiteralArgs(worker_id, bound, literal_args, null);
+        }
+        // A default with an inventory takes the table its omission passes.
+        if (worker.instances != null) {
+            const omission = edge orelse invariant("a default with a Code inventory is materialized with no omission edge");
+            inputs[inputs.len - 1] = try self.omissionInstanceWord(omission.omission);
         }
         const args = try self.callArgs(&.{}, worker_id, inputs);
         defer self.allocator.free(args);
@@ -4382,6 +4420,7 @@ pub const Builder = struct {
                 const node = self.view.view.static_dispatch_plans.evidenceNode(evidence);
                 const method = try self.dictionaryOfAt(.{
                     .dispatcher_ty = node.dispatcher_ty.get() orelse invariant("inspection's use of a method names no owner"),
+                    .description_only_target = false,
                     .resolution = .{ .direct = evidence },
                 }, fn_ty);
                 break :blk try self.emitErasedCall(try self.materialize(method), fn_ty, values, ret);
@@ -6310,7 +6349,22 @@ pub const Builder = struct {
         if (argument.site.kind == .bound_call) if (try self.refusedEdge(check.CodeOutput.CodeEdge.ofLiteralEdge(self.codeUseEdge(self.view.view.compile_time_roots.root(root_id).source.literal_argument)))) {
             return try self.push(.{ .runtime_error = worker.ret });
         };
+        // A root at a forward edge has a closed type at an edge whose own
+        // substitution is open. The edge has an entry in its holder's
+        // inventory and no table, so the frames of its chain carry no
+        // table: they only forward the requirement, and read no Code site.
+        // An instance root reads its own table, its constant's at the root's
+        // type, and crashes where the description step refused it.
+        const forward_root: ?ForwardRoot = if ((try self.program.modules.codeInventories(self.view.index)).forwardIndex(check.CodeOutput.CodeEdge.ofLiteralEdge(argument.edge)) != null) .{
+            .table = if (self.code().rootTable(root_id)) |root_table| switch (root_table) {
+                .table => try self.closingUseWord(self.module, root_table),
+                .refused => return try self.push(.{ .runtime_error = worker.ret }),
+            } else null,
+        } else null;
         try self.beginLiteralChain();
+        const saved_forward_root = self.forward_root;
+        defer self.forward_root = saved_forward_root;
+        self.forward_root = forward_root;
         const literal_requirements = try self.enterEdge(argument.edge);
         try self.lowerLiteralChain(literal_requirements, argument.callee_requirement, worker.ret);
     }
@@ -6504,7 +6558,10 @@ pub const Builder = struct {
         for (hidden[bound.len + dictionaries ..][0..callee_worker.literal_params], 0..) |*literal, index| {
             literal.* = if (index == own) try self.unreadLiteralArg() else try self.frameLiteral(frame, @intCast(index));
         }
-        if (tables != 0) hidden[hidden.len - 1] = (self.alias_scopes.items[frame].instances orelse invariant("a polymorphic constant with a Code inventory was entered with no instance table")).word;
+        if (tables != 0) hidden[hidden.len - 1] = if (self.forward_root) |forward_root|
+            forward_root.table orelse invariant("an instance root at a forward edge of a constant with a Code inventory has no root table")
+        else
+            (self.alias_scopes.get(frame).instances orelse invariant("a polymorphic constant with a Code inventory was entered with no instance table")).word;
         try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), result_ty);
     }
 
@@ -6512,16 +6569,22 @@ pub const Builder = struct {
     /// module (`WorkerKey.bound_call`), whose own literal requirement is
     /// `own` of the innermost scope, for a value of `result_ty`. The
     /// frames of the call's scopes, innermost last, give its table: each
-    /// variable's descriptor at the frame's type for it, each row node its
-    /// position in `result_ty` (else the plain node), each dictionary and
-    /// literal argument of each scope, and the innermost frame's Code
-    /// instance table. The call's own literal argument is never read.
+    /// variable's descriptor at the frame's type for it, each row node the
+    /// frame's type for its checked record or tag union
+    /// (`Program.workerRowNodes`), each dictionary and literal argument of
+    /// each scope, and the innermost frame's Code instance table. The call's
+    /// own literal argument is never read.
     fn callBoundCallWorker(self: *Builder, call: ExprId, own: u32, result_ty: TypeId) Allocator.Error!void {
+        // A generic bound call's root is at a closing use: its type holds
+        // the function type of the call's template (design.md "Bound
+        // Instance Roots").
+        std.debug.assert(self.forward_root == null);
         const callee = try self.program.boundCallWorker(self.module, call);
         const callee_worker = self.program.worker(callee).*;
         const scopes = callee_worker.dict_scopes.len;
         if (std.debug.runtime_safety) {
-            if (self.alias_scopes.items.len < scopes) invariant("a generic bound call's chain entered fewer frames than the call has scopes");
+            if (callee_worker.row_nodes.len != callee_worker.generic_row_nodes.len) invariant("a bound call's worker has row nodes that are not generic");
+            if (self.alias_scopes.count() < scopes) invariant("a generic bound call's chain entered fewer frames than the call has scopes");
             // The root's type can mark a closed row node of the wrapper's
             // scope, which the holder's frame reads as the plain record or
             // tag union. The two store their values the same way.
@@ -6534,14 +6597,26 @@ pub const Builder = struct {
             } else false;
             if (!row_node) slot.* = try self.convert(variable);
         }
-        const captured = try self.allocator.alloc(lower.Related, callee_worker.row_nodes.len);
-        defer self.allocator.free(captured);
-        @memset(captured, .none);
-        if (callee_worker.row_nodes.len != 0) {
-            const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ callee_worker.ret, result_ty }}, callee_worker.scheme_vars.len, null, callee_worker.row_nodes, captured);
-            self.allocator.free(related);
+        // Each row node is the frame's type for its checked record or tag
+        // union: the whole value the chain's uses gave it, or the plain one
+        // (design.md "Bound Instance Roots").
+        const filled = try self.allocator.alloc(bool, callee_worker.row_nodes.len);
+        defer self.allocator.free(filled);
+        @memset(filled, false);
+        for (try self.program.workerRowNodes(callee)) |node| {
+            const ty = try self.convert(node.ty);
+            if (filled[node.node]) {
+                if (std.debug.runtime_safety and bound[node.index] != ty) invariant("two checked types of a bound call's row node have other types in its frame");
+                continue;
+            }
+            bound[node.index] = ty;
+            filled[node.node] = true;
         }
-        try self.program.fillRowNodes(callee, bound, captured);
+        const ret = try self.program.signatureAt(callee, callee_worker.ret, bound);
+        if (std.debug.runtime_safety) {
+            for (filled) |done| if (!done) invariant("a bound call's row node has no checked record or tag union in its scopes");
+            if (try self.program.withPlainRowNodes(self.worker_id, ret) != try self.program.withPlainRowNodes(self.worker_id, try self.exprType(call))) invariant("a bound call's worker has another result type at its frame's types than the call");
+        }
         var hidden: std.ArrayList(Word) = .empty;
         defer hidden.deinit(self.allocator);
         for (bound) |ty| try hidden.append(self.allocator, try self.descWord(ty));
@@ -6553,10 +6628,10 @@ pub const Builder = struct {
                 try hidden.append(self.allocator, if (depth == 0 and index == own) try self.unreadLiteralArg() else try self.scopeLiteral(.{ .depth = @intCast(depth), .index = @intCast(index) }));
             }
         }
-        const table = (try self.ownInstanceTable()) orelse invariant("a generic bound call's frame holds no Code instance table");
+        const table = (try self.tableInForce()) orelse invariant("a generic bound call's frame holds no Code instance table");
         try hidden.append(self.allocator, table.word);
         const words = try self.program.arena.allocator().dupe(Word, hidden.items);
-        try self.finishCall(callee, words, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), result_ty);
+        try self.finishCall(callee, words, bound, &.{}, ret, result_ty);
     }
 
     /// Enter the frame of the scheme the edge `edge` of this body's module
@@ -6584,7 +6659,7 @@ pub const Builder = struct {
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         // The wrapper reads the table of the node's edge
                         // (design.md "Code Instance Tables").
-                        const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, callee)) {
+                        const instances: ?Word = if (self.forward_root != null) null else switch (try self.evidenceInstanceWord(node_id, callee)) {
                             .none => null,
                             .word => |word| word,
                             .refused => try self.refusedUseWord(),
@@ -6613,7 +6688,7 @@ pub const Builder = struct {
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 // The target reads the table of the node's edge (design.md
                 // "Code Instance Tables").
-                const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, callee)) {
+                const instances: ?Word = if (self.forward_root != null) null else switch (try self.evidenceInstanceWord(node_id, callee)) {
                     .none => null,
                     .word => |word| word,
                     .refused => try self.refusedUseWord(),
@@ -6640,7 +6715,8 @@ pub const Builder = struct {
                 const callee = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
                 const instance = self.view.view.checked_procedure_templates.omissionDefault(omission);
                 const subst = self.view.view.static_dispatch_plans.site_substitutions.items()[instance.subst_start..][0..instance.subst_len];
-                return try self.enterSubstitutedWorkerFrame(callee, subst, &.{}, edge, .none);
+                const instances: ?Word = if (self.program.worker(callee).instances != null) try self.omissionInstanceWord(omission) else null;
+                return try self.enterSubstitutedWorkerFrame(callee, subst, &.{}, edge, .none, instances);
             },
             // The instantiation every compilation evaluates a polymorphic
             // constant at (design.md "Polymorphic Constants"): its entry
@@ -6676,6 +6752,17 @@ pub const Builder = struct {
                 const implicit = self.view.view.checked_procedure_templates.literalImplicitEdge(index);
                 const binding = self.program.callableEvalBinding(implicit.binding);
                 const callee = try self.callableEvalWrapper(binding.module, binding.template);
+                // An edge a scheme holds is at an owner over that scheme's
+                // variables: entered as a use is, at its substitution read
+                // through the enclosing frame, with its own literal arguments.
+                // A held edge has no table of its own (`closeImplicitEdges`):
+                // a wrapper with an inventory reads the holder's `implicit`
+                // entry, as a forward use in the holder reads its entry.
+                if (implicit.holder != .none) {
+                    const instances = if (self.program.worker(callee).instances != null and self.forward_root == null) try self.heldImplicitInstanceWord(index, implicit) else null;
+                    const templates = self.view.view.checked_procedure_templates;
+                    return try self.enterSubstitutedWorkerFrame(callee, templates.literalImplicitSubst(implicit), &.{}, edge, .{ .value = implicit.callable }, instances);
+                }
                 const callable = try self.program.converter().convert(self.module, implicit.callable, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
                 const wrapper_fn = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = callable, .effectful = false } });
                 const owned = try self.boundTypesAt(callee, &.{}, &.{}, wrapper_fn);
@@ -6735,7 +6822,7 @@ pub const Builder = struct {
                     .alias => try self.enterLiteralAliasTarget(node, subst, callee, instances),
                     .monomorphic, .callable, .derived_from_callable => switch (node.nested) {
                         .resolved => try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .function = at_relation.callable }, instances),
-                        .from_callable => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
+                        .from_callable, .recursive => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                     },
                 };
@@ -6838,10 +6925,11 @@ pub const Builder = struct {
             .deferred_dicts = dictionaries,
             .owner = try self.frameOwner(callee),
             .saved_env = self.env,
-            .instances = if (target.instances) |inventory| .{
-                .word = instances orelse invariant("a literal chain frame of a template with an inventory has no instance table"),
+            .instances = if (target.instances) |inventory| if (instances) |word| .{
+                .word = word,
+                .inventory = inventory,
                 .entries = try self.program.instanceEntryCount(inventory),
-            } else null,
+            } else if (self.forward_root != null) null else invariant("a literal chain frame of a template with an inventory has no instance table") else null,
         });
         return literal_requirements;
     }
@@ -6856,7 +6944,7 @@ pub const Builder = struct {
         var subst = node_subst;
         var evidence = table.aliasScopeEvidence(node);
         var use_ty = node.instantiation.callableType() orelse invariant("an alias instantiation records no callable");
-        const own_instances = try self.ownInstanceTable();
+        const own_instances = try self.tableInForce();
         var carried = instances;
         while (true) {
             const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} }, try self.aliasFrameRows(alias_step, evidence, use_ty));
@@ -6879,7 +6967,7 @@ pub const Builder = struct {
             evidence = self.view.view.static_dispatch_plans.siteEvidence(lookup) orelse &.{};
             // The table the forwarded lookup passes what it names, read in
             // this alias's scope, as `aliasChainInstance` reads it.
-            carried = (try self.instanceWordForUse(lookup, if (alias_step.local) own_instances else null)) orelse carried;
+            if (self.forward_root == null) carried = (try self.instanceWordForUse(lookup, if (alias_step.local) own_instances else null)) orelse carried;
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(lookup) orelse invariant("an alias's forwarded lookup has no resolved reference");
             const ref = self.view.view.resolved_value_refs.ref(ref_id);
             switch (ref) {
@@ -6913,12 +7001,14 @@ pub const Builder = struct {
     /// (a closing use, or a forward use of the frame's table), else, in the
     /// frame of an exact procedure alias, the word of the use that entered
     /// the alias. This is the rule `aliasChainInstance` applies to a
-    /// forwarded lookup outside a chain.
+    /// forwarded lookup outside a chain. None in the chain of a root at a
+    /// forward edge (`forward_root`).
     fn chainUseInstanceWord(self: *Builder, use: ExprId) Allocator.Error!?Word {
-        if (try self.instanceWordForUse(use, try self.ownInstanceTable())) |word| return word;
+        if (self.forward_root != null) return null;
+        if (try self.instanceWordForUse(use, try self.tableInForce())) |word| return word;
         const first = self.thunk_frames orelse return null;
-        if (self.alias_scopes.items.len <= first) return null;
-        const frame = self.alias_scopes.items[self.alias_scopes.items.len - 1].alias_instances orelse return null;
+        if (self.alias_scopes.count() <= first) return null;
+        const frame = self.alias_scopes.get(self.alias_scopes.innermost.?).alias_instances orelse return null;
         return frame.word;
     }
 
@@ -7038,15 +7128,16 @@ pub const Builder = struct {
         const deferred_dicts = try self.deferredDictionaries(use.evidence, context, scheme.dictionaries.len);
         if (use.args.len != scheme.literal_requirements.len) invariant("a local scope's use has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = use.args, .module = self.module, .view = self.view, .env = self.env } };
-        // A generalized local function is in the table of the template
-        // whose body holds it. This body has no table for a local scope of
-        // another module (an imported local method).
-        const instances = if (declaring.index == self.module) try self.ownInstanceTable() else null;
         const holder = self.alias_scopes.innermost;
         self.module = declaring.index;
         self.view = declaring;
         self.env = context.env;
         const enclosing = try self.declaringFrame(scope_id);
+        // A generalized local function is in the table of the template
+        // whose body holds it: the table of the frame of the scope that
+        // declares the local, in the local's module, or, with no frame
+        // entered, the table this body's worker takes.
+        const instances = if (enclosing) |position| self.alias_scopes.get(position).instances else try self.workerInstanceTable();
         self.alias_scopes.innermost = holder;
         try self.alias_scopes.enterWithin(self.allocator, .{
             .params = scheme.dictionaries,
@@ -7075,7 +7166,7 @@ pub const Builder = struct {
         const expr = scopes[@backingInt(scope_id)].checked_expr;
         const owner: ?TemplateKey = switch (self.bodies().exprDataKind(expr)) {
             .lambda, .closure => try self.localProcOwnerTemplate(self.localProcLambda(expr)),
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => null,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => null,
         };
         var unentered: std.ArrayList(checked.DispatchScopeId) = .empty;
         defer unentered.deinit(self.allocator);
@@ -7103,6 +7194,25 @@ pub const Builder = struct {
     /// at this body's types, with dictionaries derived from those types.
     fn enterTypedFrame(self: *Builder, owner: FrameOwner, params: []const static_dispatch.EvidenceParamRecord) Allocator.Error!void {
         const context: ParamContext = .{ .module = self.module, .params = params, .env = self.env };
+        // The Code sites of the scope are in the table of the template whose
+        // body holds them: for the template this body's worker serves, the
+        // table the worker takes; for a local scope, the table of the frame
+        // around it, which `declaringFrame` entered before it. A literal
+        // chain of a root in the template's body enters the template's frame
+        // at the root's types, which fix none of the template's variables:
+        // no instance of the template is in reach, so the frame holds no
+        // table. The root reads its own table where its edge has a forward
+        // entry (`forward_root`), and each read of a table asserts one.
+        const instances: ?InstanceTable = switch (owner) {
+            .template => |key| blk: {
+                if (self.servedInventory()) |served| if (served.module == key.module and served.holder.eql(.{ .template = key.template })) break :blk try self.workerInstanceTable();
+                if (std.debug.runtime_safety and self.thunk_frames == null and (try self.program.modules.codeInventories(key.module)).inventoryOf(key.template) != null)
+                    invariant("a local scope frame of a template with an inventory is entered outside a literal chain with no frame of the template");
+                break :blk null;
+            },
+            .local => if (self.alias_scopes.innermost) |position| self.alias_scopes.get(position).instances else try self.workerInstanceTable(),
+            .alias => invariant("a typed frame is entered for a scheme alias"),
+        };
         try self.alias_scopes.enter(self.allocator, .{
             .params = try self.runtimeParams(params),
             .requirements = context,
@@ -7145,7 +7255,7 @@ pub const Builder = struct {
         return switch (self.program.worker(id).key) {
             .template => |key| .{ .template = .{ .module = key.module, .template = key.template } },
             .lambda => |key| if (try self.program.localScope(key.module, key.expr)) |scope_id| .{ .local = .{ .module = key.module, .scope = scope_id } } else .alias,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => .alias,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => .alias,
         };
     }
 
@@ -7155,9 +7265,13 @@ pub const Builder = struct {
     /// `instances`. The table is static, so the frame's thunks carry it.
     fn enterDerivedFrame(self: *Builder, owner: WorkerId, bound: []const TypeId, closing: ?lower.ClosingTable, edge: ?checked.LiteralEdge) Allocator.Error!void {
         const worker = self.program.worker(owner).*;
-        const instances: ?InstanceTable = if (closing) |table| .{
-            .word = try self.closingUseWord(table.module, table.use),
-            .entries = try self.program.instanceEntryCount(worker.instances orelse invariant("a derived frame reads an instance table its owner has no inventory for")),
+        const instances: ?InstanceTable = if (closing) |table| blk: {
+            const inventory = worker.instances orelse invariant("a derived frame reads an instance table its owner has no inventory for");
+            break :blk .{
+                .word = try self.closingUseWord(table.module, table.use),
+                .inventory = inventory,
+                .entries = try self.program.instanceEntryCount(inventory),
+            };
         } else null;
         const requirements: ParamContext = .{
             .module = worker.module,
@@ -7208,7 +7322,7 @@ pub const Builder = struct {
     pub fn lowerCodeSite(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         const site_ty = try self.exprType(expr_id);
         if ((try self.program.modules.codeInventories(self.view.index)).siteIndex(expr_id)) |index| {
-            const table = (try self.ownInstanceTable()) orelse invariant("an instance site was lowered with no instance table in scope");
+            const table = (try self.tableInForce()) orelse invariant("an instance site was lowered with no instance table in scope");
             const thunk = try self.materialize(try self.instanceTableEntry(table, index));
             const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = site_ty, .effectful = false } });
             return try self.pushValue(try self.emitErasedCall(thunk, fn_ty, &.{}, site_ty));
@@ -7297,34 +7411,64 @@ pub const Builder = struct {
         return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{});
     }
 
-    /// A Code instance table in scope: its word, and the entry count of the
-    /// inventory it serves.
-    pub const InstanceTable = struct { word: Word, entries: u32 };
+    /// A Code instance table in scope: its word, the inventory it serves,
+    /// and that inventory's entry count.
+    pub const InstanceTable = struct { word: Word, inventory: lower.InstanceInventory, entries: u32 };
+
+    /// The instance table in force where this body reads a Code site or a
+    /// forward use, or null (design.md "Code Instance Tables"): in a literal
+    /// chain, the innermost entered frame's; in the scopes `enterLexicalScope`
+    /// entered, the innermost such frame's, which holds the table of its
+    /// scope's holder at the declaration context; else the table this
+    /// body's worker takes.
+    pub fn tableInForce(self: *Builder) Allocator.Error!?InstanceTable {
+        if (self.thunk_frames) |first| if (self.alias_scopes.count() > first) return self.alias_scopes.get(self.alias_scopes.innermost.?).instances;
+        if (self.foreign_scopes) |first| {
+            var next = self.alias_scopes.innermost;
+            while (next) |position| {
+                const entered = self.alias_scopes.entries.items[position];
+                if (entered.height <= first) break;
+                if (entered.scope.lexical) return entered.scope.instances;
+                next = entered.enclosing;
+            }
+        }
+        return try self.workerInstanceTable();
+    }
 
     /// The instance table this body's worker takes, or null.
-    pub fn ownInstanceTable(self: *Builder) Allocator.Error!?InstanceTable {
-        // In a literal chain, the table is the innermost entered frame's.
-        if (self.thunk_frames) |first| if (self.alias_scopes.items.len > first) return self.alias_scopes.items[self.alias_scopes.items.len - 1].instances;
+    fn workerInstanceTable(self: *Builder) Allocator.Error!?InstanceTable {
         const word = (try self.instanceInputWord()) orelse return null;
         const inventory = self.servedInventory() orelse invariant("a body holds an instance table its worker has no inventory for");
-        return .{ .word = word, .entries = try self.program.instanceEntryCount(inventory) };
+        return .{ .word = word, .inventory = inventory, .entries = try self.program.instanceEntryCount(inventory) };
+    }
+
+    /// The worker whose inputs this body's worker takes as its own
+    /// (`Program.inputLayout`): a method entry's target, a computed
+    /// callable entry's entry wrapper, or else the worker itself. Its
+    /// inventory is the one the body's table serves.
+    fn servedWorker(self: *Builder) WorkerId {
+        return switch (self.currentWorker().key) {
+            .method_entry => |target| target,
+            .callable_eval_entry => |binding| self.program.callableEvalWrapperId(binding),
+            .template, .lambda, .adapter, .default, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .inspect_use, .code_value, .code_bound, .bound_call, .code_instances, .code_description => self.worker_id,
+        };
     }
 
     /// The inventory the table this body holds serves: its worker's, or a
-    /// method entry's target's (Q17).
+    /// method entry's target's (Q17), or a computed callable entry's entry
+    /// wrapper's, whose table the entry takes as its last input.
     fn servedInventory(self: *Builder) ?lower.InstanceInventory {
-        const worker = self.currentWorker();
-        if (worker.key == .method_entry) return self.program.worker(worker.key.method_entry).instances;
-        return worker.instances;
+        return self.program.worker(self.servedWorker()).instances;
     }
 
     /// The scope the variables of the inventory this body's table serves
-    /// are read in: this body's, or a method entry's target's, whose
-    /// descriptors the entry holds in its target's order.
+    /// are read in: this body's, or the served worker's (a method entry's
+    /// target, a computed callable entry's wrapper), whose descriptors the
+    /// entry holds in that worker's order.
     fn servedScope(self: *Builder) Allocator.Error!types.Env {
-        const worker = self.currentWorker();
-        if (worker.key != .method_entry) return self.env;
-        const target = self.program.worker(worker.key.method_entry).*;
+        const served = self.servedWorker();
+        if (served == self.worker_id) return self.env;
+        const target = self.program.worker(served).*;
         const bound = try self.program.arena.allocator().alloc(TypeId, target.scheme_vars.len);
         for (bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
         return .{ .module = target.module, .vars = target.scheme_vars, .bound = bound };
@@ -7350,6 +7494,18 @@ pub const Builder = struct {
         return try self.instanceTableEntry(table, index);
     }
 
+    /// The table the omission `omission` of this body's module passes its
+    /// default, which has an inventory: the omission's closing table, or
+    /// its forward entry in the table in force (design.md "Code Instance
+    /// Tables").
+    fn omissionInstanceWord(self: *Builder, omission: u32) Allocator.Error!Word {
+        if (self.code().edgeTable(.{ .omission = omission })) |closing| return try self.closingUseWord(self.module, closing);
+        const index = (try self.program.modules.codeInventories(self.view.index)).forwardIndex(.{ .omission = omission }) orelse
+            invariant("an omission of a default with a Code inventory has no instance table");
+        const table = (try self.tableInForce()) orelse invariant("a forward omission was lowered with no instance table in force");
+        return try self.instanceTableEntry(table, index);
+    }
+
     /// The table word of a closing use of `module_index`, or the crash in
     /// place of a refused one.
     fn closingUseWord(self: *Builder, module_index: ModuleIndex, closing: check.CodeOutput.Use) Allocator.Error!Word {
@@ -7365,33 +7521,85 @@ pub const Builder = struct {
     const ImplicitWord = union(enum) { word: Word, refused };
 
     /// The table of descriptor method `method` at `owner` (Q17, design.md
-    /// "Code Instance Tables"). A closed owner takes the table this body's
-    /// module recorded for it. An owner at this body's variables takes the
+    /// "Code Instance Tables"). A closed owner takes the table some module
+    /// recorded for it (`Program.implicitTable`). An owner at this body's variables takes the
     /// `implicit` entry of the body's own table whose owner type, read in
     /// the body's scope, is `owner`.
     fn implicitInstanceWord(self: *Builder, method: lower.DescriptorMethod, owner: TypeId) Allocator.Error!ImplicitWord {
         if (self.program.store.isClosed(owner)) {
-            const table = try self.program.implicitTable(self.module, method, owner);
-            if (table == check.CodeOutput.refused_table) return .refused;
-            return .{ .word = try self.closingUseWord(self.module, .{ .table = table }) };
+            const record = try self.program.implicitTable(method, owner);
+            if (record.table == check.CodeOutput.refused_table) return .refused;
+            return .{ .word = try self.closingUseWord(record.module, .{ .table = record.table }) };
         }
-        const in_force = (try self.ownInstanceTable()) orelse
+        const in_force = (try self.tableInForce()) orelse
             invariant("a body composes a descriptor method with an inventory at its variables with no instance table in force");
         const served = self.servedInventory() orelse
             invariant("a body holds an instance table its worker has no inventory for");
-        const scope = try self.servedScope();
+        return .{ .word = try self.implicitEntryWord(in_force, served, try self.servedScope(), method, owner) };
+    }
+
+    /// The entry of `table`, which serves `served` read in `scope`, for
+    /// the `implicit` entry of descriptor method `method` whose owner type
+    /// is `owner`.
+    fn implicitEntryWord(self: *Builder, table: InstanceTable, served: lower.InstanceInventory, scope: types.Env, method: lower.DescriptorMethod, owner: TypeId) Allocator.Error!Word {
         if (served.module != scope.module) invariant("a body's inventory is another module's than its scope's");
         const inventories = (try self.program.modules.codeInventories(served.module));
-        const inventory = inventories.inventoryOf(served.template) orelse
+        const inventory = inventories.holderInventory(served.holder) orelse
             invariant("a worker's inventory names a template with no inventory");
         for (inventories.inventoryEntries(inventory), 0..) |entry, index| {
             if (entry.kind != .implicit) continue;
             const implicit = inventories.implicits[entry.recipe];
             if (implicit.method != method) continue;
             if (try self.implicitTermType(scope, &inventories.terms, implicit.owner) != owner) continue;
-            return .{ .word = try self.instanceTableEntry(in_force, @intCast(index)) };
+            return try self.instanceTableEntry(table, @intCast(index));
         }
         invariant("a body composes a descriptor method with an inventory at its variables at an owner type its inventory has no implicit entry for");
+    }
+
+    /// The table held implicit edge `index` (`implicit`) passes its
+    /// wrapper: the entry the description step made for the edge in its
+    /// holder's inventory, of the table in force in the holder's frame
+    /// (design.md "Code Instance Tables").
+    fn heldImplicitInstanceWord(self: *Builder, index: u32, implicit: checked.LiteralImplicitEdge) Allocator.Error!Word {
+        const table = (try self.tableInForce()) orelse
+            invariant("a held implicit edge to a wrapper with an inventory is entered with no instance table in force");
+        if (implicit.holder != .template or table.inventory.module != self.view.index or !table.inventory.holder.eql(.{ .template = implicit.holder.template }))
+            invariant("a held implicit edge is entered in a frame whose table serves another scheme than its holder");
+        const entry = (try self.program.modules.codeInventories(self.view.index)).forwardIndex(.{ .implicit = index }) orelse
+            invariant("a held implicit edge to a wrapper with an inventory has no entry in its holder's inventory");
+        // A held edge forwards its instance, so the description step gives
+        // it no table of its own (`closeImplicitEdges`): one edge, one table.
+        if (builtin.mode == .debug) std.debug.assert(self.code().edgeTable(.{ .implicit = index }) == null);
+        return try self.instanceTableEntry(table, entry);
+    }
+
+    /// Whether a descriptor slot's procedure is a polymorphic callable
+    /// binding: the entry of a computed callable whose entry wrapper is a
+    /// polymorphic constant's (design.md "Polymorphic Constants"). Only such
+    /// a method has implicit edges.
+    fn overrideIsPolymorphicConstant(self: *Builder, procedure: anytype) bool {
+        if (self.program.worker(procedure.entry).key != .callable_eval_entry) return false;
+        const key = switch (self.program.worker(procedure.target).key) {
+            .template => |key| key,
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .code_value, .literal_thunk, .root_slot, .root_restore, .inspect_use, .callable_eval_entry, .code_bound, .bound_call, .code_instances, .code_description => invariant("a computed callable's descriptor slot targets no entry wrapper template"),
+        };
+        return self.program.module(key.module).view.checked_procedure_templates.isPolymorphicConstantWrapper(key.template);
+    }
+
+    /// The implicit edge of descriptor method `method` at `owner`, a type
+    /// over this body's variables (`LiteralImplicitEdge`): the edge that
+    /// the scheme whose literals this body reads holds, whose owner type,
+    /// read in the body's scope, is `owner`.
+    fn implicitLiteralEdge(self: *Builder, method: lower.DescriptorMethod, owner: TypeId) Allocator.Error!u32 {
+        const holder = try self.program.literalHolder(self.worker_id);
+        const scope = try self.servedScope();
+        if (holder.module != self.module or scope.module != self.module) invariant("a body composes a descriptor at its variables outside the module of its literal holder");
+        for (self.view.view.checked_procedure_templates.literal_implicit_edges.items(), 0..) |edge, index| {
+            if (edge.method != method or !std.meta.eql(edge.holder, holder.holder)) continue;
+            if (try self.program.converter().convert(scope.module, edge.owner, scope) != owner) continue;
+            return @intCast(index);
+        }
+        invariant("a body composes a descriptor method of a polymorphic callable binding at its variables with no implicit edge");
     }
 
     /// The table a dictionary of method worker `target` for a requirement
@@ -7425,7 +7633,7 @@ pub const Builder = struct {
         };
         const index = (try self.program.modules.codeInventories(self.view.index)).forwardIndex(.{ .node = node_id }) orelse
             invariant("evidence selects a method with a Code inventory at an edge the description step gave no table");
-        const table = (try self.ownInstanceTable()) orelse invariant("a forward evidence edge was lowered with no instance table in force");
+        const table = (try self.tableInForce()) orelse invariant("a forward evidence edge was lowered with no instance table in force");
         return .{ .word = try self.instanceTableEntry(table, index) };
     }
 
@@ -7434,7 +7642,7 @@ pub const Builder = struct {
     /// the node's edge (design.md "Code Instance Tables"), or, for a `for`
     /// loop's `iter` call, the table of `use`, the loop's body.
     fn dispatchInstanceWord(self: *Builder, node_id: static_dispatch.EvidenceNodeId, callee: WorkerId, use: ?ExprId) Allocator.Error!?Word {
-        if (use) |at| return try self.instanceWordForUse(at, try self.ownInstanceTable());
+        if (use) |at| return try self.instanceWordForUse(at, try self.tableInForce());
         return switch (try self.evidenceInstanceWord(node_id, callee)) {
             .none => null,
             .word => |word| word,
@@ -7449,7 +7657,7 @@ pub const Builder = struct {
         if (self.program.worker(callee).instances == null) return null;
         return switch (read) {
             .use => |use| (try self.requirementWordOfUse(use)) orelse
-                (try self.instanceWordForUse(use, try self.ownInstanceTable())) orelse
+                (try self.instanceWordForUse(use, try self.tableInForce())) orelse
                 invariant("a use of a computed callable with a Code inventory has no instance table"),
             .dispatch => |dispatch| (try self.dispatchInstanceWord(dispatch.node, callee, dispatch.loop_body)) orelse
                 invariant("a dispatch to a computed callable with a Code inventory has no table"),
@@ -7489,7 +7697,7 @@ pub const Builder = struct {
             return;
         }
         const at = use orelse invariant("a template with an inventory was reached by no use that passes an instance table");
-        hidden[hidden.len - 1] = (try self.instanceWordForUse(at, try self.ownInstanceTable())) orelse
+        hidden[hidden.len - 1] = (try self.instanceWordForUse(at, try self.tableInForce())) orelse
             invariant("a use of a template with an inventory has no instance table");
     }
 
@@ -7607,7 +7815,7 @@ pub const Builder = struct {
             if (index >= requirements.len) invariant("a bound root names a requirement its scheme does not have");
             switch (requirements[index].edge) {
                 .literal => break,
-                .node, .use, .requirement, .canonical, .derivation_call, .implicit => {
+                .node, .use, .pattern_base, .requirement, .canonical, .derivation_call, .implicit, .omission => {
                     const edge = requirements[index].edge;
                     index = requirements[index].callee_requirement;
                     requirements = try self.enterEdge(edge);
@@ -7800,7 +8008,7 @@ pub const Builder = struct {
     /// caller stands rather than through the task stack.
     fn lowerDispatchNow(self: *Builder, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId) Allocator.Error!LocalId {
         const base_tasks = self.tasks.items.len;
-        try self.lowerDispatchAt(plan_id, result_ty);
+        try self.lowerDispatchAt(plan_id, result_ty, false);
         while (self.tasks.items.len > base_tasks) try self.step(self.tasks.pop().?);
         return self.popValue();
     }
@@ -8483,7 +8691,7 @@ pub const Builder = struct {
             lexicalWorker(holder),
             instance.ownTypes(),
             scheme.dictionaries.len,
-            .{ .descs = &.{}, .literals = literals },
+            .{ .descs = &.{}, .literals = literals, .instances = &.{} },
             .{ .local_use = .{ .evidence = evidence, .context = context, .view = null, .site = self.readingScope() } },
         );
     }
@@ -8670,7 +8878,7 @@ pub const Builder = struct {
         } else {
             try self.derivedLiteralArgs(callee, instance.bound, literals, null);
         }
-        const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, instance.ownTypes(), .{ .descs = own_descs, .literals = literals }, evidence, if (evidence == null) self.readingScope() else use_site, site);
+        const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, instance.ownTypes(), .{ .descs = own_descs, .literals = literals, .instances = &.{} }, evidence, if (evidence == null) self.readingScope() else use_site, site);
         const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));
         // The procedure's type at this use, in this worker's variables.
         const procedure_ty = try self.program.wholeTypeAt(declared_scheme.scope.fn_ty, instance.row_nodes, instance.bound);
@@ -9056,7 +9264,7 @@ pub const Builder = struct {
             if (try self.isScopeOf(chain, owner, enclosing)) return .{ .worker = chain };
             switch (self.program.worker(chain).key) {
                 .lambda => |key| chain = key.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => break,
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => break,
             }
         }
         const innermost = self.declaration orelse return null;
@@ -9083,7 +9291,7 @@ pub const Builder = struct {
         const scope_id = enclosing.get() orelse return self.isTemplateWorker(id, owner);
         return switch (self.program.worker(id).key) {
             .lambda => |key| key.module == owner.module and if (try self.program.localScope(key.module, key.expr)) |own| own == scope_id else false,
-            .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => false,
+            .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => false,
         };
     }
 
@@ -9123,7 +9331,7 @@ pub const Builder = struct {
         const own_types = (try self.unenteredInstance(try self.program.declaredScheme(outer_worker, scope_id), outer)).ownTypes();
         const literals = try self.unenteredLiterals(outer, template, record, scheme);
         const worker = try self.declaredLambdaWorker(outer_worker, lambda_expr, self.bodies().exprType(expr), try self.program.siteCaptures(self.module, expr));
-        const declaration = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = outer }, worker, outer_bound, own_types, .{ .descs = try self.descWords(own_types), .literals = literals }, .forwarded);
+        const declaration = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = outer }, worker, outer_bound, own_types, .{ .descs = try self.descWords(own_types), .literals = literals, .instances = &.{} }, .forwarded);
         for (scheme.dictionaries, declaration.dicts) |param, *dict| dict.* = try self.unenteredDictionary(outer, template, record, &scheme.params[param]);
         switch (outer) {
             .worker => try self.unentered_scopes.put(self.allocator, scope_id, declaration),
@@ -9205,7 +9413,7 @@ pub const Builder = struct {
         const root = while (true) switch (at) {
             .worker => |id| switch (self.program.worker(id).key) {
                 .lambda => |key| at = .{ .worker = key.outer },
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => break id,
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => break id,
             },
             .declaration => |declaration| switch (declaration.scope) {
                 .procedure => break declaration.worker,
@@ -9215,7 +9423,7 @@ pub const Builder = struct {
         };
         const key = switch (self.program.worker(root).key) {
             .template => |key| key,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a scope handing a requirement on is declared in no template"),
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => invariant("a scope handing a requirement on is declared in no template"),
         };
         return &self.program.module(key.module).view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
     }
@@ -9227,7 +9435,7 @@ pub const Builder = struct {
         return switch (self.bodies().exprDataKind(self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].checked_expr)) {
             .lambda, .closure => null,
             .lookup_local, .lookup_external, .lookup_required => scope_id,
-            .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a generalized local is neither a procedure nor an alias"),
+            .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a generalized local is neither a procedure nor an alias"),
         };
     }
 
@@ -9324,7 +9532,7 @@ pub const Builder = struct {
                     if (wanted.get()) |scope_id| if (try self.program.localScope(key.module, key.expr)) |own| if (own == scope_id) return at;
                     at = .{ .worker = key.outer };
                 },
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return if (wanted == .none) at else null,
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .code_value, .code_instances, .code_description, .code_bound, .bound_call => return if (wanted == .none) at else null,
             },
             .declaration => |declaration| switch (declaration.scope) {
                 .procedure => return if (wanted == .none) at else null,
@@ -9373,7 +9581,11 @@ pub const Builder = struct {
 
     /// Enter `scope` and the scopes that enclose it, outermost first, as the
     /// scopes this body's reads name, in their module and at their types. No
-    /// scope of this body's own is in reach inside them.
+    /// scope of this body's own is in reach inside them. Each frame holds the
+    /// Code instance table of its scope's holder (design.md "Code Instance
+    /// Tables"): a procedure template's declaration context passes its
+    /// callee's table, and a local scope is in the table of the scope that
+    /// declares it.
     fn enterLexicalScope(self: *Builder, scope: LexicalScope) Allocator.Error!void {
         const module = self.program.worker(lexicalWorker(scope)).module;
         self.module = module;
@@ -9397,11 +9609,23 @@ pub const Builder = struct {
                 }
             },
         };
+        var table: ?InstanceTable = switch (at) {
+            .worker => try self.workerInstanceTable(),
+            .declaration => null,
+        };
         while (inner.pop()) |declaration| {
             const bound = try self.lexicalBound(.{ .declaration = declaration });
             const words = try self.declarationWords(declaration);
             const worker = self.program.worker(declaration.worker).*;
             self.env = .{ .module = module, .vars = worker.scheme_vars, .bound = bound };
+            switch (declaration.scope) {
+                .procedure => table = if (worker.instances) |inventory| blk: {
+                    if (words.instances.len != 1) invariant("a declaration context of a template with an inventory holds no instance table word");
+                    break :blk .{ .word = words.instances[0], .inventory = inventory, .entries = try self.program.instanceEntryCount(inventory) };
+                } else null,
+                .local => {},
+                .alias, .local_alias => unreachable, // the walk outward admits no alias's scope
+            }
             try self.alias_scopes.enter(self.allocator, .{
                 .params = switch (declaration.scope) {
                     .procedure => worker.dictionary_params,
@@ -9414,6 +9638,8 @@ pub const Builder = struct {
                 .literal_requirements = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0],
                 .declaration = declaration,
                 .saved_env = self.env,
+                .instances = table,
+                .lexical = true,
             });
         }
     }
@@ -9426,6 +9652,8 @@ pub const Builder = struct {
         const own = self.currentWorker().*;
         const target = self.program.worker(id).*;
         self.env = (try self.program.scopeEnv(id)).*;
+        // Every worker of the chain is in the table this worker takes.
+        const table = try self.workerInstanceTable();
         // A scope's inputs follow those of the scopes inside it, so the
         // outermost scope's are the last.
         var dict_end: usize = 0;
@@ -9448,6 +9676,8 @@ pub const Builder = struct {
                 .literals = literals,
                 .literal_requirements = target.literal_scopes[index],
                 .saved_env = self.env,
+                .instances = table,
+                .lexical = true,
             });
         }
     }
@@ -9457,7 +9687,7 @@ pub const Builder = struct {
         return switch (self.bodies().exprDataKind(expr)) {
             .lambda => expr,
             .closure => self.bodies().exprDataOf(expr, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
     }
 
@@ -9679,7 +9909,7 @@ pub const Builder = struct {
         try self.fillLiteralArgs(null, use.edge, literals);
         const worker = try self.declaredLambdaWorker(outer_worker, lambda_expr, self.bodies().exprType(local.expr), try self.program.siteCaptures(self.module, local.expr));
         const context = self.localParamContext(scheme, instance);
-        const forwarded = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = outer }, worker, outer_bound, instance.ownTypes(), .{ .descs = try self.descWords(instance.ownTypes()), .literals = literals }, .{ .local_use = .{ .evidence = use.evidence, .context = context, .view = null, .site = self.readingScope() } });
+        const forwarded = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = outer }, worker, outer_bound, instance.ownTypes(), .{ .descs = try self.descWords(instance.ownTypes()), .literals = literals, .instances = &.{} }, .{ .local_use = .{ .evidence = use.evidence, .context = context, .view = null, .site = self.readingScope() } });
         forwarded.outer = declaration;
         forwarded.reading = use.param;
         try declaration.forwards.append(arena, .{ .param = param, .declaration = forwarded });
@@ -10016,7 +10246,7 @@ pub const Builder = struct {
         const literals = words[own_types.len + scheme.dictionaries.len ..];
         try self.fillLiteralArgs(null, .{ .use = call.func }, literals);
         if (scheme.dictionaries.len != 0) {
-            const dicts = try self.localSchemeDictionaries(place, scope_id, scheme, context, own_types, .{ .descs = words[0..own_types.len], .literals = literals }, evidence, self.readingScope(), null);
+            const dicts = try self.localSchemeDictionaries(place, scope_id, scheme, context, own_types, .{ .descs = words[0..own_types.len], .literals = literals, .instances = &.{} }, evidence, self.readingScope(), null);
             @memcpy(words[own_types.len..][0..scheme.dictionaries.len], dicts);
         }
         // The call passes the procedure's table: its inputs are the
@@ -11588,7 +11818,7 @@ pub const Builder = struct {
             // has a Code inventory, the entry's table holds the
             // edge's Code instance table last.
             const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-            const entry = try self.program.callableEvalEntryWorker(self.module, binding);
+            const entry = try self.program.callableEvalEntryWorker(binding);
             const wrapper = self.program.callableEvalWrapperId(binding);
             const instances: ?Word = switch (try self.evidenceInstanceWord(node_id, wrapper)) {
                 .none => null,
@@ -11837,11 +12067,12 @@ pub const Builder = struct {
                         .word => |word| word,
                         .refused => {
                             const crash = try self.dictionaryRecipe(try self.program.crashDictionaryWorker(self.module, .refused_description), &.{});
-                            if (heads[index].get()) |head| {
-                                try self.recipes.set(head, crash);
-                                break :blk .{ .recipe = head };
+                            if (targets[index]) |reserved| {
+                                try self.recipes.set(reserved.recipe, crash);
+                            } else {
+                                targets[index] = .{ .recipe = try self.recipes.intern(crash) };
                             }
-                            break :blk .{ .recipe = try self.recipes.intern(crash) };
+                            break :blk targets[index].?;
                         },
                     };
                     const bound = target.instance.bound;
@@ -11996,7 +12227,7 @@ pub const Builder = struct {
     /// The instance table use `use` of this body passes, or null.
     fn useInstanceWord(self: *Builder, use: ?ExprId) Allocator.Error!?Word {
         const at = use orelse return null;
-        return try self.instanceWordForUse(at, try self.ownInstanceTable());
+        return try self.instanceWordForUse(at, try self.tableInForce());
     }
 
     /// The first step of the alias chain of the alias the target of dispatch
@@ -12152,7 +12383,7 @@ pub const Builder = struct {
         var dicts = chain.dicts;
         var literals = chain.literals;
         var literal_source = chain.literal_source;
-        const own_instances = try self.ownInstanceTable();
+        const own_instances = try self.tableInForce();
         var carried = chain.instances;
         var carried_closing = chain.closing;
 
@@ -12832,7 +13063,7 @@ pub const Builder = struct {
                 try nested_comparisons.append(self.allocator, root);
                 while (nested_comparisons.pop()) |id| {
                     for (table.generated_codec_derivations.items()[@backingInt(id)].callsSlice(table)) |call| switch (call.resolution) {
-                        .callable => |node| try pending.append(self.allocator, .{ .dispatcher_ty = call.dispatcher_ty, .resolution = .{ .direct = node } }),
+                        .callable => |node| try pending.append(self.allocator, .{ .dispatcher_ty = call.dispatcher_ty, .description_only_target = false, .resolution = .{ .direct = node } }),
                         .structural => |inner| if (!(try comparisons.getOrPut(self.allocator, inner)).found_existing) try nested_comparisons.append(self.allocator, inner),
                         .pending, .forwarded, .checked_error => {},
                     };
@@ -13216,7 +13447,7 @@ pub const Builder = struct {
             .literal_pattern_conversion => |pattern| try self.push(.{ .literal_pattern_conversion = pattern }),
             // `fmt.default()` of a `Code.Binds` site, built from the site's
             // default plan.
-            .bound_capture_default => |site| try self.lowerDispatchAt(self.view.view.static_dispatch_plans.boundCaptureDefaultPlan(site) orelse invariant("a bound capture site has no default plan"), ty),
+            .bound_capture_default => |site| try self.lowerDispatchAt(self.view.view.static_dispatch_plans.boundCaptureDefaultPlan(site) orelse invariant("a bound capture site has no default plan"), ty, false),
         }
     }
 
@@ -13301,6 +13532,7 @@ pub const Builder = struct {
                         break :blk switch (node.nested) {
                             .resolved => try self.callInstanceAtWith(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = node_id }, instances),
                             .from_callable => try self.callableDerivedInstance(callee, subst, call_fn, instances),
+                            .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                             .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                         };
                     },
@@ -13456,7 +13688,7 @@ pub const Builder = struct {
             .dec_mul_saturated => {},
             .box_box => if (store.get(result_ty) == .box and store.get(store.get(result_ty).box) == .function) return try self.pushValue(args[0]),
             .box_unbox, .box_unbox_borrowed => if (store.get(result_ty) == .function) return try self.pushValue(args[0]),
-            .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash, .code_refuse_if_reported => {},
         }
         if (!open) {
             const target = try self.localOf(result_ty, .frame);
@@ -13479,7 +13711,7 @@ pub const Builder = struct {
                 try self.emitDyn(target, .{ .copy = .{ .src = view, .desc = try self.descOf(result_ty) } });
                 return try self.pushValue(target);
             },
-            .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash, .code_refuse_if_reported => {},
         }
         // Every Builtin low-level whose operands or result can mention a type
         // variable is a list or box operation; every other one is declared
@@ -15464,7 +15696,7 @@ pub const Builder = struct {
     fn chainCall(self: *Builder, expr: ExprId) Allocator.Error!?ChainCall {
         switch (self.bodies().expr(expr).data) {
             .dispatch_call, .type_dispatch_call => {},
-            .numeral, .str, .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .method_eq, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+            .numeral, .str, .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .method_eq, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .code_site, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         }
         const plan_id = self.bodies().dispatchPlan(@backingInt(expr)) orelse invariant("a dispatch had no checked plan");
         const call_plan = self.dispatchPlan(plan_id);
@@ -15480,7 +15712,7 @@ pub const Builder = struct {
         for (operands, exprs) |operand, *slot| {
             slot.* = switch (operand) {
                 .checked_expr => |operand_expr| operand_expr,
-                .generated_interpolation_segments, .generated_numeral, .generated_quote, .literal_pattern_value, .literal_pattern_conversion => return null,
+                .generated_interpolation_segments, .generated_numeral, .generated_quote, .literal_pattern_value, .literal_pattern_conversion, .bound_capture_default => return null,
             };
         }
         const expected_operands: usize = switch (producer) {
@@ -16042,6 +16274,7 @@ pub const Builder = struct {
                 const instance = if (node.instantiation == .alias) try self.aliasTargetInstanceWith(node, callee, .{ .node = node_id }, instances) else switch (node.nested) {
                     .resolved => try self.callInstanceAtWith(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = node_id }, instances),
                     .from_callable => try self.callableDerivedInstance(callee, subst, call_fn, instances),
+                    .recursive => invariant("a recursive dispatch's evidence was read from its own node, not the one it repeats"),
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };
                 defer self.allocator.free(instance.hidden);

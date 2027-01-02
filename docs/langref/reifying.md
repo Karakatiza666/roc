@@ -279,7 +279,7 @@ The description is made of plain records and tag unions. All of them are in the 
 | `Node` | One operation: `op`, the values it reads in `args`, its type `ty`, and `speculatable`. |
 | `Val` | What a node reads: `Param(k)`, `Node(index)`, `Out({ node, k })` for a node with several outputs, or `Arg({ owner, k })` for a parameter of a loop body or a join. |
 | `Region`, `End` | A body, a switch arm, or a loop body: its `nodes` and how it ends (`Value`, `Return`, `Break`, `Continue`, `Jump`, `Branch`). |
-| `Ty` | The type of a node: `F64`, `Str`, `ListOf(..)`, `Record(..)`, `TagUnion(..)`, `Named(name, args, backing)`, `Opaque(name, id, args)` and more. `name()` spells a type for an error message. A `Named` is written with its module and its type arguments, for example `Builtin.Try(I64, Str)`. Each field of a `Record` says whether it's there (see [Record Fields](#record-fields)). |
+| `Ty` | The type of a node: `F64`, `Str`, `ListOf(..)`, `Record(..)`, `TagUnion(..)`, `Named(name, args, backing)`, `Abstract(name, id, args)` and more. `name()` spells a type for an error message. A `Named` is written with its module and its type arguments, for example `Builtin.Try(I64, Str)`. Each field of a `Record` says whether it's there (see [Record Fields](#record-fields)). |
 
 A `Named` carries the type arguments of its nominal type, in the order the declaration writes its type variables, and its backing at those arguments. It carries an argument that the backing doesn't hold, too. With `Id(row) := { table : Str, key : Str }` in a module `Store`, an `Id(Customer)` is `Named("Store.Id", [customer], Record(..))`, where `customer` is the `Ty` of `Customer`. So a translator reads the row type from `args`, and a captured `Id(Customer)` holds only its table and its key, whatever fields `Customer` has.
 
@@ -440,7 +440,7 @@ A name is for messages. To know exactly which function or type a node names, com
 | Call | Gives | Equals |
 | --- | --- | --- |
 | `Code.prim(Time.is_before)` | a `Code.PrimId` | the `id` of each `Prim` node that calls `Time.is_before` |
-| `Code.type_id(time_proxy)` | a `Code.TypeId` | the id in each `Opaque("Time", id, [])` type |
+| `Code.type_id(time_proxy)` | a `Code.TypeId` | the id in each `Abstract("Time", id, [])` type |
 
 The argument of `Code.prim` is the name of a top-level or imported function or constant, such as `Code.prim(Time.is_before)` or `Code.prim(Str.concat)`. A local value, a parameter or a computed function has no identity, so `Code.prim` of one gives `not a definition`. So does a method that a type outside the builtins derives with `is_eq : _`, such as `Code.prim(Point.is_eq)`: a call of it compares the backing, and no `Prim` names it.
 
@@ -454,7 +454,7 @@ time_proxy = Code.proxy()
 
 is_time : Code.Ty -> Bool
 is_time = |ty| match ty {
-    Opaque(_, id, _) => id == Code.type_id(time_proxy)
+    Abstract(_, id, _) => id == Code.type_id(time_proxy)
     _ => Bool.False
 }
 ```
@@ -517,7 +517,7 @@ TimeSql :: {}.{
 }
 ```
 
-The app passes it where it calls the translator, as in `Sql.select_where(events, [TimeSql.extension], |e| e.at < cutoff)`. The translator looks up the `id` of each `Prim` node in its extensions, and the id of each `Opaque` type in a column. It refuses a `Prim` that no extension covers, by name, with `Code.refuse_or` or an `Err`.
+The app passes it where it calls the translator, as in `Sql.select_where(events, [TimeSql.extension], |e| e.at < cutoff)`. The translator looks up the `id` of each `Prim` node in its extensions, and the id of each `Abstract` type in a column. It refuses a `Prim` that no extension covers, by name, with `Code.refuse_or` or an `Err`.
 
 The extension type belongs to the translator, so the language doesn't define one. What the language gives is the ids, which is why a translator keys its table by `id` and never by `owner` and `method`. A name can repeat: two packages can each have a `Time.is_lt`, and a module can declare its own `Bool` with its own `not`. Ids can't repeat, so a translator that compares ids never takes one for the other. The SQL example keeps its own builtins in an extension too, keyed by `Code.prim(Bool.not)` and the rest, so one lookup by `id` serves both.
 

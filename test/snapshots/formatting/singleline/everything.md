@@ -279,17 +279,6 @@ NON EXHAUSTIVE MATCH - everything.md:29:2:29:7
 			(reflow " ")
 			(annotated code "where [a.Sortable]")))
 	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 20 1) (end 20 28))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "everything.md") (start 20 1) (end 20 28) (annotation error) (line-text "g : e -> e where [e.A, e.B]"))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
 		(severity runtime_error)
 		(title "Non Exhaustive Match")
 		(region (start 29 2) (end 29 7))
@@ -532,7 +521,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "g"))
-		(e-anno-only)
+		(e-anno-only (kind "intrinsic"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "e"))
@@ -637,11 +626,11 @@ NO CHANGE
 								(value
 									(e-lookup-local
 										(p-assign (ident "a")))))))))))
-	(s-import (mod "I1")
+	(s-import (mod "I1") (alias "I1")
 		(exposes
 			(exposed (name "I11") (wildcard false))
 			(exposed (name "I12") (wildcard false))))
-	(s-import (mod "I2")
+	(s-import (mod "I2") (alias "I2")
 		(exposes
 			(exposed (name "I21") (alias "Ias1") (wildcard false))
 			(exposed (name "I22") (alias "Ias2") (wildcard false))))

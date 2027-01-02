@@ -1028,6 +1028,11 @@ Every loop in the source lowers to one of the three:
 | an iterator loop whose iterator is `List.iter(xs)` | `ForList(xs)`, as for `for x in xs` |
 | `break`, or a loop ending normally | `Break` with the current state, narrowed by the exit rules below |
 | `return v` inside a loop | `Return(v)` |
+| `continue` | `Continue` with the next slots as they stand; in a loop over an iterator, the iterator slot is the `rest` of the step |
+
+A `break` or `continue` in the condition of a `while` is refused:
+canonicalization gives it to the loop around the `while`, and lowering gives it
+to the `while`.
 
 Inside a `ForRange` body, the index is known to be in range, and inside a
 `ForList` body, below `List.len(list)`. These are dominating facts for N13,
@@ -1227,7 +1232,7 @@ already known from the graph:
 | `Switch` on a `Bool` whose arms are `Lit(True)` and `Lit(False)` | `Prim("Bool.not")` of the scrutinee | none |
 | `Bool.not(Bool.not(x))` | `x` | none |
 | `Switch` on `Bool.not(c)` | `Switch` on `c` with the two arms swapped | none |
-| a switch output that every arm gives as the same value | that value, and the output is removed | the value is available outside the arms, which the merge of 3.5 makes true whenever every arm computes it from values outside the switch |
+| a switch output that every arm gives as the same value (N13g) | that value, and the output is removed | the value is available outside the arms, which the merge of 3.5 makes true whenever every arm computes it from values outside the switch. It holds for each output of each value switch, the switches that T3 and T5 make among them. A switch with one output is a table row; the rebuild takes one output of a switch with several (normal form version 54). A switch keeps at least one output, so where all are invariant the first stays for the table row |
 | `Switch` on a `Bool` whose arms are `False: Lit(False)` and `True: b` | `And(scrutinee, b)` | none |
 | `Switch` on a `Bool` whose arms are `True: Lit(True)` and `False: b` | `Or(scrutinee, b)` | none |
 | `Switch` on a `Bool` whose arms are `True: Lit(False)` and `False: b` | `And(Bool.not(scrutinee), b)` | none |
@@ -2414,7 +2419,7 @@ the rest of this document writes `Prim("Num.F32.sin")` for
 `Prim({ owner: "Num.F32", method: "sin", id })`. The names are for messages:
 `id` is the definition's `Code.PrimId` (`src/reify/identity.zig`), the value
 `Code.prim(f)` gives, so two packages' `Time.is_before` are two ids. In the
-same way an opaque type is `Opaque(name, type_id, args)`, whose `TypeId` is
+same way an opaque type is `Abstract(name, type_id, args)`, whose `TypeId` is
 the value `Code.type_id` gives, and a builtin opaque type is named as the
 owner of its primitives (`Dict`, not `Builtin.Dict`). Neither id is part of
 the rules: an id is a function of the definition the node already names.

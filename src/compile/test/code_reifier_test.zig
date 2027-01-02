@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const can = @import("can");
 const check = @import("check");
 const reify = @import("reify");
@@ -55,8 +55,9 @@ const StagedError = std.mem.Allocator.Error ||
         WriteFailed,
     };
 
-// The errors of the test helpers: everything a staged compile can fail with, and a failed check.
-const TestError = StagedError || reify.eval.Error || error{ TestUnexpectedResult, TestExpectedEqual };
+/// The errors of the test helpers: everything a staged compile can fail with,
+/// and a failed check.
+pub const TestError = StagedError || reify.eval.Error || error{ TestUnexpectedResult, TestExpectedEqual };
 
 var shared_test_builtins: ?eval.BuiltinModules = null;
 var shared_test_builtins_mutex: std.Io.Mutex = .init;
@@ -86,7 +87,7 @@ const TestValues = CodeEmit.TreeSink;
 
 /// Heap-allocated because the coordinator and the reifier both keep pointers
 /// into fields that sit beside them here.
-const Staged = struct {
+pub const Staged = struct {
     gpa: Allocator,
     tmp: std.testing.TmpDir,
     arena_impl: collections.SingleThreadArena,
@@ -111,7 +112,7 @@ const Staged = struct {
     /// `main_statement` is what `main!` does with `wobble`. A fixture whose
     /// parameter the app cannot build, a `Hasher` among them, leaves `wobble`
     /// uncalled: the module still checks it, which is all the walk needs.
-    fn createRunning(
+    pub fn createRunning(
         gpa: Allocator,
         wobble_source: []const u8,
         main_statement: []const u8,
@@ -389,7 +390,7 @@ const Staged = struct {
             1,
             roc_target.RocTarget.detectNative(),
             try sharedBuiltinModules(),
-            build_options.compiler_compatibility_id,
+            compiler_identity.compiler_compatibility_id,
             null,
             CoreCtx.default(gpa, arena, std.testing.io),
             .lss,
@@ -464,7 +465,7 @@ const Staged = struct {
         return self;
     }
 
-    fn destroy(self: *Staged) void {
+    pub fn destroy(self: *Staged) void {
         self.dump.deinit(self.gpa);
         self.walk.deinit();
         self.values.deinit();
@@ -559,7 +560,7 @@ const Staged = struct {
     }
 
     /// The site's dump, or a test failure naming what the walk refused.
-    fn expectDump(self: *Staged, expected: []const u8) (RejectedError || error{TestExpectedEqual})!void {
+    pub fn expectDump(self: *Staged, expected: []const u8) (RejectedError || error{TestExpectedEqual})!void {
         switch (self.outcome) {
             .reified => try std.testing.expectEqualStrings(expected, self.dump.items),
             .rejected => |rejection| {
@@ -574,7 +575,7 @@ const Staged = struct {
     }
 
     /// The walk refused the body, naming `detail`.
-    fn expectRejected(self: *Staged, detail: []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    pub fn expectRejected(self: *Staged, detail: []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
         switch (self.outcome) {
             .reified => {
                 std.debug.print("reified, where a refusal was expected:\n{s}\n", .{self.dump.items});
@@ -711,6 +712,7 @@ fn checkedCallWithRegion(
             .ellipsis,
             .anno_only,
             .break_,
+            .continue_,
             .return_,
             .for_,
             .hosted_lambda,
@@ -1087,7 +1089,7 @@ test "a derived to_hash threads the hasher through every component" {
     );
 }
 
-test "a nominal of the builtin module the checker marks as no builtin is a builtin Opaque" {
+test "a nominal of the builtin module the checker marks as no builtin is a builtin Abstract" {
     // `Hasher` and `CodePrimId`, the private type behind the alias
     // `Code.PrimId`, are declared in the builtin module, but the checker
     // marks neither as a builtin. Each is named as its functions'
@@ -2251,7 +2253,10 @@ fn expectLiftDump(source: []const u8, expected: []const u8) TestError!void {
     try staged.expectDump(expected);
 }
 
-test "L3 F9: a fold's structural result read at Try is a Wrap of the fold" {
+test "L3 F9: a fold's state read at Try is a Try, and each state the fold builds is a Wrap" {
+    // The checker types the fold's state as `Try`, since the initial
+    // `Err(Empty)` is an uncommitted tag row that lifts into the result's
+    // `Try`.
     try expectLiftDump(
         \\wobble : List(I64) -> Try(I64, [Empty])
         \\wobble = |input|
@@ -2264,27 +2269,29 @@ test "L3 F9: a fold's structural result read at Try is a Wrap of the fold" {
         \\row r0 (List(I64)) -> Builtin.Try
         \\  n0 = tag Empty() : [Empty]
         \\  n1 = tag Err(n0) : [Err([Empty]), Ok(I64)]
-        \\  n2 = closure r1() : ([Err([Empty]), Ok(I64)], I64 -> [Err([Empty]), Ok(I64)])
-        \\  n3 = List.fold(p0, n1, n2) : [Err([Empty]), Ok(I64)] !spec
-        \\  n4 = wrap(n3) : Builtin.Try
+        \\  n2 = wrap(n1) : Builtin.Try
+        \\  n3 = closure r1() : (Builtin.Try, I64 -> Builtin.Try)
+        \\  n4 = List.fold(p0, n2, n3) : Builtin.Try !spec
         \\  value n4
-        \\row r1 ([Err([Empty]), Ok(I64)], I64) -> [Err([Empty]), Ok(I64)]
-        \\  n6 = switch p0 : [Err([Empty]), Ok(I64)] !spec
+        \\row r1 (Builtin.Try, I64) -> Builtin.Try
+        \\  n0 = unwrap(p0) : [Err([Empty]), Ok(I64)]
+        \\  n7 = switch n0 : [Err([Empty]), Ok(I64)] !spec
         \\    arm 0
-        \\      n0 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
-        \\      value n0
+        \\      n1 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
+        \\      value n1
         \\    arm 1
-        \\      n1 = payload Ok.0(p0) : I64 !spec
-        \\      n2 = Num.I64.is_lt(n1, p1) : Bool
-        \\      n5 = switch n2 : [Err([Empty]), Ok(I64)]
+        \\      n2 = payload Ok.0(n0) : I64 !spec
+        \\      n3 = Num.I64.is_lt(n2, p1) : Bool
+        \\      n6 = switch n3 : [Err([Empty]), Ok(I64)]
         \\        arm 0
-        \\          n3 = tag Ok(n1) : [Err([Empty]), Ok(I64)]
-        \\          value n3
-        \\        arm 1
-        \\          n4 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
+        \\          n4 = tag Ok(n2) : [Err([Empty]), Ok(I64)]
         \\          value n4
-        \\      value n5
-        \\  value n6
+        \\        arm 1
+        \\          n5 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
+        \\          value n5
+        \\      value n6
+        \\  n8 = wrap(n7) : Builtin.Try
+        \\  value n8
         \\
     );
 }
@@ -2311,7 +2318,7 @@ test "L3 F9: a fold's result bound to a local and returned at Try is the same Wr
     );
 }
 
-test "F9: a generic max_by, whose fold state is a structural union, describes" {
+test "F9: a generic max_by, whose fold state is a Try, describes" {
     try expectLiftDump(
         \\max_by : List(a), (a -> k) -> Try(a, [Empty]) where [k.is_lt : k, k -> Bool]
         \\max_by = |xs, key|
@@ -2327,100 +2334,57 @@ test "F9: a generic max_by, whose fold state is a structural union, describes" {
         \\row r0 (List(I64)) -> Builtin.Try
         \\  n0 = tag Empty() : [Empty]
         \\  n1 = tag Err(n0) : [Err([Empty]), Ok(I64)]
-        \\  n2 = closure r1() : ([Err([Empty]), Ok(I64)], I64 -> [Err([Empty]), Ok(I64)])
-        \\  n3 = List.fold(p0, n1, n2) : [Err([Empty]), Ok(I64)] !spec
-        \\  n4 = wrap(n3) : Builtin.Try
+        \\  n2 = wrap(n1) : Builtin.Try
+        \\  n3 = closure r1() : (Builtin.Try, I64 -> Builtin.Try)
+        \\  n4 = List.fold(p0, n2, n3) : Builtin.Try !spec
         \\  value n4
-        \\row r1 ([Err([Empty]), Ok(I64)], I64) -> [Err([Empty]), Ok(I64)]
-        \\  n8 = switch p0 : [Err([Empty]), Ok(I64)] !spec
+        \\row r1 (Builtin.Try, I64) -> Builtin.Try
+        \\  n0 = unwrap(p0) : [Err([Empty]), Ok(I64)]
+        \\  n9 = switch n0 : [Err([Empty]), Ok(I64)] !spec
         \\    arm 0
-        \\      n0 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
-        \\      value n0
+        \\      n1 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
+        \\      value n1
         \\    arm 1
-        \\      n1 = payload Ok.0(p0) : I64 !spec
-        \\      n2 = call r2(n1) : I64
-        \\      n3 = call r2(p1) : I64
-        \\      n4 = Num.I64.is_lt(n2, n3) : Bool
-        \\      n7 = switch n4 : [Err([Empty]), Ok(I64)]
+        \\      n2 = payload Ok.0(n0) : I64 !spec
+        \\      n3 = call r2(n2) : I64
+        \\      n4 = call r2(p1) : I64
+        \\      n5 = Num.I64.is_lt(n3, n4) : Bool
+        \\      n8 = switch n5 : [Err([Empty]), Ok(I64)]
         \\        arm 0
-        \\          n5 = tag Ok(n1) : [Err([Empty]), Ok(I64)]
-        \\          value n5
-        \\        arm 1
-        \\          n6 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
+        \\          n6 = tag Ok(n2) : [Err([Empty]), Ok(I64)]
         \\          value n6
-        \\      value n7
-        \\  value n8
+        \\        arm 1
+        \\          n7 = tag Ok(p1) : [Err([Empty]), Ok(I64)]
+        \\          value n7
+        \\      value n8
+        \\  n10 = wrap(n9) : Builtin.Try
+        \\  value n10
         \\row r2 (I64) -> I64
         \\  value p0
         \\
     );
 }
 
-test "L3 F9: a parameter of the backing union read at Try is a Wrap of the parameter" {
+test "L3 F9: a local of the backing union read at Try is a Wrap of the local" {
+    // A plain tag union an annotation writes never lifts into a nominal
+    // (design.md, Record Tails), so the value is a local whose union is
+    // uncommitted.
     try expectLiftDump(
-        \\wobble : [Ok(I64), Err([Empty])] -> Try(I64, [Empty])
-        \\wobble = |input| input
-    ,
-        \\row r0 ([Err([Empty]), Ok(I64)]) -> Builtin.Try
-        \\  n0 = wrap(p0) : Builtin.Try
-        \\  value n0
-        \\
-    );
-}
-
-test "L3 F9: a parameter of a narrower union read at Try is a Wrap whose argument widens to the backing" {
-    try expectLiftDump(
-        \\wobble : [Ok(I64)] -> Try(I64, Str)
-        \\wobble = |input| input
-    ,
-        \\row r0 ([Ok(I64)]) -> Builtin.Try
-        \\  n0 = wrap(p0) : Builtin.Try
-        \\  value n0
-        \\
-    );
-}
-
-test "L3 F9: a parameter read at a user nominal is a Wrap of that nominal" {
-    try expectLiftDump(
-        \\Box2 := [Full(I64), Hollow]
-        \\
-        \\wobble : [Full(I64), Hollow] -> Box2
-        \\wobble = |input| input
-    ,
-        \\row r0 ([Full(I64), Hollow]) -> Box2
-        \\  n0 = wrap(p0) : Box2
-        \\  value n0
-        \\
-    );
-}
-
-test "L3 F9: a parameter of [False, True] read at Bool is the match that spells each tag as its literal" {
-    try expectSameNormalForm(
-        \\wobble : [False, True] -> Bool
-        \\wobble = |input| input
-    ,
-        \\wobble : [False, True] -> Bool
-        \\wobble = |input| match input {
-        \\    False => False
-        \\    True => True
+        \\wobble : Bool -> Try(I64, [Empty])
+        \\wobble = |input| {
+        \\    t = if input Ok(1) else Err(Empty)
+        \\    t
         \\}
-    );
-}
-
-test "L3 F9: a parameter in one branch of an if read at Try is wrapped in that branch" {
-    try expectLiftDump(
-        \\wobble : { b : Bool, x : [Ok(I64), Err([Empty])] } -> Try(I64, [Empty])
-        \\wobble = |input| if input.b input.x else Ok(1)
     ,
-        \\row r0 ({ b : Bool, x : [Err([Empty]), Ok(I64)] }) -> Builtin.Try
-        \\  n0 = field 0(p0) : Bool
-        \\  n4 = switch n0 : [Err([Empty]), Ok(I64)]
+        \\row r0 (Bool) -> Builtin.Try
+        \\  n4 = switch p0 : [Err([Empty]), Ok(I64)]
         \\    arm 0
-        \\      n1 = 1 : I64
-        \\      n2 = tag Ok(n1) : [Err([Empty]), Ok(I64)]
-        \\      value n2
+        \\      n0 = tag Empty() : [Empty]
+        \\      n1 = tag Err(n0) : [Err([Empty]), Ok(I64)]
+        \\      value n1
         \\    arm 1
-        \\      n3 = field 1(p0) : [Err([Empty]), Ok(I64)]
+        \\      n2 = 1 : I64
+        \\      n3 = tag Ok(n2) : [Err([Empty]), Ok(I64)]
         \\      value n3
         \\  n5 = wrap(n4) : Builtin.Try
         \\  value n5
@@ -2428,47 +2392,140 @@ test "L3 F9: a parameter in one branch of an if read at Try is wrapped in that b
     );
 }
 
-test "L3 F9: a call of a helper that lifts a closed union to Try is the lifted value" {
-    // The helper reads its parameter at `Try`, so its result is a real
-    // `Try`, the `Wrap` of the parameter. V1 inlines the one call.
-    try expectSameNormalForm(
-        \\fwd : [Ok(I64)] -> Try(I64, Str)
-        \\fwd = |x| x
-        \\
-        \\wobble : [Ok(I64)] -> Try(I64, Str)
-        \\wobble = |input| fwd(input)
+test "L3 F9: a local of a narrower union read at Try is a Wrap whose argument is built at the backing" {
+    try expectLiftDump(
+        \\wobble : I64 -> Try(I64, Str)
+        \\wobble = |input| {
+        \\    t = Ok(input)
+        \\    t
+        \\}
     ,
-        \\wobble : [Ok(I64)] -> Try(I64, Str)
-        \\wobble = |input| input
+        \\row r0 (I64) -> Builtin.Try
+        \\  n0 = tag Ok(p0) : [Err(Str), Ok(I64)]
+        \\  n1 = wrap(n0) : Builtin.Try
+        \\  value n1
+        \\
     );
 }
 
-test "F9: a call of a row that lifts a closed union to Try describes" {
-    // `fwd` reads its parameter at `Try`, so its row is keyed at `Try`,
-    // and its body is the root lift of its parameter. Two calls keep the
-    // row (V1 inlines a row only where it has one call).
+test "L3 F9: a local read at a user nominal is a Wrap of that nominal" {
     try expectLiftDump(
-        \\fwd : [Ok(I64)] -> Try(I64, Str)
-        \\fwd = |x| x
+        \\Box2 := [Full(I64), Hollow]
         \\
-        \\wobble : { c : Bool, a : [Ok(I64)], b : [Ok(I64)] } -> Try(I64, Str)
-        \\wobble = |input| if input.c fwd(input.a) else fwd(input.b)
+        \\wobble : I64 -> Box2
+        \\wobble = |input| {
+        \\    var $b = Hollow
+        \\    if input > 0 {
+        \\        $b = Full(input)
+        \\    }
+        \\    $b
+        \\}
     ,
-        \\row r0 ({ a : [Ok(I64)], b : [Ok(I64)], c : Bool }) -> Builtin.Try
-        \\  n0 = field 2(p0) : Bool
-        \\  n5 = switch n0 : Builtin.Try
+        \\row r0 (I64) -> Box2
+        \\  n0 = 0 : I64
+        \\  n1 = Num.I64.is_lt(n0, p0) : Bool
+        \\  n4 = switch n1 : [Full(I64), Hollow]
         \\    arm 0
-        \\      n1 = field 1(p0) : [Ok(I64)]
-        \\      n2 = call r1(n1) : Builtin.Try
+        \\      n2 = tag Hollow() : [Full(I64), Hollow]
         \\      value n2
         \\    arm 1
-        \\      n3 = field 0(p0) : [Ok(I64)]
+        \\      n3 = tag Full(p0) : [Full(I64), Hollow]
+        \\      value n3
+        \\  n5 = wrap(n4) : Box2
+        \\  value n5
+        \\
+    );
+}
+
+test "L3 F9: a local of [False, True] read at Bool is the same as the literals" {
+    try expectSameNormalForm(
+        \\wobble : I64 -> Bool
+        \\wobble = |input| {
+        \\    t = if input > 0 True else False
+        \\    t
+        \\}
+    ,
+        \\wobble : I64 -> Bool
+        \\wobble = |input| if input > 0 True else False
+    );
+}
+
+test "L3 F9: a local in one branch of an if read at Try is wrapped with the if" {
+    try expectLiftDump(
+        \\wobble : { b : Bool, n : I64 } -> Try(I64, [Empty])
+        \\wobble = |input| {
+        \\    x = if input.n > 0 Ok(input.n) else Err(Empty)
+        \\    if input.b x else Ok(1)
+        \\}
+    ,
+        \\row r0 ({ b : Bool, n : I64 }) -> Builtin.Try
+        \\  n0 = field 0(p0) : Bool
+        \\  n10 = switch n0 : [Err([Empty]), Ok(I64)]
+        \\    arm 0
+        \\      n1 = 1 : I64
+        \\      n2 = tag Ok(n1) : [Err([Empty]), Ok(I64)]
+        \\      value n2
+        \\    arm 1
+        \\      n3 = 0 : I64
+        \\      n4 = field 1(p0) : I64
+        \\      n5 = Num.I64.is_lt(n3, n4) : Bool
+        \\      n9 = switch n5 : [Err([Empty]), Ok(I64)]
+        \\        arm 0
+        \\          n6 = tag Empty() : [Empty]
+        \\          n7 = tag Err(n6) : [Err([Empty]), Ok(I64)]
+        \\          value n7
+        \\        arm 1
+        \\          n8 = tag Ok(n4) : [Err([Empty]), Ok(I64)]
+        \\          value n8
+        \\      value n9
+        \\  n11 = wrap(n10) : Builtin.Try
+        \\  value n11
+        \\
+    );
+}
+
+test "L3 F9: a call of a helper that forwards an uncommitted union at Try is the value" {
+    // The helper forwards its argument, so its result is the `Try` the
+    // caller reads. V1 inlines the one call.
+    try expectSameNormalForm(
+        \\fwd = |x| x
+        \\
+        \\wobble : I64 -> Try(I64, Str)
+        \\wobble = |input| fwd(Ok(input))
+    ,
+        \\wobble : I64 -> Try(I64, Str)
+        \\wobble = |input| Ok(input)
+    );
+}
+
+test "F9: a call of a row that forwards an uncommitted union at Try describes" {
+    // `fwd` is called at `Try`, so its row is keyed at `Try`, and each
+    // argument is built at the backing and wrapped. Two calls keep the
+    // row (V1 inlines a row only where it has one call).
+    try expectLiftDump(
+        \\fwd = |x| x
+        \\
+        \\wobble : { c : Bool, a : I64, b : I64 } -> Try(I64, Str)
+        \\wobble = |input| if input.c fwd(Ok(input.a)) else fwd(Ok(input.b))
+    ,
+        \\row r0 ({ a : I64, b : I64, c : Bool }) -> Builtin.Try
+        \\  n0 = field 2(p0) : Bool
+        \\  n9 = switch n0 : Builtin.Try
+        \\    arm 0
+        \\      n1 = field 1(p0) : I64
+        \\      n2 = tag Ok(n1) : [Err(Str), Ok(I64)]
+        \\      n3 = wrap(n2) : Builtin.Try
         \\      n4 = call r1(n3) : Builtin.Try
         \\      value n4
-        \\  value n5
-        \\row r1 ([Ok(I64)]) -> Builtin.Try
-        \\  n0 = wrap(p0) : Builtin.Try
-        \\  value n0
+        \\    arm 1
+        \\      n5 = field 0(p0) : I64
+        \\      n6 = tag Ok(n5) : [Err(Str), Ok(I64)]
+        \\      n7 = wrap(n6) : Builtin.Try
+        \\      n8 = call r1(n7) : Builtin.Try
+        \\      value n8
+        \\  value n9
+        \\row r1 (Builtin.Try) -> Builtin.Try
+        \\  value p0
         \\
     );
 }
@@ -2513,20 +2570,22 @@ test "F9: a call of a recursive row whose closed result builds a Try describes" 
     );
 }
 
-test "F9: a narrower union read at a recursive nominal lifts its payload to the nominal and wraps each level" {
+test "F9: a local of a narrower union read at a recursive nominal wraps each level" {
     try expectLiftDump(
         \\Chain := [Nil, Cons(I64, Chain)]
         \\
-        \\wobble : [Cons(I64, [Nil])] -> Chain
-        \\wobble = |input| input
+        \\wobble : I64 -> Chain
+        \\wobble = |input| {
+        \\    t = Cons(input, Nil)
+        \\    t
+        \\}
     ,
-        \\row r0 ([Cons(I64, [Nil])]) -> Chain
-        \\  n0 = payload Cons.0(p0) : I64 !spec
-        \\  n1 = payload Cons.1(p0) : [Nil] !spec
-        \\  n2 = wrap(n1) : Chain
-        \\  n3 = tag Cons(n0, n2) : [Cons(I64, Chain), Nil]
-        \\  n4 = wrap(n3) : Chain
-        \\  value n4
+        \\row r0 (I64) -> Chain
+        \\  n0 = tag Nil() : [Cons(I64, Chain), Nil]
+        \\  n1 = wrap(n0) : Chain
+        \\  n2 = tag Cons(p0, n1) : [Cons(I64, Chain), Nil]
+        \\  n3 = wrap(n2) : Chain
+        \\  value n3
         \\
     );
 }
@@ -2553,16 +2612,13 @@ test "F9: a call whose result is a recursive nominal built from tags describes" 
     );
 }
 
-test "L3 F9: a call of a function parameter whose closed result is read at Try is built at the backing and wrapped" {
-    // A parameter's result is the closed union it is written with, and no
-    // copy the checker lifts into `Try`, so each `Call` of `one` is built at
-    // the backing of `Try` and wrapped there (`liftReach`). Two calls keep
-    // the row of `one`.
+test "L3 F9: a call of a function parameter whose result is read at Try is built at the backing and wrapped" {
+    // `one` is passed where `apply` reads its result at `Try`, so its row
+    // is keyed at `Try` and builds its tag at the backing and wraps it. Two
+    // calls keep the row of `one`.
     try expectLiftDump(
-        \\one : I64 -> [Ok(I64)]
         \\one = |n| Ok(n)
         \\
-        \\apply : (I64 -> [Ok(I64)]), Bool, I64 -> Try(I64, Str)
         \\apply = |f, c, n| if c f(n) else f(n + 1)
         \\
         \\wobble : { c : Bool, n : I64 } -> Try(I64, Str)
@@ -2571,81 +2627,71 @@ test "L3 F9: a call of a function parameter whose closed result is read at Try i
         \\row r0 ({ c : Bool, n : I64 }) -> Builtin.Try
         \\  n0 = field 0(p0) : Bool
         \\  n1 = field 1(p0) : I64
-        \\  n6 = switch n0 : [Err(Str), Ok(I64)] !spec
+        \\  n6 = switch n0 : Builtin.Try !spec
         \\    arm 0
         \\      n2 = 1 : I64
         \\      n3 = Num.I64.plus(n1, n2) : I64 !spec
-        \\      n4 = call r1(n3) : [Err(Str), Ok(I64)]
+        \\      n4 = call r1(n3) : Builtin.Try
         \\      value n4
         \\    arm 1
-        \\      n5 = call r1(n1) : [Err(Str), Ok(I64)]
+        \\      n5 = call r1(n1) : Builtin.Try
         \\      value n5
-        \\  n7 = wrap(n6) : Builtin.Try
-        \\  value n7
-        \\row r1 (I64) -> [Ok(I64)]
-        \\  n0 = tag Ok(p0) : [Ok(I64)]
-        \\  value n0
+        \\  value n6
+        \\row r1 (I64) -> Builtin.Try
+        \\  n0 = tag Ok(p0) : [Err(Str), Ok(I64)]
+        \\  n1 = wrap(n0) : Builtin.Try
+        \\  value n1
         \\
     );
 }
 
-test "L3 F9: a call of a lifting helper in the inline view is the lifted value" {
+test "L3 F9: a call of a forwarding helper in the inline view is the value" {
     const gpa = std.testing.allocator;
     const helper = try Staged.createInlined(gpa,
-        \\fwd : [Ok(I64)] -> Try(I64, Str)
         \\fwd = |x| x
         \\
-        \\wobble : [Ok(I64)] -> Try(I64, Str)
-        \\wobble = |input| fwd(input)
+        \\wobble : I64 -> Try(I64, Str)
+        \\wobble = |input| fwd(Ok(input))
     );
     defer helper.destroy();
     const written = try Staged.createInlined(gpa,
-        \\wobble : [Ok(I64)] -> Try(I64, Str)
-        \\wobble = |input| input
+        \\wobble : I64 -> Try(I64, Str)
+        \\wobble = |input| Ok(input)
     );
     defer written.destroy();
     try std.testing.expectEqualStrings(written.dump.items, helper.dump.items);
 }
 
-// The hand-written side of a nested lift reads the payload through `lift`,
-// whose body is a root lift: a `match` that rebuilds the payload by hand
-// (`Ok(v) => Ok(v)`) is a different description, a `Switch` per level, and
-// a `match` that hands the payload on as it is (`Some(t) => Some(t)`) makes
-// the checker unify the parameter's payload with `Try`, so its parameter
-// type differs.
+// A plain tag union an annotation writes never lifts into a nominal, so a
+// value below a tag payload or in a nominal's argument is built at the
+// nominal where it is made, and forwarding it through a helper changes
+// nothing.
 
-test "L3 F9: a lift below a tag payload is the match that lifts the payload" {
+test "L3 F9: a forwarded value below a tag payload is the value" {
     try expectSameNormalForm(
-        \\wobble : [Some([Ok(I64), Err([Empty])]), None] -> [Some(Try(I64, [Empty])), None]
-        \\wobble = |input| input
-    ,
-        \\lift : [Ok(I64), Err([Empty])] -> Try(I64, [Empty])
-        \\lift = |t| t
+        \\fwd = |x| x
         \\
-        \\wobble : [Some([Ok(I64), Err([Empty])]), None] -> [Some(Try(I64, [Empty])), None]
-        \\wobble = |input| match input {
-        \\    Some(t) => Some(lift(t))
-        \\    None => None
-        \\}
+        \\wobble : I64 -> [Some(Try(I64, [Empty])), None]
+        \\wobble = |input| if input > 0 fwd(Some(Ok(input))) else None
+    ,
+        \\wobble : I64 -> [Some(Try(I64, [Empty])), None]
+        \\wobble = |input| if input > 0 Some(Ok(input)) else None
     );
 }
 
-test "L3 F9: a match that rebuilds a nominal's argument is the match that lifts the payload" {
-    // A closed union in a nominal's argument is not read at a nominal, so
-    // the first side rebuilds the argument from its payload.
+test "L3 F9: a helper call in a nominal's argument is the value it forwards" {
     try expectSameNormalForm(
-        \\wobble : Try([Ok(I64), Err([Empty])], Str) -> Try(Try(I64, [Empty]), Str)
+        \\wobble : Try(I64, Str) -> Try(Try(I64, [Empty]), Str)
         \\wobble = |input| match input {
-        \\    Ok(t) => Ok(t)
+        \\    Ok(n) => Ok(Ok(n))
         \\    Err(e) => Err(e)
         \\}
     ,
-        \\lift : [Ok(I64), Err([Empty])] -> Try(I64, [Empty])
         \\lift = |t| t
         \\
-        \\wobble : Try([Ok(I64), Err([Empty])], Str) -> Try(Try(I64, [Empty]), Str)
+        \\wobble : Try(I64, Str) -> Try(Try(I64, [Empty]), Str)
         \\wobble = |input| match input {
-        \\    Ok(t) => Ok(lift(t))
+        \\    Ok(n) => Ok(lift(Ok(n)))
         \\    Err(e) => Err(e)
         \\}
     );
@@ -3631,7 +3677,7 @@ test "a string pattern's capture keeps the name the author wrote in it" {
 /// Both sources describe `wobble` to the same dump, and to the same dump in
 /// the `outline` view (M9: every L3 row holds in `outline`, which is a
 /// function of `inline` and so of the normal form).
-fn expectSameNormalForm(left: []const u8, right: []const u8) (StagedError || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+pub fn expectSameNormalForm(left: []const u8, right: []const u8) (StagedError || error{ TestUnexpectedResult, TestExpectedEqual })!void {
     const gpa = std.testing.allocator;
     const a = try Staged.createRunning(gpa, left, "");
     defer a.destroy();
@@ -4400,7 +4446,7 @@ test "M13: a dependency upgrade that changes the operations of a function outsid
 }
 
 /// The two sources describe `wobble` to different dumps.
-fn expectOtherNormalForm(left: []const u8, right: []const u8) (StagedError || error{TestUnexpectedResult})!void {
+pub fn expectOtherNormalForm(left: []const u8, right: []const u8) (StagedError || error{TestUnexpectedResult})!void {
     const gpa = std.testing.allocator;
     const a = try Staged.createRunning(gpa, left, "");
     defer a.destroy();
@@ -4585,6 +4631,150 @@ test "L3 M4: a match on a tag the code just built is the arm" {
         \\wobble : U64 -> U64
         \\wobble = |input| input + 1
     );
+}
+
+// A decided variable inside a description is its one instantiation, as
+// lowering seals it (design.md "Decided Variables").
+
+test "decided variable: a match on a tag that a destructure binds is the arm" {
+    try expectSameNormalForm(
+        \\wobble : U64 -> U64
+        \\wobble = |input| {
+        \\    (built, n) = (Ok(input), 1)
+        \\    match built {
+        \\        Ok(a) => a + n
+        \\        Err(_) => 0
+        \\    }
+        \\}
+    ,
+        \\wobble : U64 -> U64
+        \\wobble = |input| input + 1
+    );
+}
+
+test "decided variable: a nested match on tags the code just built is the arm" {
+    try expectSameNormalForm(
+        \\wobble : U64 -> U64
+        \\wobble = |input| match Ok(Ok(input)) {
+        \\    Ok(Ok(a)) => a + 1
+        \\    Ok(Err(_)) => 2
+        \\    Err(_) => 0
+        \\}
+    ,
+        \\wobble : U64 -> U64
+        \\wobble = |input| input + 1
+    );
+}
+
+test "decided variable: a call that fixes a helper's variable to one reads the helper at the empty union" {
+    try expectSameNormalForm(
+        \\count : List(a), U64 -> U64
+        \\count = |items, n| List.len(items) + n
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| count([], input)
+    ,
+        \\count : List([]), U64 -> U64
+        \\count = |items, n| List.len(items) + n
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| count([], input)
+    );
+}
+
+test "decided variable: a payload that a later statement decides keeps the type it infers" {
+    // `k` is an `I64`, because `lst` takes `e`, and nothing decides the
+    // payload of `Drop`.
+    const staged = try Staged.createRunning(std.testing.allocator,
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| {
+        \\    e = []
+        \\    built = Link(input)
+        \\    r = match built {
+        \\        Link(_) => e
+        \\        Add(k) => [k]
+        \\        Drop(_) => e
+        \\    }
+        \\    lst(e) + lst(r) + List.len(List.repeat(built, input))
+        \\}
+    , "");
+    defer staged.destroy();
+    try staged.expectDump(
+        \\row r0 (U64) -> U64
+        \\  n0 = tag Link(p0) : [Add(I64), Drop([]), Link(U64)]
+        \\  n1 = List.repeat(n0, p0) : List([Add(I64), Drop([]), Link(U64)]) !spec
+        \\  n2 = List.len(n1) : U64
+        \\  value n2
+        \\
+    );
+}
+
+test "decided variable: a variable of the site's own function type is refused, though no scheme quantifies it" {
+    // `_ignored` takes its type only from the place that receives the
+    // description. The `Err` payload in the body alone would be decided.
+    const gpa = std.testing.allocator;
+    const self = try Staged.createCheckedRefused(gpa,
+        \\Stage := {}.{
+        \\    describe : Code(f) -> Str
+        \\    describe = |code| "rows ${Code.graph(code).root_row().params.len().to_str()}"
+        \\}
+        \\
+        \\opened : Str
+        \\opened = Stage.describe(|_ignored, n| match Ok(n) {
+        \\    Ok(a) => a + 1.I64
+        \\    Err(_) => 0
+        \\})
+        \\
+        \\closed : Str
+        \\closed = Stage.describe(|n| match Ok(n) {
+        \\    Ok(a) => a + 1.I64
+        \\    Err(_) => 0
+        \\})
+    , "Echo.line!(\"${opened} ${closed}\")");
+    self.values = TestValues.init(gpa);
+    const artifact = self.coord.appRootCheckedArtifact();
+    self.foreign = .{ .artifact = artifact, .builtins = &(try sharedBuiltinModules()).checked_artifact };
+    self.walk = CodeReifier.Walk.init(gpa, self.values.sink(), self.foreign.lookup());
+    defer self.destroy();
+    // The description step runs in the program's evaluation.
+    try self.coord.finishCheckedProgram(.executable_artifacts);
+
+    var refused: usize = 0;
+    var described: usize = 0;
+    for (self.env.store.codeReificationSites()) |site| {
+        if (site.kind != .inline_lambda) continue;
+        if (artifact.code().site(@fromBackingInt(@as(u32, @intCast(site.node_idx)))) == .refused) refused += 1 else described += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), refused);
+    try std.testing.expectEqual(@as(usize, 1), described);
+}
+
+test "decided variable: a variable that the function around the site quantifies is refused" {
+    const staged = try Staged.createInBlock(std.testing.allocator,
+        \\outer = |xs, n| {
+        \\    f = |input| input + List.len(xs)
+        \\    f(n)
+        \\}
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |n| outer([n], n)
+    , true);
+    defer staged.destroy();
+    try staged.expectRejected("a type variable");
+}
+
+test "decided variable: a variable that a polymorphic constant quantifies is refused" {
+    const staged = try Staged.createRunning(std.testing.allocator,
+        \\none = []
+        \\
+        \\wobble : U64 -> U64
+        \\wobble = |input| input + List.len(none)
+    , "");
+    defer staged.destroy();
+    try staged.expectRejected("a type variable");
 }
 
 test "L3 M4: the arms of a flat match that exit are one normal form in any order" {
@@ -5019,6 +5209,85 @@ test "R7: each closing use of a generic Code.Bound call records the call's input
     }
 }
 
+/// Check that the generic bound call of `source` binds at each of its closing
+/// uses in `uses`: one bound call, and each closing use's table binds it with
+/// one slot, the binder `least`.
+fn expectGenericBoundCallBinds(source: []const u8, uses: []const u8, closing_uses: usize) TestError!void {
+    const gpa = std.testing.allocator;
+    const self = try Staged.createCheckedRefused(gpa, source, uses);
+    self.values = TestValues.init(gpa);
+    const artifact = self.coord.appRootCheckedArtifact();
+    self.foreign = .{ .artifact = artifact, .builtins = &(try sharedBuiltinModules()).checked_artifact };
+    self.walk = CodeReifier.Walk.init(gpa, self.values.sink(), self.foreign.lookup());
+    defer self.destroy();
+    // The description step runs in the program's evaluation.
+    try self.coord.finishCheckedProgram(.executable_artifacts);
+
+    const inventories = artifact.codeInventories();
+    const output = artifact.code();
+    try std.testing.expectEqual(@as(usize, 1), inventories.bound_calls.len);
+    const least = binderNamed(artifact, self.env, "least") orelse return error.StagedLambdaNotFound;
+    var bound_tables: usize = 0;
+    for (output.edge_tables.items()) |use| {
+        const bound = output.tableBoundEntries(use.table);
+        if (bound.len == 0) continue;
+        bound_tables += 1;
+        try std.testing.expectEqual(@as(usize, 1), bound.len);
+        const entry = output.boundEntry(bound[0]);
+        try std.testing.expectEqual(@as(usize, 1), entry.slots.len);
+        try std.testing.expectEqual(@as(?can.CIR.Pattern.Idx, least), entry.slots[0].binder());
+    }
+    try std.testing.expectEqual(closing_uses, bound_tables);
+}
+
+test "R7: a generic Code.Bound call whose dispatch takes its evidence from the scheme around it binds at each closing use" {
+    // `Row.encoder_for` takes its evidence from the `where` requirement of
+    // `fetch`. Each closing use supplies it, so it does not withdraw the call.
+    try expectGenericBoundCallBinds(
+        \\Format := [Default].{
+        \\    rename_field : Format, Str -> Str
+        \\    rename_field = |_, name| name
+        \\    encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)) -> Try(U64, err)
+        \\    encode_record = |state, _, write_fields| write_fields(state, |field_state, _, write_value| write_value(field_state))
+        \\    encode_u64 : U64, U64 -> Try(U64, [Zero])
+        \\    encode_u64 = |value, state| if value == 0 { Err(Zero) } else { Ok(state + value) }
+        \\}
+        \\
+        \\Q(row) := [Q(Str)].{
+        \\    from : Str -> Q(row)
+        \\    from = |name| Q(name)
+        \\
+        \\    filter : Q(row), Code(U16 -> Bool) -> Q(row)
+        \\    filter = |Q(text), code| Q("${text} ${Code.graph(code).slots().len().to_str()}")
+        \\
+        \\    ready : Q(row) -> Code.Bound(Try(List(row), [NotFound]))
+        \\    ready = |Q(_)| Code.Bound.of(Ok([]))
+        \\}
+        \\
+        \\named : (a, U64 -> Try(U64, err)) -> Str
+        \\named = |_| "meds"
+        \\
+        \\fetch : U16 -> Code.Bound(Try(List(row), [NotFound])) where [row.encoder_for : Format -> (row, U64 -> Try(U64, err))]
+        \\fetch = |least| {
+        \\    Row : row
+        \\    Q.from(named(Row.encoder_for(Format.Default))).filter(|m| m > least).ready()
+        \\}
+    , "_a : Code.Bound(Try(List(U64), [NotFound]))\n_a = fetch(1)\n_b : Code.Bound(Try(List({ n : U64 }), [NotFound]))\n_b = fetch(2)", 2);
+}
+
+test "R7: a generic Code.Bound call that names a definition of its own recursive group binds at each closing use" {
+    // `other` is in the recursive group of `fetch`, so the call reads a name
+    // whose group is open. Each closing use fixes the group's types.
+    try expectGenericBoundCallBinds(generic_bound_query ++
+        \\fetch = |least, n| if n == 0 Q.from(other(0)).filter(|m| m > least).ready() else Q.from(other(n)).ready()
+        \\
+        \\other = |n| if n == 0 "meds" else match fetch(1, n - 1).value() {
+        \\    Ok(t) => t
+        \\    Err(_) => "err"
+        \\}
+    , "_a : Code.Bound(Try(Str, [NotFound, Other]))\n_a = fetch(1, 0)\n_b : Code.Bound(Try(Str, [NotFound]))\n_b = fetch(2, 0)", 2);
+}
+
 test "R7: a Code.Bound call in a generic function that reads a run-time value outside its sites binds at no closing use" {
     const gpa = std.testing.allocator;
     const self = try Staged.createCheckedRefused(gpa, generic_bound_query ++
@@ -5375,6 +5644,46 @@ test "P1: a template is normalized once per argument digest, however many calls 
     try std.testing.expect(graphs[0] != graphs[1]);
 }
 
+test "P1: a site the memo serves binds the slots that normalization made at the first site" {
+    // The walk reads `outer` whole as an argument of `key`. Only
+    // normalization inlines `key`, and that makes the slot of `outer.k`.
+    const gpa = std.testing.allocator;
+    const staged = try Staged.createInBlock(gpa,
+        \\key : { k : U64, x : U64 } -> U64
+        \\key = |r| r.k
+        \\
+        \\wobble : { k : U64, x : U64 } -> U64
+        \\wobble = |outer| {
+        \\    add_k = |input| key(outer) + input
+        \\    add_k(outer.x)
+        \\}
+    , true);
+    defer staged.destroy();
+    if (staged.outcome != .reified) return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), staged.walk.normalizations);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots.len);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots[0].steps.len);
+
+    // The same site again: the memo serves its normal form, and its one slot
+    // is the slot that normalization made at the first site.
+    const artifact = staged.coord.appRootCheckedArtifact();
+    const lambda = stagedLambda(artifact, staged.env, "input") orelse return error.StagedLambdaNotFound;
+    staged.walk.beginSite(.graph, true, staged.reifier);
+    staged.walk.valueAt(staged.reifier, lambda);
+    const again = try staged.reifier.reifyLambda(lambda, .{
+        .scheme = null,
+        .in_block = true,
+        .caller = staged.reifier,
+        .fixed = artifact.bodies().expr(lambda).ty,
+        .region = base.Region.zero(),
+    });
+    if (again != .reified) return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), staged.walk.normalizations);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots.len);
+    try std.testing.expectEqual(@as(usize, 1), staged.walk.slots[0].steps.len);
+    try std.testing.expect(staged.walk.slots[0].steps[0] == .field);
+}
+
 /// A function whose block binds a lambda that reads the function's own
 /// parameter, which exists only when the program runs.
 const reads_outer =
@@ -5417,7 +5726,8 @@ test "a var the root reads from around itself is refused as an input slot" {
         \\wobble = |n| {
         \\    var $total = n
         \\    $total = $total + 1
-        \\    add = |input| input + $total
+        \\    total = $total
+        \\    add = |input| input + total
         \\    add(n)
         \\}
     , true);
@@ -5967,9 +6277,8 @@ test "L3 M6: `while Bool.True` with a `break` is the `while` on the test" {
     );
 }
 
-// `continue` is not in the language yet (docs/langref/statements.md), so the
-// turn of a loop ends in a `Continue` the walk writes. The pair is the update
-// made in each branch and the update made once from the branches' value.
+// The turn of a loop ends in a `Continue` the walk writes. The pair is the
+// update made in each branch and the update made once from the branches' value.
 test "L3 M6: an update in each branch of an `if` is one update to the `if`" {
     try expectSameNormalForm(
         \\wobble : List(U64) -> U64
@@ -7244,7 +7553,7 @@ test "a crash the author wrote in a conversion is not a rejected literal" {
 
 /// The two sources describe `wobble` to one dump in the `lawful` view and to
 /// two dumps in the `graph` view.
-fn expectSameLawfulOnly(left: []const u8, right: []const u8) (StagedError || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+pub fn expectSameLawfulOnly(left: []const u8, right: []const u8) (StagedError || error{ TestUnexpectedResult, TestExpectedEqual })!void {
     const gpa = std.testing.allocator;
     const a = try Staged.createRunning(gpa, left, "");
     defer a.destroy();
@@ -9727,4 +10036,81 @@ test "L3 N13v's fold test reads the other operand in each arm's view: a sum of t
         \\wobble : { c : Bool } -> I64
         \\wobble = |input| if input.c { 2 + 20 } else { 1 + 10 }
     );
+}
+
+test "a local function checking promotes out of a described body is named from the procedure around the Code site" {
+    // design.md "Debug names": a function written at a Code position is no
+    // procedure and supplies no name.
+    const gpa = std.testing.allocator;
+    const self = try Staged.createChecked(gpa,
+        \\Stage := {}.{
+        \\    describe : Code(f) -> Str
+        \\    describe = |code| Code.graph(code).rows().len().to_str()
+        \\}
+        \\
+        \\local : Str
+        \\local = Stage.describe(|s| {
+        \\    g = |y| y + 1
+        \\    g(Str.count_utf8_bytes(s))
+        \\})
+        \\
+        \\outer : U64 -> Str
+        \\outer = |_n| Stage.describe(|s| {
+        \\    g = |y| y + 1
+        \\    g(Str.count_utf8_bytes(s))
+        \\})
+        \\
+        \\c : Str
+        \\c = {
+        \\    helper = |_n| Stage.describe(|s| {
+        \\        g = |y| y + 1
+        \\        g(Str.count_utf8_bytes(s))
+        \\    })
+        \\    helper(1)
+        \\}
+        \\
+        \\deep : Str
+        \\deep = Stage.describe(|s| {
+        \\    g = |y| {
+        \\        h = |z| z + 1
+        \\        h(y)
+        \\    }
+        \\    g(Str.count_utf8_bytes(s))
+        \\})
+        \\
+        \\w : Str -> Str
+        \\w = |k| {
+        \\    helper = |_n| Stage.describe(|s| {
+        \\        g = |y| y + 1
+        \\        g(Str.count_utf8_bytes(s))
+        \\    }).concat(k)
+        \\    helper(1)
+        \\}
+    , "_shown = [local, outer(1), c, deep, w(\"x\")]");
+    self.values = TestValues.init(gpa);
+    const artifact = self.coord.appRootCheckedArtifact();
+    self.foreign = .{ .artifact = artifact, .builtins = &(try sharedBuiltinModules()).checked_artifact };
+    self.walk = CodeReifier.Walk.init(gpa, self.values.sink(), self.foreign.lookup());
+    defer self.destroy();
+    // `c.helper` captures nothing and is promoted, so it is the owner of
+    // its site. `w.helper` captures `k`, so it is a site inside `w`.
+    const expected = [_][]const u8{ "local.g", "outer.g", "c.helper.g", "deep.g", "deep.g.h", "w.helper.g" };
+    var found: [expected.len]bool = @splat(false);
+    var bare = false;
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    for (artifact.checked_procedure_templates.promoted.items()) |entry| {
+        const name = artifact.canonical_names.exportNameText(entry.source_name.get().?);
+        try names.print(gpa, "  promoted {s}\n", .{name});
+        for (expected, &found) |want, *seen| {
+            if (std.mem.eql(u8, name, want)) seen.* = true;
+        }
+        if (std.mem.eql(u8, name, "g") or std.mem.eql(u8, name, "h")) bare = true;
+    }
+    const all = for (found) |seen| {
+        if (!seen) break false;
+    } else true;
+    if (!all or bare) std.debug.print("expected local.g, outer.g, c.helper.g, deep.g, deep.g.h and w.helper.g, and no bare g or h; names:\n{s}", .{names.items});
+    try std.testing.expect(all);
+    try std.testing.expect(!bare);
 }

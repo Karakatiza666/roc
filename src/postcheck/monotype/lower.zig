@@ -20,6 +20,7 @@ const Type = @import("type.zig");
 const OptionalTypeId = collections.OptionalId(Type.TypeId);
 const specialize = @import("specialize.zig");
 const LayoutKey = @import("layout_key.zig");
+const LowerReify = @import("lower_reify.zig");
 const solve = @import("solve.zig");
 const WorkerInputs = @import("worker_inputs.zig");
 
@@ -50,6 +51,31 @@ const GuardedList = collections.GuardedList;
 const TypeFieldSpanBorrow = Type.StoreSpanBorrow(Type.Field, "fields");
 const PatternRefutability = can.PatternRefutability;
 const value_rules = @import("value_rules");
+
+const isRefusedClosingUse = LowerReify.isRefusedClosingUse;
+const isRefusedUse = LowerReify.isRefusedUse;
+const boundCaptureCall = LowerReify.boundCaptureCall;
+const isBoundCapturePlan = LowerReify.isBoundCapturePlan;
+const BindingInstances = LowerReify.BindingInstances;
+const InstancesFrom = LowerReify.InstancesFrom;
+const MethodInstances = LowerReify.MethodInstances;
+const ImplicitInstances = LowerReify.ImplicitInstances;
+const InstanceTableId = LowerReify.InstanceTableId;
+const OptionalInstanceTableId = LowerReify.OptionalInstanceTableId;
+const codeInventories = LowerReify.codeInventories;
+const instanceTablesEql = LowerReify.instanceTablesEql;
+const evidenceVectorSelfContained = LowerReify.evidenceVectorSelfContained;
+const sameOptionalInstanceTable = LowerReify.sameOptionalInstanceTable;
+
+/// The shared queries that lower_reify.zig calls. The functions themselves stay
+/// private, which structural_test.zig pins.
+pub const shared_queries = .{
+    .functionShape = functionShape,
+    .recordFields = recordFields,
+    .tupleItemTypes = tupleItemTypes,
+    .nominalExprBackingType = nominalExprBackingType,
+    .tagName = tagName,
+};
 
 /// Whether a dispatch instantiation replays a template's checked relations
 /// or serves an expression. Result-type queries serve expressions: they
@@ -900,7 +926,7 @@ const ModuleIndexSlot = union(enum) {
 /// A checked module's tables, built once per builder (`Builder.module_views`)
 /// and shared by reference: a view is read on nearly every lowering step, so
 /// it is never copied.
-const ModuleView = *const ModuleViewData;
+pub const ModuleView = *const ModuleViewData;
 
 const ModuleViewData = struct {
     code_generation_key: ?checked.ModuleId = null,
@@ -1284,7 +1310,7 @@ const BinderId = checked_bodies.BinderId;
 /// - `value_site`: the expression written at a value site (R12), at the
 ///   value's type, which the program evaluates where a call binds it as an
 ///   input slot. A `read` of the same node is its description.
-const ExprSite = enum(u32) {
+pub const ExprSite = enum(u32) {
     _,
 
     const Kind = enum(u4) { read, coerced_value, hoisted_root, hoisted_result, literal_guard, literal_value, literal_conversion, bound_default, bound_encoder, value_site };
@@ -1334,11 +1360,11 @@ const ExprSite = enum(u32) {
         return make(.bound_default, @backingInt(site));
     }
 
-    fn boundEncoder(read_expr: CIR.Expr.Idx) ExprSite {
+    pub fn boundEncoder(read_expr: CIR.Expr.Idx) ExprSite {
         return make(.bound_encoder, @backingInt(read_expr));
     }
 
-    fn valueSite(site: CIR.Expr.Idx) ExprSite {
+    pub fn valueSite(site: CIR.Expr.Idx) ExprSite {
         return make(.value_site, @backingInt(site));
     }
 
@@ -1359,7 +1385,7 @@ const ExprSite = enum(u32) {
 
     /// The raw CIR node a reference is about: its body node, or its custom
     /// literal pattern. Null for a hoisted root construct.
-    fn rawNode(self: ExprSite) ?u32 {
+    pub fn rawNode(self: ExprSite) ?u32 {
         return switch (self.kind()) {
             .read, .coerced_value, .literal_guard, .literal_value, .literal_conversion, .value_site => self.payload(),
             .hoisted_root, .hoisted_result, .bound_default, .bound_encoder => null,
@@ -1379,7 +1405,7 @@ const ExprSite = enum(u32) {
     }
 
     /// The body node a `read` or `coerced_value` reference names.
-    fn node(self: ExprSite) CIR.Expr.Idx {
+    pub fn node(self: ExprSite) CIR.Expr.Idx {
         return switch (self.kind()) {
             .read, .coerced_value, .value_site => @fromBackingInt(self.payload()),
             .hoisted_root, .hoisted_result, .literal_guard, .literal_value, .literal_conversion, .bound_default, .bound_encoder => Common.invariant("a Monotype construct has no body node"),
@@ -1407,7 +1433,7 @@ const ExprSite = enum(u32) {
     /// The body node a use of a template is keyed by in the code output
     /// (`CodeOutput.edgeTable`): a body node read in place. Null for a construct
     /// Monotype builds.
-    fn useNode(self: ExprSite) ?CIR.Expr.Idx {
+    pub fn useNode(self: ExprSite) ?CIR.Expr.Idx {
         return switch (self.kind()) {
             .read, .coerced_value, .value_site => self.node(),
             .hoisted_root, .hoisted_result, .literal_guard, .literal_value, .literal_conversion, .bound_default, .bound_encoder => null,
@@ -1416,7 +1442,7 @@ const ExprSite = enum(u32) {
 };
 
 /// An expression Monotype lowers, normalized.
-const CheckedExpr = struct {
+pub const CheckedExpr = struct {
     id: ExprSite,
     ty: checked.CheckedTypeId,
     source_region: base.Region,
@@ -1432,7 +1458,7 @@ fn SourceExprData(comptime tag: std.meta.Tag(checked_bodies.ExprData)) type {
 /// `for` names the node its checked plans, references and roots are keyed
 /// by: a body expression, or a custom literal pattern for its literal
 /// conversion and its equality.
-const ExprData = union(enum) {
+pub const ExprData = union(enum) {
     /// A numeric literal's node (`numeralLiteral`, `numeralPlan`,
     /// `literalConversionRoot` of the body reader).
     numeral: u32,
@@ -1471,10 +1497,9 @@ const ExprData = union(enum) {
     interpolation: Interpolation,
     structural_eq: SourceExprData(.structural_eq),
     structural_hash: SourceExprData(.structural_hash),
-    /// The equality plan (`CheckedBodies.dispatchPlan` of the node).
+    /// The equality plan keyed by the node.
     method_eq: ?static_dispatch.StaticDispatchPlanId,
-    /// The dispatch plan: `CheckedBodies.dispatchPlan` of the node, or a
-    /// bound capture plan.
+    /// The dispatch plan keyed by the node, or a bound capture plan.
     type_dispatch_call: ?static_dispatch.StaticDispatchPlanId,
     tuple_access: SourceExprData(.tuple_access),
     runtime_error: SourceExprData(.runtime_error),
@@ -1521,8 +1546,8 @@ const ExprData = union(enum) {
             } },
             .call => |call| .{ .call = .{ .node = id, .func = call.func, .args = call.args, .called_via = call.called_via } },
             .dispatch_call => .{ .dispatch_call = raw },
-            .method_eq => .{ .method_eq = view.bodies.dispatchPlan(raw) },
-            .type_dispatch_call => .{ .type_dispatch_call = view.bodies.dispatchPlan(raw) },
+            .method_eq => .{ .method_eq = view.resolved_ref_index.dispatchPlan(raw) },
+            .type_dispatch_call => .{ .type_dispatch_call = view.resolved_ref_index.dispatchPlan(raw) },
             .for_ => |for_| .{ .for_ = .{ .node = raw, .pattern = for_.pattern, .expr = for_.expr, .body = for_.body } },
             .code_site => .code_site,
             inline .str_segment,
@@ -1769,7 +1794,7 @@ fn resolvedRecord(view: ModuleView, resolved: ResolvedUse) ResolvedRecord {
 /// The body node an expression reference evaluates in place, which the
 /// module's per-expression tables are keyed by: null for a row coercion and
 /// for a hoisted root construct.
-fn exprSourceNode(view: ModuleView, ref: ExprSite) ?CIR.Expr.Idx {
+pub fn exprSourceNode(view: ModuleView, ref: ExprSite) ?CIR.Expr.Idx {
     return switch (ref.kind()) {
         .read => if (view.resolved_ref_index.rowCoercion(ref.node()) != null) null else ref.node(),
         .coerced_value, .value_site => ref.node(),
@@ -1781,49 +1806,8 @@ fn patternRegion(view: ModuleView, pattern: CIR.Pattern.Idx) base.Region {
     return view.module_env.store.getNodeRegion(can.ModuleEnv.nodeIdxFrom(pattern));
 }
 
-/// Whether a body node is a closing use of this module that the description
-/// step refused, or a call of one. Every reader of the node, the type
-/// evidence included, reads it as a runtime error, so no specialization
-/// serves the use.
-fn isRefusedClosingUse(view: ModuleView, node: CIR.Expr.Idx, data: checked_bodies.ExprData) bool {
-    const closing = view.code_output.edgeTable(useEdge(view, if (data == .call) data.call.func else node)) orelse return false;
-    return closing == .refused;
-}
-
-/// The edge that keys the Code instance table of the use `use` (design.md
-/// "Code Instance Tables"): the node a static dispatch targets directly, or
-/// the use itself.
-/// Literal argument `index` of edge `edge` of `view`, or null where the edge
-/// supplies none. A canonical instantiation's arguments are recorded apart
-/// (`canonicalEdgeArgs`), as Boxy derives them from the frame's types.
-fn edgeLiteralArg(view: ModuleView, edge: checked.LiteralEdge, index: u32) ?checked.LiteralArgSource {
-    const args = switch (edge) {
-        .canonical => |template| view.templates.canonicalEdgeArgs(template),
-        .literal, .node, .use, .requirement, .derivation_call, .implicit => view.templates.literalEdgeArgs(edge),
-    };
-    return if (index < args.len) args[index] else null;
-}
-
-/// The generalized local scope a use of `view` instantiates: the scope of
-/// the local function it names, or the scope of the expression itself.
-fn localScopeOfUse(view: ModuleView, expr: CIR.Expr.Idx) ?*const checked.DispatchRefScope {
-    const templates = view.templates;
-    if (view.resolved_refs.lookupIdByExpr(expr)) |id| switch (view.resolved_refs.ref(id)) {
-        .local_proc => |local| if (local.dispatch_scope) |scope| return &templates.dispatch_scopes.items()[@backingInt(scope)],
-        .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_const, .platform_required_proc, .platform_required_checked_error, .promoted_top_level_proc => {},
-    };
-    for (templates.dispatch_scopes.items()) |*scope| {
-        if (scope.checked_expr == expr) return scope;
-    }
-    return null;
-}
-
-fn useEdge(view: ModuleView, use: CIR.Expr.Idx) code_output.CodeEdge {
-    return if (view.bodies.directDispatchNode(use)) |node| .{ .node = node } else .{ .use = use };
-}
-
 /// The normalized expression `ref` names in `view`.
-fn checkedExpr(view: ModuleView, ref: ExprSite) CheckedExpr {
+pub fn checkedExpr(view: ModuleView, ref: ExprSite) CheckedExpr {
     switch (ref.kind()) {
         .read => {
             const source = ref.node();
@@ -1896,7 +1880,7 @@ fn checkedExpr(view: ModuleView, ref: ExprSite) CheckedExpr {
         .literal_guard => {
             const pattern = ref.literalPattern();
             const guard = view.bodies.literalPatternGuard(pattern) orelse Common.invariant("a literal guard belonged to a pattern compared directly");
-            return .{ .id = ref, .ty = guard.equality_ty, .source_region = patternRegion(view, pattern), .data = .{ .method_eq = view.bodies.dispatchPlan(@backingInt(pattern)) } };
+            return .{ .id = ref, .ty = guard.equality_ty, .source_region = patternRegion(view, pattern), .data = .{ .method_eq = view.resolved_ref_index.dispatchPlan(@backingInt(pattern)) } };
         },
         .literal_value => {
             const pattern = ref.literalPattern();
@@ -1929,31 +1913,6 @@ fn checkedExpr(view: ModuleView, ref: ExprSite) CheckedExpr {
             return boundCaptureCall(view, ref, read_expr, plan);
         },
     }
-}
-
-/// The call a bound capture plan makes, at the return type of the plan's
-/// callable: `fmt.default()` gives the format, `T.encoder_for(..)` the
-/// encoder.
-fn boundCaptureCall(view: ModuleView, ref: ExprSite, node: CIR.Expr.Idx, plan: static_dispatch.StaticDispatchPlanId) CheckedExpr {
-    const callable_ty = view.static_dispatch_plans.plans.items()[@backingInt(plan)].callable_ty;
-    const payload = checkedPayload(view, callable_ty);
-    if (payload != .function) Common.invariant("a bound capture plan's callable was not a function");
-    const ret = payload.function.ret;
-    return .{
-        .id = ref,
-        .ty = ret,
-        .source_region = view.module_env.store.getNodeRegion(can.ModuleEnv.nodeIdxFrom(node)),
-        .data = .{ .type_dispatch_call = plan },
-    };
-}
-
-/// Whether `plan_id` is a bound capture plan: a site's `fmt.default()` or a
-/// capture read's `T.encoder_for(..)`. Its node is the site or the read,
-/// which evaluates neither call.
-fn isBoundCapturePlan(view: ModuleView, plan_id: static_dispatch.StaticDispatchPlanId) bool {
-    const node: CIR.Expr.Idx = @fromBackingInt(view.static_dispatch_plans.plans.items()[@backingInt(plan_id)].node);
-    return view.static_dispatch_plans.boundCaptureDefaultPlan(node) == plan_id or
-        view.static_dispatch_plans.boundCaptureEncoderPlan(node) == plan_id;
 }
 
 /// A dispatch operand as Monotype lowers it. A custom literal pattern's
@@ -2133,7 +2092,8 @@ const RecordedTargetSubstitution = union(enum) {
 
 const DraftLocalProcContextId = enum(u32) { _ };
 
-const MethodLookup = struct {
+/// A method that lookup selected.
+pub const MethodLookup = struct {
     view: ModuleView,
     target: static_dispatch.MethodTarget,
     instantiation: ?CallableInstantiation = null,
@@ -2165,7 +2125,7 @@ const MethodLookup = struct {
 /// materialized at the requesting call edge—checked `constraint(k)` refs are
 /// substituted from the requester's own evidence there—so a specialization's
 /// vector is self-contained (dictionary passing evaluated at compile time).
-const SpecEvidence = union(enum) {
+pub const SpecEvidence = union(enum) {
     target: *const SpecEvidenceTarget,
     structural: SpecStructuralEvidence,
     /// Callable-reachable evidence that remains symbolic while a reusable
@@ -2383,7 +2343,7 @@ const StoredLocalEdges = std.ArrayList(*SpecEvidenceTarget);
 /// of it names a local procedure, a local procedure context of the draft
 /// that selected it, or a target substitution that draft recorded, which
 /// commits only with that draft.
-fn specEvidenceSelfContained(entry: SpecEvidence) bool {
+pub fn specEvidenceSelfContained(entry: SpecEvidence) bool {
     return switch (entry) {
         .target => |target| blk: {
             if (target.target.kind == .local_proc or target.local_proc_context != null) break :blk false;
@@ -2581,7 +2541,7 @@ const SpecSubstitution = []const SubstSlot;
 /// A callee scheme's requirement schema: the module that owns the scheme, its
 /// quantified variables in slot order, and its evidence parameters in
 /// scheme_vars order.
-const SchemeRequirements = struct {
+pub const SchemeRequirements = struct {
     view: ModuleView,
     /// The scheme's root type; null for a scheme with no callable root (a
     /// value without a template body).
@@ -2787,7 +2747,7 @@ const ParametricHoles = struct {
 };
 
 /// The requirement schema of a procedure template's scheme.
-fn templateSchemaIn(view: ModuleView, template: *const checked.CheckedProcedureTemplate) SchemeRequirements {
+pub fn templateSchemaIn(view: ModuleView, template: *const checked.CheckedProcedureTemplate) SchemeRequirements {
     return .{
         .view = view,
         .root = template.checked_fn_root,
@@ -2947,97 +2907,7 @@ const EdgeEvidence = struct {
     /// closing use, or the entry of the table in force that a forward use
     /// names. Null for a template with no inventory.
     instances: OptionalInstanceTableId = .none,
-    /// The use the edge is, when its literal arguments can name an instance
-    /// that the specialization's types do not (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
 };
-
-/// The Code instance table a use of a binding gives (see
-/// `BodyContext.binding_instances`): the table, and the exact alias lookup
-/// it goes on to, if the binding is one.
-const BindingInstances = struct {
-    table: InstanceTableId,
-    forwarded_lookup: ?CIR.Expr.Idx,
-};
-
-/// Where a direct call finds the Code instance table of its callee (D1):
-/// from the use it reads, or, through a procedure alias, from the use of the
-/// alias.
-const InstancesFrom = union(enum) {
-    lookup,
-    forwarded: ?InstanceTableId,
-};
-
-/// Where a method target's specialization finds its Code instance table
-/// (D1). The caller states it.
-const MethodInstances = union(enum) {
-    /// The target has no inventory, or the written use gives none.
-    none,
-    /// The table of the written use that dispatches to the target.
-    table: InstanceTableId,
-    /// A call the compiler makes by the type of a value (Q17): the table the
-    /// description step recorded for this descriptor method at the owner
-    /// type, which the request's first parameter is.
-    implicit: code_analyses.DescriptorMethod,
-
-    fn of(table: ?InstanceTableId) MethodInstances {
-        return if (table) |found| .{ .table = found } else .none;
-    }
-};
-
-/// A descriptor method's table at one owner type (Q17), keyed by the owner's
-/// equality digest. A table the description step refused is
-/// `code_output.refused_table` (`InstanceTableId.refused`).
-const ImplicitInstanceKey = struct {
-    owner: names.TypeDigest,
-    method: code_analyses.DescriptorMethod,
-};
-
-const ImplicitInstances = std.AutoHashMapUnmanaged(ImplicitInstanceKey, InstanceTableId);
-
-/// One instance table (D1): the module whose closing use built it, and the
-/// table in that module's code output.
-const InstanceTableId = struct {
-    view: ModuleView,
-    table: code_output.TableId,
-
-    /// The table as a stored function keeps it (Q16).
-    fn stored(id: ?InstanceTableId) check.ConstStore.OptionalConstFnInstances {
-        const table = id orelse return .none;
-        return .some(.{ .module = table.view.key, .table = @backingInt(table.table) });
-    }
-
-    /// Whether the description step refused this table: a descriptor
-    /// method's table at an owner type (Q17). The body it reaches lowers as
-    /// a crash.
-    fn refused(id: InstanceTableId) bool {
-        return id.table == code_output.refused_table;
-    }
-};
-
-/// An optional `InstanceTableId` in the size of one: an absent table has no
-/// view.
-const OptionalInstanceTableId = struct {
-    view: ?ModuleView = null,
-    table: code_output.TableId = undefined, // read only through `get`, which reads it only where `view` is set
-
-    const none: OptionalInstanceTableId = .{};
-
-    fn of(id: ?InstanceTableId) OptionalInstanceTableId {
-        const present = id orelse return .none;
-        return .{ .view = present.view, .table = present.table };
-    }
-
-    fn get(self: OptionalInstanceTableId) ?InstanceTableId {
-        const view = self.view orelse return null;
-        return .{ .view = view, .table = self.table };
-    }
-};
-
-/// The instance inventories of `view`'s module (`code_analyses.CodeInventories`).
-fn codeInventories(view: ModuleView) *const code_analyses.CodeInventories {
-    return view.bodies.computedCodeInventories();
-}
 
 /// The evidence vectors in scope while lowering a body: the innermost
 /// generalized callable's vector plus its lexical parents (nested local
@@ -3080,7 +2950,7 @@ const EvidenceChain = struct {
     instances: OptionalInstanceTableId = .none,
 
     /// The instance table in force: the one the root frame holds.
-    fn instanceTable(self: *const EvidenceChain) ?InstanceTableId {
+    pub fn instanceTable(self: *const EvidenceChain) ?InstanceTableId {
         var chain: *const EvidenceChain = self;
         while (chain.parent) |parent| chain = parent;
         return chain.instances.get();
@@ -3140,15 +3010,8 @@ const DestructuredAliasUse = struct {
 /// was lowered in, whose literal requirements the edge's forwarded
 /// arguments name.
 const ScopeEntry = struct {
-    /// The module whose literal edges `edge` names.
-    view: ModuleView,
     edge: checked.LiteralEdge,
     use_frame: EvidenceChain,
-    /// Whether the entry is the use that requested a specialization
-    /// (`BodyContext.enteredAtUse`). Uses of one specialization can be in
-    /// different modules, so a read follows such an entry only where its
-    /// type cannot name the instance.
-    specialization: bool = false,
 };
 
 fn rootEvidence(owner: names.ProcTemplate, vector: []const SpecEvidence) EvidenceChain {
@@ -3171,7 +3034,6 @@ fn rootEvidenceWithSubstitution(
         .schema = schema,
         .subst = edge.subst,
         .instances = edge.instances,
-        .entered_by = edge.entered_by,
     };
 }
 
@@ -3289,7 +3151,8 @@ fn relateConstructionFunctionRequestInterface(graph: *InstGraph, checked_fn: Nod
     try relateRequestComponentAtWidth(graph, checked_fn, request_fn, .construction);
 }
 
-fn relateRequestComponent(graph: *InstGraph, left_node: NodeId, right_node: NodeId) Allocator.Error!void {
+/// Relate two component types of one request.
+pub fn relateRequestComponent(graph: *InstGraph, left_node: NodeId, right_node: NodeId) Allocator.Error!void {
     try relateRequestComponentAtWidth(graph, left_node, right_node, .exact);
 }
 
@@ -4785,12 +4648,6 @@ fn specStructuralEvidenceEql(left: SpecStructuralEvidence, right: SpecStructural
         );
 }
 
-fn instanceTablesEql(left: ?InstanceTableId, right: ?InstanceTableId) bool {
-    const a = left orelse return right == null;
-    const b = right orelse return false;
-    return Ast.valueEql(a.view.key, b.view.key) and a.table == b.table;
-}
-
 fn specMethodTargetEql(left: *const SpecEvidenceTarget, right: *const SpecEvidenceTarget) Allocator.Error!bool {
     return left.target.def_idx == right.target.def_idx and
         Ast.valueEql(left.target.kind, right.target.kind) and
@@ -5462,7 +5319,7 @@ const BinderMap = struct {
         if (@backingInt(binder) >= self.binder_count) Common.invariant("pattern binder was outside its module's nodes");
     }
 
-    fn get(self: *const BinderMap, binder: BinderId) ?DraftLocalId {
+    pub fn get(self: *const BinderMap, binder: BinderId) ?DraftLocalId {
         self.checkBinder(binder);
         return self.values.get(binder);
     }
@@ -5725,25 +5582,6 @@ const RequirementVariablesKey = struct {
     params: usize,
 };
 
-/// Whether evidence names a local procedure context anywhere, which belongs
-/// to the context that selected it.
-fn evidenceVectorHasLocalProcContext(vector: []const SpecEvidence) bool {
-    for (vector) |entry| {
-        switch (entry) {
-            .target => |target| {
-                if (target.local_proc_context != null) return true;
-                switch (target.nested) {
-                    .resolved => |nested| if (evidenceVectorHasLocalProcContext(nested)) return true,
-                    .synthesize => {},
-                }
-            },
-            .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
-        }
-        if (evidenceVectorHasLocalProcContext(evidenceCallableContracts(entry))) return true;
-    }
-    return false;
-}
-
 /// `Builder.const_evidence_memo`'s key: an evidence chain's innermost vector
 /// and its frame count.
 const ConstEvidenceMemoKey = struct {
@@ -5870,8 +5708,6 @@ const PendingSpecJob = struct {
     codec_contract: ?SealedCodecContractContext,
     /// The Code instance table of the request (D1), or null.
     instances: OptionalInstanceTableId = .none,
-    /// The use that entered the specialization (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
     /// Why the body is lowered. The coordinator restates it when it hands the
     /// job to a lane, since an upgrade may arrive while the job is queued.
     demand: Demand = .evaluation,
@@ -6826,7 +6662,7 @@ const ConstNodeAnswer = enum(u8) { unknown, holds, fails };
 /// specializations), and their keys are process-local interned type ids with
 /// no durable digest, so they cannot participate in cross-shard reuse. The
 /// specialization identity story lives entirely in `specialize.SpecBuilder`.
-const GeneratedHelperDefAddress = struct {
+pub const GeneratedHelperDefAddress = struct {
     value_ty: u32,
     result_ty: u32,
 };
@@ -6899,7 +6735,7 @@ const DraftGeneratedHelperDefEntry = union(enum) {
     reserved: DraftDefId,
     ready: DraftDefId,
 
-    fn id(self: DraftGeneratedHelperDefEntry) DraftDefId {
+    pub fn id(self: DraftGeneratedHelperDefEntry) DraftDefId {
         return switch (self) {
             .reserved, .ready => |def_id| def_id,
         };
@@ -6939,7 +6775,7 @@ const SymbolDomains = struct {
     worker_local: Common.SymbolGen = .{},
     active: SymbolDomain = .coordinator,
 
-    fn fresh(self: *SymbolDomains) Common.Symbol {
+    pub fn fresh(self: *SymbolDomains) Common.Symbol {
         return freshFrom(switch (self.active) {
             .coordinator => &self.coordinator,
             .worker_local => &self.worker_local,
@@ -7124,7 +6960,8 @@ const ClosedCallRepresentation = struct {
     result_depends: bool,
 };
 
-const Builder = struct {
+/// The state that lowering of a whole program shares.
+pub const Builder = struct {
     resolution_profile: ResolutionProfile = .{},
     /// `appModuleIdentity` of this lowering's modules.
     app_module_identity: ?[32]u8,
@@ -7459,7 +7296,7 @@ const Builder = struct {
         return self.privateTypeDestination() != null;
     }
 
-    fn activeTypeStore(self: *Builder) *Type.Store {
+    pub fn activeTypeStore(self: *Builder) *Type.Store {
         if (self.privateTypeDestination()) |destination| return destination.types;
         return &self.program.types;
     }
@@ -7475,7 +7312,7 @@ const Builder = struct {
         return &self.program.types;
     }
 
-    fn activeNameStore(self: *Builder) *names.NameStore {
+    pub fn activeNameStore(self: *Builder) *names.NameStore {
         if (self.privateTypeDestination()) |destination| return destination.names;
         return &self.program.names;
     }
@@ -7636,7 +7473,7 @@ const Builder = struct {
     }
 
     /// Dense id of the checked module that owns a module-local checked id.
-    fn loweringModuleId(self: *const Builder, key: checked.ModuleId) Common.LoweringModuleId {
+    pub fn loweringModuleId(self: *const Builder, key: checked.ModuleId) Common.LoweringModuleId {
         return self.loweringModuleIds().get(key.bytes) orelse
             Common.invariant("checked module reached lowering without a seeded lowering module id");
     }
@@ -9839,7 +9676,6 @@ const Builder = struct {
             null,
             self.root_demand,
             null,
-            null,
         );
     }
 
@@ -10376,8 +10212,6 @@ const Builder = struct {
         demand: Demand,
         /// The Code instance table of the request (D1), or null.
         instances: ?InstanceTableId,
-        /// The use that entered the specialization, or null.
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!Ast.DefId {
         var lookup_timing_scope = ProcedureTimingScope.begin(self.timing, .lookup_reservation);
         defer lookup_timing_scope.end();
@@ -10466,7 +10300,6 @@ const Builder = struct {
                                 null,
                                 job.codec_contract,
                                 job.instances.get(),
-                                job.entered_by,
                             );
                             return existing.def;
                         },
@@ -10594,7 +10427,6 @@ const Builder = struct {
                     .subst = subst,
                     .codec_contract = codec_contract,
                     .instances = .of(instances),
-                    .entered_by = entered_by,
                     .demand = demand,
                 };
                 resolution_profile.enter(.discovery_dispatch);
@@ -10636,7 +10468,6 @@ const Builder = struct {
             retained_topology,
             codec_contract,
             instances,
-            entered_by,
         );
         return reservation.def;
     }
@@ -10803,7 +10634,6 @@ const Builder = struct {
         retained_topology: ?EvidenceChain,
         codec_contract: ?SealedCodecContractContext,
         instances: ?InstanceTableId,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!void {
         const view = self.moduleForDigest(names.procTemplateModuleDigest(template_ref));
         const template = view.templates.get(template_ref.template);
@@ -10897,7 +10727,6 @@ const Builder = struct {
             retained_topology,
             codec_contract,
             instances,
-            entered_by,
         );
         const draft_end = draft.end(self);
         const sealed = try self.sealActiveBodyDraft(
@@ -11547,6 +11376,7 @@ const Builder = struct {
             std.mem.eql(u8, &lowered.source_fn_key.bytes, &job.source_fn_key.bytes) and
             subst.len == candidate.request.subst_digests.len and
             self.substitutionDigestsEql(subst, candidate.request.subst_digests) and
+            instanceTablesEql(lowered.instances.get(), job.instances.get()) and
             try specEvidenceVectorEql(self.allocator, lowered.evidence, job.evidence);
         // Whether or not it matches, no later job can want this body more.
         _ = early.by_key.remove(key);
@@ -11715,6 +11545,10 @@ const Builder = struct {
         else
             (try self.completeRootTemplateEvidence(view, spec.template_ref, template, .{ .subst = &.{}, .vector = evidence })).vector;
 
+        // The body reads the Code instance table its request names, as an
+        // ordered body does (`lowerTemplateWithMono`).
+        var fn_template = self.fnDefForTemplate(view, spec.template_ref, template.checked_fn_root, spec.source_fn_key, request_fn_ty);
+        fn_template.const_instances = InstanceTableId.stored(spec.instances.get());
         job.key = key;
         job.task = .{
             .inputs = undefined,
@@ -11724,7 +11558,7 @@ const Builder = struct {
                     .dispatch_index = 0,
                     .spec = undefined,
                     .reservation = .{ .def = undefined, .fn_id = early_root_fn_id, .symbol = undefined },
-                    .fn_template = self.fnDefForTemplate(view, spec.template_ref, template.checked_fn_root, spec.source_fn_key, request_fn_ty),
+                    .fn_template = fn_template,
                     .template_ref = spec.template_ref,
                     .source_fn_ty = template.checked_fn_root,
                     .source_fn_key = spec.source_fn_key,
@@ -11732,6 +11566,7 @@ const Builder = struct {
                     .evidence = spec_evidence,
                     .subst = request_subst,
                     .codec_contract = null,
+                    .instances = spec.instances,
                     .demand = demand,
                 },
                 .view = view,
@@ -12014,7 +11849,6 @@ const Builder = struct {
                 null,
                 job.codec_contract,
                 job.instances.get(),
-                job.entered_by,
             );
             self.acceptSpecDispatch(job.dispatch_index);
             return;
@@ -12191,7 +12025,6 @@ const Builder = struct {
             null,
             job.codec_contract,
             job.instances.get(),
-            job.entered_by,
         );
         const final_end = final_guard.end(self);
         try self.finalizeBodyDraftGraph(graph, &body_draft, final_guard, final_end);
@@ -12352,7 +12185,6 @@ const Builder = struct {
         retained_topology: ?EvidenceChain,
         codec_contract: ?SealedCodecContractContext,
         instances: ?InstanceTableId,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!PendingTemplateBody {
         var graph_setup_timing_scope = ProcedureTimingScope.begin(self.timing, .body_graph_setup);
         defer graph_setup_timing_scope.end();
@@ -12392,10 +12224,6 @@ const Builder = struct {
             // root frame holds the table it was stored with (Q16).
             if (retained_topology != null) Common.invariant("a retained evidence topology received a second Code instance table");
             body_ctx.evidence.instances = .of(instances);
-        }
-        if (entered_by != null) {
-            std.debug.assert(retained_topology == null); // a stored compile-time function's frame is entered at no use
-            body_ctx.evidence.entered_by = entered_by;
         }
 
         const graph_fn_ty = try body_ctx.importRequestType(lower_fn_ty);
@@ -12519,7 +12347,6 @@ const Builder = struct {
         else
             try self.completeRootTemplateEvidence(view, template_ref, template, partial_edge);
         edge.instances = partial_edge.instances;
-        edge.entered_by = partial_edge.entered_by;
         // A template with a Code instance inventory (D1) is reached only by
         // a closing or forward use, which carries its table.
         if (edge.instances.get() == null and codeInventories(view).inventoryOf(template_ref.template) != null) {
@@ -12828,7 +12655,6 @@ const Builder = struct {
             .evidence = evidence,
             .subst = edge.subst,
             .instances = edge.instances,
-            .entered_by = edge.entered_by,
             .runtime_demand_guard_frames = try source_ctx.runtimeDemandGuardFrameAddresses(),
             .demand_start = demand_boundary,
             .demand_end = demand_boundary,
@@ -13469,7 +13295,7 @@ const Builder = struct {
 
     /// Lower a checked type. Each composite type is an explicit frame whose
     /// children lower in order, so type depth never becomes native call depth.
-    fn lowerType(self: *Builder, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
+    pub fn lowerType(self: *Builder, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
         if (self.activeCheckedTypeCache().get(checkedTypeAddress(view, checked_ty))) |cached| return cached;
         var type_run = TypeLowerRun{};
         defer type_run.deinit(self.allocator);
@@ -13954,7 +13780,7 @@ const Builder = struct {
     /// Translate a checked `??` identity into the Monotype name store.
     /// The Monotype field of a checked field of `view` named `name` with
     /// kind `kind`, whose value type lowered to `value_ty`.
-    fn loweredRecordField(
+    pub fn loweredRecordField(
         self: *Builder,
         view: ModuleView,
         name: @FieldType(checked.CheckedRecordField, "name"),
@@ -14171,114 +13997,24 @@ const Builder = struct {
         };
     }
 
-    /// Index the table of each descriptor method at each owner type that
-    /// each module's description step recorded (Q17, design.md "Code
-    /// Instance Tables"), by the owner's Monotype type. Two modules that
-    /// record one owner type record tables of one template at one instance.
-    fn indexImplicitInstances(self: *Builder) Allocator.Error!void {
-        for (self.moduleViews()) |*view| {
-            const output = view.code_output;
-            for (output.implicit_instances.items()) |record| {
-                const owner = try self.lowerOwnerTerm(output, record.owner);
-                const key: ImplicitInstanceKey = .{
-                    .owner = self.program.types.equalityDigest(&self.program.names, owner),
-                    .method = record.method,
-                };
-                // A refused record's table is `code_output.refused_table`.
-                const found: InstanceTableId = .{ .view = view, .table = record.table };
-                std.debug.assert((record.outcome == .refused) == found.refused()); // code_descriptions writes refused_table for exactly the refused records
-                const entry = try self.implicit_instances.getOrPut(self.allocator, key);
-                if (!entry.found_existing) {
-                    entry.value_ptr.* = found;
-                    continue;
-                }
-                const kept = entry.value_ptr.*;
-                // Two modules that record one owner type describe one
-                // template at one instance, so they agree.
-                std.debug.assert(kept.refused() == found.refused()); // one template at one instance is refused in every module or in none
-                std.debug.assert(found.refused() or std.meta.eql(kept.view.code_output.tableTemplate(kept.table), found.view.code_output.tableTemplate(found.table))); // one owner type selects one target template
-            }
-        }
-    }
+    // The methods in lower_reify.zig.
+    const indexImplicitInstances = LowerReify.indexImplicitInstances;
+    pub const lowerOwnerTerm = LowerReify.lowerOwnerTerm;
+    pub const ownerMemberView = LowerReify.ownerMemberView;
+    pub const implicitInstances = LowerReify.implicitInstances;
+    pub const implicitInstanceTable = LowerReify.builderImplicitInstanceTable;
+    pub const declaredMethodRefused = LowerReify.declaredMethodRefused;
+    pub const requirementInstances = LowerReify.requirementInstances;
+    pub const requirementUseRefused = LowerReify.requirementUseRefused;
 
-    /// The Monotype type of owner term `term` of `output` (Q17): its checked
-    /// type, lowered with each bound variable read as its binding's type.
-    fn lowerOwnerTerm(self: *Builder, output: *const code_output.CodeOutput, term_index: u32) Allocator.Error!Type.TypeId {
-        const term = output.owner_terms.items()[term_index];
-        const view = self.moduleForKeyBytes(output.owner_modules.items()[term.module].bytes) orelse
-            Common.invariant("an owner term names a module that is not in the lowering input");
-        switch (term.kind) {
-            .type => {},
-            .record_rest => {
-                var fields: std.ArrayList(Type.Field) = .empty;
-                defer fields.deinit(self.allocator);
-                for (output.ownerMembers(term)) |member| {
-                    const value_ty = try self.lowerOwnerTerm(output, output.ownerMemberTerms(member)[0]);
-                    try fields.append(self.allocator, try self.loweredRecordField(try self.ownerMemberView(output, member), @fromBackingInt(member.label), member.kind, value_ty));
-                }
-                return try self.activeTypeStore().add(.{ .record = try self.activeTypeStore().addRecordFields(self.activeNameStore(), fields.items) });
-            },
-            .tag_rest => {
-                var tags: std.ArrayList(Type.Tag) = .empty;
-                defer tags.deinit(self.allocator);
-                var payloads: std.ArrayList(Type.TypeId) = .empty;
-                defer payloads.deinit(self.allocator);
-                for (output.ownerMembers(term)) |member| {
-                    payloads.clearRetainingCapacity();
-                    for (output.ownerMemberTerms(member)) |payload| try payloads.append(self.allocator, try self.lowerOwnerTerm(output, payload));
-                    const tag_name = try tagName(self.activeNameStore(), try self.ownerMemberView(output, member), @fromBackingInt(member.label));
-                    try tags.append(self.allocator, .{ .name = tag_name, .checked_name = tag_name, .payloads = try self.activeTypeStore().addSpan(payloads.items) });
-                }
-                return try self.activeTypeStore().add(.{ .tag_union = try self.activeTypeStore().addTagVariants(self.activeNameStore(), tags.items) });
-            },
-        }
-        const bindings = output.ownerBindings(term);
-        if (bindings.len == 0) return try self.lowerType(view, term.ty);
-        var seeded: CheckedTypeMemo(Type.TypeId) = .empty;
-        defer seeded.deinit(self.allocator);
-        for (bindings) |binding| {
-            try seeded.put(self.allocator, checkedTypeAddress(view, binding.variable), try self.lowerOwnerTerm(output, binding.term));
-        }
-        var bound = try seeded.clone(self.allocator);
-        defer bound.deinit(self.allocator);
-        // The memo of closed checked types reads each bound variable as its
-        // binding while this term lowers, and is kept apart from it. A row
-        // variable is read where its row's extension stands.
-        std.mem.swap(CheckedTypeMemo(Type.TypeId), &self.type_cache, &seeded);
-        defer std.mem.swap(CheckedTypeMemo(Type.TypeId), &self.type_cache, &seeded);
-        const saved_rows = self.owner_row_bindings;
-        self.owner_row_bindings = &bound;
-        defer self.owner_row_bindings = saved_rows;
-        return try self.lowerType(view, term.ty);
-    }
-
-    /// The module whose store holds a row term member's label.
-    fn ownerMemberView(self: *Builder, output: *const code_output.CodeOutput, member: code_output.OwnerMemberRecord) Allocator.Error!ModuleView {
-        return self.moduleForKeyBytes(output.owner_modules.items()[member.module].bytes) orelse
-            Common.invariant("an owner term member names a module that is not in the lowering input");
-    }
-
-    /// The index `indexImplicitInstances` built, which a worker builder
-    /// borrows from its coordinator.
-    fn implicitInstances(self: *const Builder) *const ImplicitInstances {
-        return self.borrowed_implicit_instances orelse &self.implicit_instances;
-    }
-
-    /// The table of `method` at the owner type `owner` (Q17). A refused
-    /// table makes the method's body a crash (`InstanceTableId.refused`).
-    fn implicitInstanceTable(self: *Builder, method: code_analyses.DescriptorMethod, owner: names.TypeDigest) InstanceTableId {
-        return self.implicitInstances().get(.{ .owner = owner, .method = method }) orelse
-            Common.invariant("the compiler calls a descriptor method with an inventory at an owner type no description step recorded");
-    }
-
-    fn moduleForDigest(self: *Builder, module_digest: names.CheckedModuleDigest) ModuleView {
+    pub fn moduleForDigest(self: *Builder, module_digest: names.CheckedModuleDigest) ModuleView {
         return self.moduleForKeyBytes(module_digest.bytes) orelse
             Common.invariant("procedure template referenced a checked module that is not in the lowering input");
     }
 
     /// Resolve a module by its checked key. The index is built once from the
     /// lowering input, which never changes for the builder's lifetime.
-    fn moduleForKeyBytes(self: *Builder, key: [32]u8) ?ModuleView {
+    pub fn moduleForKeyBytes(self: *Builder, key: [32]u8) ?ModuleView {
         if (self.module_index.count() == 0) self.buildModuleIndex();
         const slot = self.module_index.get(key) orelse return null;
         return switch (slot) {
@@ -14371,7 +14107,7 @@ const Builder = struct {
         return &self.moduleViews()[1 + self.modules.imports.len + index];
     }
 
-    fn moduleViews(self: *Builder) []const ModuleViewData {
+    pub fn moduleViews(self: *Builder) []const ModuleViewData {
         if (self.borrowed_module_views) |views| return views;
         if (self.module_views.len != 0) return self.module_views;
         const view_count = 1 + self.modules.imports.len + self.modules.root.relation_modules.len;
@@ -14475,7 +14211,7 @@ const Builder = struct {
         };
     }
 
-    fn moduleForId(self: *Builder, module_id: checked.ModuleId) ModuleView {
+    pub fn moduleForId(self: *Builder, module_id: checked.ModuleId) ModuleView {
         return self.moduleForKeyBytes(module_id.bytes) orelse
             Common.invariant("procedure binding referenced a checked module that is not in the lowering input");
     }
@@ -15078,7 +14814,7 @@ const Builder = struct {
     /// The key of `owner.method_name` in the registry of the module that
     /// declares `owner`, with that module's view. Null when that module is
     /// not in the lowering input or does not name the method.
-    fn declaredMethodKey(
+    pub fn declaredMethodKey(
         self: *Builder,
         owner_names: *const names.NameStore,
         owner: static_dispatch.MethodOwner,
@@ -15088,18 +14824,6 @@ const Builder = struct {
         const view_owner = static_dispatch.methodOwnerInImportedStore(owner_names, owner_view.names, owner) orelse return null;
         const view_method = owner_view.names.lookupMethodName(method_name) orelse return null;
         return .{ .view = owner_view, .key = .{ .owner = view_owner, .method = view_method } };
-    }
-
-    /// Whether the description step refused `owner.method_name` (Q17), as
-    /// the declaring module's `refused_methods` records it.
-    fn declaredMethodRefused(
-        self: *Builder,
-        owner_names: *const names.NameStore,
-        owner: static_dispatch.MethodOwner,
-        method_name: []const u8,
-    ) bool {
-        const declared = self.declaredMethodKey(owner_names, owner, method_name) orelse return false;
-        return codeInventories(declared.view).refusesMethod(declared.key);
     }
 
     fn noteBuiltinTryDef(
@@ -15229,33 +14953,6 @@ const Builder = struct {
         return try self.materializeCheckedProcedureEvidence(template_ref, evidence_span);
     }
 
-    /// The evidence a producer-authored root edge supplies to a template: the
-    /// template's own quantified variables, unpinned by any caller, with the
-    /// root's recorded entries as contract provenance.
-    /// The table of a platform requirement's closing use in the app
-    /// (design.md "Code Instance Tables"), or null.
-    /// The instance table of a platform requirement's closing use, which
-    /// the app's code output holds by requires index (design.md "Code
-    /// Instance Tables"), or null where the app binding has no inventory. A
-    /// refused use is lowered as a crash (`requirementUseRefused`), so it
-    /// never reaches here.
-    fn requirementInstances(self: *Builder, ref: ?checked.CheckedInstanceTableRef) ?InstanceTableId {
-        const table = ref orelse return null;
-        const app = self.moduleForId(table.checked_module);
-        return switch (app.code_output.edgeTable(.{ .requirement = table.requires_idx }) orelse return null) {
-            .table => |id| .{ .view = app, .table = id },
-            .refused => Common.invariant("a refused platform requirement use reached its template"),
-        };
-    }
-
-    /// Whether the description step of the app refused the closing use of
-    /// a platform requirement.
-    fn requirementUseRefused(self: *Builder, ref: ?checked.CheckedInstanceTableRef) bool {
-        const table = ref orelse return false;
-        const use = self.moduleForId(table.checked_module).code_output.edgeTable(.{ .requirement = table.requires_idx }) orelse return false;
-        return use == .refused;
-    }
-
     fn materializeCheckedProcedureEvidence(
         self: *Builder,
         template_ref: names.ProcTemplate,
@@ -15338,7 +15035,6 @@ const Builder = struct {
             .queued,
             null,
             self.root_demand,
-            null,
             null,
         );
         return .{ .local = self.defFnId(def) };
@@ -17014,7 +16710,6 @@ const Builder = struct {
                 codec_contract,
                 demand,
                 spec.instances.get(),
-                spec.entered_by,
             );
             break :blk .{ .local = self.defFnId(def) };
         };
@@ -17683,7 +17378,6 @@ const Builder = struct {
                 .request_fn_ty = request_ty,
                 .evidence = if (spec.local_context_dependent and spec.state == .lowered) null else spec.evidence,
                 .instances = spec.instances,
-                .entered_by = spec.entered_by,
                 .codec_contract = if (spec.codec_contract) |contract| .{
                     .anchor = contract.anchor,
                     .constructor_ty = try sealer.sealNode(contract.constructor_node),
@@ -18381,7 +18075,7 @@ const Builder = struct {
         }
     }
 
-    fn primitiveType(self: *Builder, primitive: Type.Primitive) Allocator.Error!Type.TypeId {
+    pub fn primitiveType(self: *Builder, primitive: Type.Primitive) Allocator.Error!Type.TypeId {
         const type_store = self.activeTypeStore();
         const name_store = self.activeNameStore();
         const private_destination = self.hasPrivateTypeDestination();
@@ -18413,11 +18107,11 @@ const Builder = struct {
         return try self.activeTypeStore().internFunc(self.activeNameStore(), arg_tys, ret_ty);
     }
 
-    fn localExpr(self: *Builder, local: Ast.LocalId, ty: Type.TypeId) Allocator.Error!Ast.ExprId {
+    pub fn localExpr(self: *Builder, local: Ast.LocalId, ty: Type.TypeId) Allocator.Error!Ast.ExprId {
         return try self.program.addExpr(.{ .ty = ty, .data = .{ .local = local } });
     }
 
-    fn bindPat(self: *Builder, local: Ast.LocalId, ty: Type.TypeId) Allocator.Error!Ast.PatId {
+    pub fn bindPat(self: *Builder, local: Ast.LocalId, ty: Type.TypeId) Allocator.Error!Ast.PatId {
         return try self.program.addPat(.{ .ty = ty, .data = .{ .bind = local } });
     }
 
@@ -18473,11 +18167,12 @@ const SealedLoweredTemplateBody = struct {
     ret: Type.TypeId,
 };
 
-const DraftTypeCell = union(enum) {
+/// The type of a draft node: a graph node or a sealed type.
+pub const DraftTypeCell = union(enum) {
     graph_node: NodeId,
     sealed: Type.TypeId,
 
-    fn fromGraphNode(node: NodeId) DraftTypeCell {
+    pub fn fromGraphNode(node: NodeId) DraftTypeCell {
         return .{ .graph_node = node };
     }
 
@@ -18490,7 +18185,7 @@ const DraftTypeCell = union(enum) {
         return DraftTypeCell.fromSealed(ty);
     }
 
-    fn fromSealed(ty: Type.TypeId) DraftTypeCell {
+    pub fn fromSealed(ty: Type.TypeId) DraftTypeCell {
         return .{ .sealed = ty };
     }
 
@@ -18538,7 +18233,7 @@ const DraftTypeCell = union(enum) {
         };
     }
 
-    fn toGraphNode(self: DraftTypeCell, graph: *InstGraph) Allocator.Error!NodeId {
+    pub fn toGraphNode(self: DraftTypeCell, graph: *InstGraph) Allocator.Error!NodeId {
         return switch (self) {
             .graph_node => |graph_node| graph_node,
             .sealed => |ty| try graph.importMono(ty),
@@ -18553,12 +18248,16 @@ const DraftTypeCell = union(enum) {
     }
 };
 
-const DraftExprId = enum(u32) { _ };
-const DraftPatId = enum(u32) { _ };
+/// An expression of a body draft.
+pub const DraftExprId = enum(u32) { _ };
+/// A pattern of a body draft.
+pub const DraftPatId = enum(u32) { _ };
 const DraftStmtId = enum(u32) { _ };
-const DraftLocalId = enum(u32) { _ };
+/// A local of a body draft.
+pub const DraftLocalId = enum(u32) { _ };
 const DraftFnId = enum(u32) { _ };
-const DraftDefId = enum(u32) { _ };
+/// A definition of a body draft.
+pub const DraftDefId = enum(u32) { _ };
 const DraftNestedDefId = enum(u32) { _ };
 const DraftComptimeSiteId = enum(u32) { _ };
 const DraftStringLiteralId = enum(u32) { _ };
@@ -18644,12 +18343,14 @@ const DraftTypedLocal = struct {
     ty: DraftTypeCell,
 };
 
-const BodyTypedLocal = struct {
+/// A draft local with its type.
+pub const BodyTypedLocal = struct {
     local: DraftLocalId,
     ty: Type.TypeId,
 };
 
-const DraftFieldExpr = struct {
+/// A draft record field and its value.
+pub const DraftFieldExpr = struct {
     name: names.RecordFieldNameId,
     value: DraftExprId,
 };
@@ -18947,7 +18648,8 @@ const BodyExpr = struct {
     data: DraftExprData,
 };
 
-const BodyExprData = DraftExprData;
+/// The data of a draft expression.
+pub const BodyExprData = DraftExprData;
 
 const DraftExprData = union(enum(u8)) {
     local: DraftLocalId,
@@ -19107,7 +18809,8 @@ comptime {
     std.debug.assert(@sizeOf(DraftBranch) == 20);
 }
 
-const DraftBranch = struct {
+/// A draft match branch.
+pub const DraftBranch = struct {
     pat: DraftPatId,
     bindings: DraftSpan(DraftStmtId) = DraftSpan(DraftStmtId).empty(),
     guard: collections.OptionalId(DraftExprId) = .none,
@@ -19745,8 +19448,6 @@ const DraftTemplateSpec = struct {
     subst: SpecSubstitution,
     /// The instance table the request handed the template (D1), or null.
     instances: OptionalInstanceTableId = .none,
-    /// The use that entered the request (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
     runtime_demand_guard_frames: []const RuntimeDemandGuardFrameAddress,
     /// Runtime-value demands recorded while this specialization's body (and
     /// any explicitly lexical-context-dependent procedure bodies it owns)
@@ -19778,7 +19479,7 @@ const DraftTemplateSpec = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftTemplateSpec) == 800);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DraftTemplateSpec) == 792);
 }
 
 /// Coordinator intent retained after the request graph is destroyed.
@@ -19797,8 +19498,6 @@ const SealedTemplateSpec = struct {
     evidence: ?[]const SpecEvidence,
     /// The Code instance table of the request (D1), or null.
     instances: OptionalInstanceTableId = .none,
-    /// The use that entered the request (`BodyContext.enteredAtUse`).
-    entered_by: ?*const ScopeEntry = null,
     /// The request's substitution sealed in the shard's store epoch.
     subst: SealedSubstitution,
     codec_contract: ?SealedCodecContractContext,
@@ -19821,7 +19520,7 @@ const SealedTemplateSpec = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SealedTemplateSpec) == 336);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SealedTemplateSpec) == 328);
 }
 
 /// Seal a draft request's substitution with the graph sealer that seals its
@@ -20063,7 +19762,8 @@ const DraftDeferredStructuralEq = struct {
     emission_plan_ready: bool = false,
 };
 
-const DraftStructuralDerivationMode = union(enum) {
+/// How a structural derivation treats the type it derives.
+pub const DraftStructuralDerivationMode = union(enum) {
     equality: struct { negated: bool },
     tag_discriminant: struct {
         value: DraftExprId,
@@ -20217,7 +19917,7 @@ const CodecContractSelection = union(enum) {
 /// Durable checker-owned grounding for a codec method body. The selected call
 /// links that procedure's checked callable type to the complete generated-codec
 /// contract that justified calling it.
-const CheckedCodecContractAnchor = struct {
+pub const CheckedCodecContractAnchor = struct {
     view: ModuleView,
     derivation: static_dispatch.GeneratedCodecDerivationId,
     call_index: u32,
@@ -22564,7 +22264,7 @@ const BodyDraftStore = struct {
         Common.invariant("draft function ownership ancestry contained a cycle");
     }
 
-    fn reserveDef(self: *BodyDraftStore, owner: DraftOwner) Allocator.Error!DraftDefId {
+    pub fn reserveDef(self: *BodyDraftStore, owner: DraftOwner) Allocator.Error!DraftDefId {
         const id: DraftDefId = @fromBackingInt(@intCast(@as(u32, @intCast(self.defs.items.len))));
         try self.defs.append(self.allocator, undefined);
         errdefer _ = self.defs.pop();
@@ -22572,7 +22272,7 @@ const BodyDraftStore = struct {
         return id;
     }
 
-    fn setDef(self: *BodyDraftStore, id: DraftDefId, def: DraftDef) void {
+    pub fn setDef(self: *BodyDraftStore, id: DraftDefId, def: DraftDef) void {
         const owner = self.def_owners.items[@backingInt(id)];
         if (def.fn_id) |fn_id| switch (fn_id) {
             .draft => |draft_fn| if (!std.meta.eql(owner, DraftOwner{ .draft_fn = draft_fn })) {
@@ -25751,7 +25451,8 @@ const TypeInstantiationContext = struct {
     }
 };
 
-const BodyContext = struct {
+/// The state that lowering of one body uses.
+pub const BodyContext = struct {
     allocator: Allocator,
     builder: *Builder,
     view: ModuleView,
@@ -26093,24 +25794,24 @@ const BodyContext = struct {
     };
 
     /// The graph owns every TypeId inspected while lowering this body.
-    fn typeStore(self: *const BodyContext) *Type.Store {
+    pub fn typeStore(self: *const BodyContext) *Type.Store {
         return self.graph.types;
     }
 
     /// Element `index` of a type span, borrowed afresh: the store may grow
     /// between reads, and a durable span's elements never change.
-    fn spanTypeAt(self: *const BodyContext, span: Type.Span, index: usize) Type.TypeId {
+    pub fn spanTypeAt(self: *const BodyContext, span: Type.Span, index: usize) Type.TypeId {
         return GuardedList.at(self.typeStore().span(span), index);
     }
 
     /// Field `index` of a field span, borrowed afresh like `spanTypeAt`.
-    fn spanFieldAt(self: *const BodyContext, span: Type.Span, index: usize) Type.Field {
+    pub fn spanFieldAt(self: *const BodyContext, span: Type.Span, index: usize) Type.Field {
         return GuardedList.at(self.typeStore().fieldSpan(span), index);
     }
 
     /// Every name id read while lowering belongs to the graph's paired
     /// name store, independently of the coordinator program's name domain.
-    fn nameStore(self: *const BodyContext) *const names.NameStore {
+    pub fn nameStore(self: *const BodyContext) *const names.NameStore {
         return self.graph.name_store;
     }
 
@@ -26136,7 +25837,7 @@ const BodyContext = struct {
         return sortedRecordField(recordFields(self.typeStore(), ty), self.nameStore(), name);
     }
 
-    fn optionalSlotInfo(self: *BodyContext, slot_ty: Type.TypeId) Allocator.Error!Builder.OptionalSlotInfo {
+    pub fn optionalSlotInfo(self: *BodyContext, slot_ty: Type.TypeId) Allocator.Error!Builder.OptionalSlotInfo {
         const missing_name = try self.nameStoreMut().internTagLabel(Builder.optional_slot_missing_tag);
         const present_name = try self.nameStoreMut().internTagLabel(Builder.optional_slot_present_tag);
         const missing_tag = tagByNameOrNull(self.typeStore(), self.nameStore(), slot_ty, missing_name) orelse
@@ -26158,14 +25859,14 @@ const BodyContext = struct {
     }
 
     /// Primitive construction already targets this body's active type domain.
-    fn primitiveType(self: *BodyContext, primitive: Type.Primitive) Allocator.Error!Type.TypeId {
+    pub fn primitiveType(self: *BodyContext, primitive: Type.Primitive) Allocator.Error!Type.TypeId {
         const active_ty = try self.builder.primitiveType(primitive);
         if (self.typeStore() == self.builder.activeTypeStore()) return active_ty;
         return try self.importProgramType(active_ty);
     }
 
     /// Crossing from checked types into global program type production is centralized here.
-    fn lowerType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
+    pub fn lowerType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
         return self.lowerTypeFromView(self.view, checked_ty);
     }
 
@@ -26937,7 +26638,7 @@ const BodyContext = struct {
         }
     };
 
-    fn ensureGeneratedHelpers(self: *BodyContext) Allocator.Error!*GeneratedHelperState {
+    pub fn ensureGeneratedHelpers(self: *BodyContext) Allocator.Error!*GeneratedHelperState {
         if (self.generated_helpers) |helpers| return helpers;
         const helpers = try self.allocator.create(GeneratedHelperState);
         helpers.* = GeneratedHelperState.init(self.allocator);
@@ -27047,7 +26748,7 @@ const BodyContext = struct {
         if (self.owned_relation_base) |relation_base| destroyRelationBase(self.allocator, relation_base);
     }
 
-    fn draftTypeCell(self: *BodyContext, ty: Type.TypeId) Allocator.Error!DraftTypeCell {
+    pub fn draftTypeCell(self: *BodyContext, ty: Type.TypeId) Allocator.Error!DraftTypeCell {
         return try DraftTypeCell.fromActiveType(self.graph, ty);
     }
 
@@ -27063,7 +26764,7 @@ const BodyContext = struct {
     /// undetermined field kinds, and nothing for an interface still carrying
     /// other open evidence. Every draft-specialization lookup and memo reads
     /// both sides of a comparison through this one policy.
-    fn specializationLookupTypeForNode(self: *BodyContext, node: NodeId) Allocator.Error!?Type.TypeId {
+    pub fn specializationLookupTypeForNode(self: *BodyContext, node: NodeId) Allocator.Error!?Type.TypeId {
         if (try self.graph.typeIsResolved(node)) return try self.activeTypeFromNode(node);
         if (try self.graph.typeIsSpecializationDefaultable(node)) return try self.graph.specializationTypeViewForNode(node);
         return null;
@@ -27445,11 +27146,11 @@ const BodyContext = struct {
         };
     }
 
-    fn addExpr(self: *BodyContext, expr: BodyExpr) Allocator.Error!DraftExprId {
+    pub fn addExpr(self: *BodyContext, expr: BodyExpr) Allocator.Error!DraftExprId {
         return try self.addExprWithTypeCell(try self.draftTypeCell(expr.ty), expr.data);
     }
 
-    fn addFieldAccessExpr(
+    pub fn addFieldAccessExpr(
         self: *BodyContext,
         receiver: DraftExprId,
         field: names.RecordFieldNameId,
@@ -27468,7 +27169,7 @@ const BodyContext = struct {
     /// Add an expression in sequenced form: every body expression is added
     /// here, so no producer can emit an operand whose statements were left
     /// behind it.
-    fn addExprWithTypeCell(self: *BodyContext, ty: DraftTypeCell, data: BodyExprData) Allocator.Error!DraftExprId {
+    pub fn addExprWithTypeCell(self: *BodyContext, ty: DraftTypeCell, data: BodyExprData) Allocator.Error!DraftExprId {
         if (try self.sequenceExprData(ty, data)) |sequenced| return sequenced;
         return try self.addRawExpr(ty, data);
     }
@@ -28727,7 +28428,7 @@ const BodyContext = struct {
     /// nominal construction explicit in the IR even when the checked
     /// expression was an unqualified constructor promoted to a nominal type
     /// during unification.
-    fn addConstructorExpr(self: *BodyContext, ty: Type.TypeId, data: BodyExprData) Allocator.Error!DraftExprId {
+    pub fn addConstructorExpr(self: *BodyContext, ty: Type.TypeId, data: BodyExprData) Allocator.Error!DraftExprId {
         var layers: std.ArrayListUnmanaged(Type.TypeId) = .empty;
         defer layers.deinit(self.allocator);
         var current = ty;
@@ -28811,7 +28512,7 @@ const BodyContext = struct {
     /// producer-owned local at an opaque interface boundary and at its own
     /// witness; otherwise record every requested nominal layer explicitly in
     /// Monotype IR.
-    fn lowerLocalAtRequestedNode(
+    pub fn lowerLocalAtRequestedNode(
         self: *BodyContext,
         local: DraftLocalId,
         source_cell: DraftTypeCell,
@@ -28982,7 +28683,7 @@ const BodyContext = struct {
         return pat;
     }
 
-    fn addPat(self: *BodyContext, pat: BodyPat) Allocator.Error!DraftPatId {
+    pub fn addPat(self: *BodyContext, pat: BodyPat) Allocator.Error!DraftPatId {
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .draft_ir);
         defer timing_scope.end();
         const ty = try self.draftTypeCell(pat.ty);
@@ -29007,7 +28708,7 @@ const BodyContext = struct {
         return id;
     }
 
-    fn addLocal(self: *BodyContext, symbol: Common.Symbol, ty: Type.TypeId) Allocator.Error!DraftLocalId {
+    pub fn addLocal(self: *BodyContext, symbol: Common.Symbol, ty: Type.TypeId) Allocator.Error!DraftLocalId {
         if (@backingInt(ty) >= self.typeStore().epochBoundary().types) {
             Common.invariant("body context added a local with a type from another store");
         }
@@ -29099,7 +28800,7 @@ const BodyContext = struct {
         });
     }
 
-    fn addExprSpan(self: *BodyContext, ids: []const DraftExprId) Allocator.Error!DraftSpan(DraftExprId) {
+    pub fn addExprSpan(self: *BodyContext, ids: []const DraftExprId) Allocator.Error!DraftSpan(DraftExprId) {
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .draft_ir);
         defer timing_scope.end();
         return try self.draft.addExprSpan(ids);
@@ -29111,13 +28812,13 @@ const BodyContext = struct {
         return try self.draft.reserveExprSpan(len);
     }
 
-    fn addPatSpan(self: *BodyContext, ids: []const DraftPatId) Allocator.Error!DraftSpan(DraftPatId) {
+    pub fn addPatSpan(self: *BodyContext, ids: []const DraftPatId) Allocator.Error!DraftSpan(DraftPatId) {
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .draft_ir);
         defer timing_scope.end();
         return try self.draft.addPatSpan(ids);
     }
 
-    fn addTypedLocalSpan(self: *BodyContext, values: []const BodyTypedLocal) Allocator.Error!DraftSpan(DraftTypedLocal) {
+    pub fn addTypedLocalSpan(self: *BodyContext, values: []const BodyTypedLocal) Allocator.Error!DraftSpan(DraftTypedLocal) {
         const draft_values = try self.allocator.alloc(DraftTypedLocal, values.len);
         defer self.allocator.free(draft_values);
         for (values, 0..) |value, index| {
@@ -29143,7 +28844,7 @@ const BodyContext = struct {
         return try self.draft.addStmtSpan(ids);
     }
 
-    fn addFieldExprSpan(self: *BodyContext, fields: []const DraftFieldExpr) Allocator.Error!DraftSpan(DraftFieldExpr) {
+    pub fn addFieldExprSpan(self: *BodyContext, fields: []const DraftFieldExpr) Allocator.Error!DraftSpan(DraftFieldExpr) {
         return try self.draft.addFieldExprSpan(fields);
     }
 
@@ -29163,7 +28864,7 @@ const BodyContext = struct {
         return try self.draft.addRecordDestructSpan(fields);
     }
 
-    fn addBranchSpan(self: *BodyContext, branches: []const DraftBranch) Allocator.Error!DraftSpan(DraftBranch) {
+    pub fn addBranchSpan(self: *BodyContext, branches: []const DraftBranch) Allocator.Error!DraftSpan(DraftBranch) {
         return try self.draft.addBranchSpan(branches);
     }
 
@@ -29175,7 +28876,7 @@ const BodyContext = struct {
         return try self.draft.addStrPatternStepSpan(steps);
     }
 
-    fn addStringLiteral(self: *BodyContext, text: []const u8) Allocator.Error!DraftStringLiteralId {
+    pub fn addStringLiteral(self: *BodyContext, text: []const u8) Allocator.Error!DraftStringLiteralId {
         return try self.draft.addStringLiteral(text);
     }
 
@@ -29204,7 +28905,7 @@ const BodyContext = struct {
         return try self.draft.addStringView(backing, offset, len);
     }
 
-    fn exprLoc(self: *BodyContext, id: DraftExprId) base.SourceLoc {
+    pub fn exprLoc(self: *BodyContext, id: DraftExprId) base.SourceLoc {
         return self.draft.expr_locs.items[@backingInt(id)];
     }
 
@@ -29225,7 +28926,7 @@ const BodyContext = struct {
         return try self.activeTypeFromCell(cell);
     }
 
-    fn exprTypeCell(self: *BodyContext, id: DraftExprId) DraftTypeCell {
+    pub fn exprTypeCell(self: *BodyContext, id: DraftExprId) DraftTypeCell {
         return self.draft.exprs.items[@backingInt(id)].ty;
     }
 
@@ -29243,7 +28944,7 @@ const BodyContext = struct {
         return try self.activeTypeFromCell(cell);
     }
 
-    fn localTypeCell(self: *BodyContext, id: DraftLocalId) DraftTypeCell {
+    pub fn localTypeCell(self: *BodyContext, id: DraftLocalId) DraftTypeCell {
         return self.draft.locals.items[@backingInt(id)].ty;
     }
 
@@ -29277,22 +28978,22 @@ const BodyContext = struct {
         try self.draft.setLocalName(local, source[start..end]);
     }
 
-    fn localExpr(self: *BodyContext, local: DraftLocalId, ty: Type.TypeId) Allocator.Error!DraftExprId {
+    pub fn localExpr(self: *BodyContext, local: DraftLocalId, ty: Type.TypeId) Allocator.Error!DraftExprId {
         return try self.addExpr(.{ .ty = ty, .data = .{ .local = local } });
     }
 
-    fn bindPat(self: *BodyContext, local: DraftLocalId, ty: Type.TypeId) Allocator.Error!DraftPatId {
+    pub fn bindPat(self: *BodyContext, local: DraftLocalId, ty: Type.TypeId) Allocator.Error!DraftPatId {
         return try self.addPat(.{ .ty = ty, .data = .{ .bind = local } });
     }
 
-    fn intLiteralExpr(self: *BodyContext, value: u64, ty: Type.TypeId) Allocator.Error!DraftExprId {
+    pub fn intLiteralExpr(self: *BodyContext, value: u64, ty: Type.TypeId) Allocator.Error!DraftExprId {
         return try self.addExpr(.{
             .ty = ty,
             .data = .{ .int_lit = unsignedIntLiteral(value) },
         });
     }
 
-    fn lowLevelExpr(
+    pub fn lowLevelExpr(
         self: *BodyContext,
         op: can.CIR.Expr.LowLevel,
         args: []const DraftExprId,
@@ -29320,7 +29021,7 @@ const BodyContext = struct {
         return try self.lowLevelExpr(.str_reserve, &.{ acc, try self.intLiteralExpr(bytes, u64_ty) }, str_ty);
     }
 
-    fn ifExpr(
+    pub fn ifExpr(
         self: *BodyContext,
         cond: DraftExprId,
         then_expr: DraftExprId,
@@ -29337,7 +29038,7 @@ const BodyContext = struct {
         });
     }
 
-    fn stringExpr(self: *BodyContext, text: []const u8, str_ty: Type.TypeId) Allocator.Error!DraftExprId {
+    pub fn stringExpr(self: *BodyContext, text: []const u8, str_ty: Type.TypeId) Allocator.Error!DraftExprId {
         return try self.addExpr(.{
             .ty = str_ty,
             .data = .{ .str_lit = try self.addStringLiteral(text) },
@@ -30046,7 +29747,7 @@ const BodyContext = struct {
         return (try self.builder.inspectOverrideFor(self.nameStore(), owner)) != null;
     }
 
-    fn tagHasProvenUninhabitedPayload(self: *BodyContext, tag: Type.Tag) Allocator.Error!bool {
+    pub fn tagHasProvenUninhabitedPayload(self: *BodyContext, tag: Type.Tag) Allocator.Error!bool {
         for (0..tag.payloads.len) |payload_i| {
             if (try self.typeIsProvenUninhabited(self.spanTypeAt(tag.payloads, payload_i))) return true;
         }
@@ -31960,7 +31661,7 @@ const BodyContext = struct {
     /// Instantiate a checked type into this specialization's graph, caching by
     /// checked identity so every occurrence of the same checked root resolves
     /// to the same node within this instantiation context.
-    fn instNode(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!NodeId {
+    pub fn instNode(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!NodeId {
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .type_graph);
         defer timing_scope.end();
         var task = InstNodeTask{ .checked_ty = checked_ty };
@@ -34589,7 +34290,7 @@ const BodyContext = struct {
             // constant's value at the root's type (design.md "Polymorphic
             // Constants").
             .literal_argument => if (root.isConstantInstance())
-                try self.lowerConstantInstanceRoot(root.literal_argument.?, try ret_cell.toGraphNode(self.graph))
+                try self.lowerConstantInstanceRoot(wrapper.root, root.literal_argument.?, try ret_cell.toGraphNode(self.graph))
             else
                 Common.invariant("a literal argument root reached Monotype"),
             .constant,
@@ -35867,9 +35568,11 @@ const BodyContext = struct {
                 .ty = cell,
             };
         }
+        const body = try self.addExprWithTypeCell(ret_cell, try self.refusedCodeData());
         return .{
+            .decl_loc = self.exprLoc(body),
             .args = try self.draft.addTypedLocalSpan(args),
-            .body = try self.addExprWithTypeCell(ret_cell, try self.refusedCodeData()),
+            .body = body,
             .ret = ret_cell,
         };
     }
@@ -38184,7 +37887,7 @@ const BodyContext = struct {
     // same order. Lowering another body (a nested procedure, a template, a
     // literal conversion root) starts that body's own lowering run.
 
-    const LowerResult = union(enum) {
+    pub const LowerResult = union(enum) {
         expr: DraftExprId,
         maybe_expr: ?DraftExprId,
         call: LoweredCall,
@@ -38196,7 +37899,7 @@ const BodyContext = struct {
         /// A hosted evidence computation's result.
         evidence: EvidenceResult,
 
-        fn exprValue(self: *const LowerResult) DraftExprId {
+        pub fn exprValue(self: *const LowerResult) DraftExprId {
             return switch (self.*) {
                 .expr => |expr| expr,
                 .maybe_expr, .call, .maybe_call, .span, .closed_operands, .statement, .data, .evidence => Common.invariant("lowering frame expected an expression result"),
@@ -40936,13 +40639,13 @@ const BodyContext = struct {
         divergent_ret_cell: DraftTypeCell = undefined,
     };
 
-    const LowerFrame = struct {
+    pub const LowerFrame = struct {
         ctx: *BodyContext,
         cursor: u8 = 0,
         task: LowerTask,
     };
 
-    const LowerStep = union(enum) {
+    pub const LowerStep = union(enum) {
         call: struct { ctx: *BodyContext, task: LowerTask },
         ret: LowerResult,
     };
@@ -40959,7 +40662,7 @@ const BodyContext = struct {
         ctx.builder.task_storage.pool(@TypeOf(task.*)).destroy(ctx.allocator, task);
     }
 
-    fn requestLowerTask(ctx: *BodyContext, task: LowerTask) LowerStep {
+    pub fn requestLowerTask(ctx: *BodyContext, task: LowerTask) LowerStep {
         return .{ .call = .{ .ctx = ctx, .task = task } };
     }
 
@@ -41865,7 +41568,7 @@ const BodyContext = struct {
         ) } };
     }
 
-    fn loweredExprStep(expr: DraftExprId) LowerStep {
+    pub fn loweredExprStep(expr: DraftExprId) LowerStep {
         return .{ .ret = .{ .expr = expr } };
     }
 
@@ -44045,773 +43748,45 @@ const BodyContext = struct {
         return view.compile_time_roots.root(entry.root).payload == .runtime;
     }
 
-    // Captured run-time inputs (roc-reify-proposal.md section 10.1).
-    //
-    // A call whose result is a `Code.Bound` is a compile-time root. The
-    // program reads the root's value with `inputs` set to one `Code.Value`
-    // per input slot, in slot order. Each slot is a run-time name read
-    // through its projections, as the description step recorded it, and its
-    // value is built by one generated helper per type, so a recursive type
-    // reaches its own helper again.
-
-    /// The Monotype type a call that binds input slots is read at.
-    fn boundCodeType(self: *BodyContext, entry: checked.HoistedConstEntry) Allocator.Error!Type.TypeId {
-        return switch (self.view.const_templates.get(entry.const_ref).state) {
-            .stored_const => |stored| try self.storedConstRootMonoType(self.view, stored, entry.checked_type),
-            // Publication refused a call whose type holds a type variable.
-            // An undetermined field kind takes its relation-freeze default
-            // (`required`) in this view, and a row tail nothing widened its
-            // row default, as for a selected hoisted const use
-            // (`selectedHoistedConstMonoType`), and the caller relates that
-            // type to the live request.
-            .eval_template => try self.graph.specializationChoiceTypeViewForNode(try self.instNode(entry.checked_type)),
-            .reserved => Common.invariant("reserved hoisted const template reached Monotype"),
-            .unimplemented => Common.invariant("declaration with no implementation reached hoisted const restoration"),
-        };
-    }
-
-    /// The types a `Code.Value` is built from, read off the `Code.Bound` the
-    /// call returns.
-    const CodeValueTypes = struct {
-        bound: Type.TypeId,
-        /// `Code.Value`.
-        value: Type.TypeId,
-        /// The tags of `Code.Value`'s backing.
-        tags: Type.Span,
-        /// `List(Code.Value)`.
-        list: Type.TypeId,
-        str: Type.TypeId,
-        i128: Type.TypeId,
-        f64: Type.TypeId,
-        u64: Type.TypeId,
-        bool: Type.TypeId,
-    };
-
-    /// A generated helper whose body is still to be built.
-    const PendingCodeValueDef = struct {
-        def_id: DraftDefId,
-        value_ty: Type.TypeId,
-        arg_local: DraftLocalId,
-    };
-
-    /// The input binding the description step recorded for the call at
-    /// `expr_id` (`CodeOutput.binding`), or null for a node that binds no
-    /// inputs.
-    fn codeBindingOf(self: *BodyContext, expr_id: ExprSite) ?code_output.Binding {
-        return self.view.code_output.binding(exprSourceNode(self.view, expr_id) orelse return null);
-    }
-
-    /// `restored`, the value of the call `call` at `bound_ty`, with the
-    /// values of the input slots the call binds, or `restored` itself when
-    /// the call binds none.
-    fn boundCodeValue(
-        self: *BodyContext,
-        call: ExprSite,
-        restored: DraftExprId,
-        bound_ty: Type.TypeId,
-    ) Allocator.Error!DraftExprId {
-        const binding = self.codeBindingOf(call) orelse return restored;
-        return switch (binding) {
-            .slots => |slots| try self.boundCodeValueWith(restored, bound_ty, .{ .slots = slots, .output = self.view.code_output, .generic = false }),
-            .refused => Common.invariant("a refused input binding was read as a value"),
-        };
-    }
-
-    /// The index of the generic bound call at `expr` among its module's
-    /// bound calls (`CodeInventories.boundCallIndex`), or null.
-    fn genericBoundCallIndex(self: *BodyContext, expr: ExprSite) ?u32 {
-        return codeInventories(self.view).boundCallIndex(expr.useNode() orelse return null);
-    }
-
-    /// Lower a generic bound call through `stepBoundInstance` when `expr` is
-    /// one: the call itself, then its value read with the inputs of the
-    /// instance table in force. `resume_cursor` is where `frame` takes the
-    /// result.
-    fn boundInstanceStep(self: *BodyContext, frame: *LowerFrame, expr: ExprSite, resume_cursor: u8) Allocator.Error!?LowerStep {
-        if (self.bound_call_lowering) |lowering| if (lowering == expr) {
-            self.bound_call_lowering = null;
-            return null;
-        };
-        if (self.genericBoundCallIndex(expr) == null) return null;
-        frame.cursor = resume_cursor;
-        return requestLowerTask(self, .{ .bound_instance = .{ .expr = expr } });
-    }
-
-    fn stepBoundInstance(self: *BodyContext, frame: *LowerFrame, task: anytype, input: ?LowerResult) Allocator.Error!LowerStep {
-        if (frame.cursor == 0) {
-            frame.cursor = 1;
-            self.bound_call_lowering = task.expr;
-            // The call and its chain run while the compiler runs.
-            self.draft.evaluation_depth += 1;
-            return requestLowerTask(self, .{ .expr_inner = .{ .expr = task.expr } });
-        }
-        self.draft.evaluation_depth -= 1;
-        return loweredExprStep(try self.boundInstanceValue(task.expr, input.?.exprValue()));
-    }
-
-    /// The value of the generic bound call `call`, lowered as `value` in
-    /// this specialization: a compile-time root of this program where the
-    /// program evaluates its roots, read with the input slots the table in
-    /// force recorded for the call (design.md "Bound Instance Roots").
-    fn boundInstanceValue(self: *BodyContext, call: ExprSite, value: DraftExprId) Allocator.Error!DraftExprId {
-        const index = self.genericBoundCallIndex(call) orelse
-            Common.invariant("a bound instance task names no generic bound call");
-        const table = self.evidence.instanceTable() orelse
-            Common.invariant("a generic bound call was lowered with no instance table in force");
-        const output = table.view.code_output;
-        const record = for (output.tableBoundEntries(table.table)) |record| {
-            if (record.call == index) break record;
-        } else Common.invariant("an instance table has no entry for a generic bound call of its template");
-        // The call's type in this specialization: an undetermined field kind
-        // takes its relation-freeze default and a row tail nothing widened
-        // its row default, as for a selected hoisted const use
-        // (`selectedHoistedConstMonoType`); the relation below applies that
-        // choice to the live graph.
-        const bound_ty = try self.graph.specializationChoiceTypeViewForNode(try self.instNode(checkedExpr(self.view, call).ty));
-        const bound_node = try self.graph.importMono(bound_ty);
-        try relateRequestComponent(self.graph, try self.exprTypeCell(value).toGraphNode(self.graph), bound_node);
-        // The table of the closing use joins the root's identity: two
-        // closing uses can give the call one result type and different site
-        // types (design.md "Bound Instance Roots").
-        const read = if (self.builder.literal_roots) try self.literalRootReadWith(.{
-            .owner = self.builder.loweringModuleId(self.view.key),
-            .node = @backingInt(call.node()),
-            .kind = .bound_call,
-        }, value, bound_node, boundRootIdentity(self.view.key, call, table)) else value;
-        return try self.boundCodeValueWith(read, bound_ty, .{ .slots = output.boundEntry(record).slots, .output = output, .generic = true });
-    }
-
-    /// The input slots a bound call's value is read with: those the
-    /// description step recorded for the call, or those the table of a
-    /// closing use recorded for a generic bound call (design.md "Bound
-    /// Instance Roots").
-    const BoundSlots = struct {
-        slots: []const checked.CheckedCodeSlot,
-        /// The code output whose pools hold `slots`.
-        output: *const code_output.CodeOutput,
-        /// Whether the call is a generic bound call, whose types this
-        /// specialization fixes.
-        generic: bool,
-    };
-
-    fn boundSlotSteps(_: *BodyContext, slots: BoundSlots, slot: checked.CheckedCodeSlot) []const checked.CheckedCodeSlotStep {
-        return slots.output.slotSteps(slot);
-    }
-
-    fn boundSlotShape(_: *BodyContext, slots: BoundSlots, slot: checked.CheckedCodeSlot) []const u32 {
-        return slots.output.slotShape(slot);
-    }
-
-    /// The Monotype type of a checked type a bound call's inputs read: a
-    /// closed type, or, in a generic bound call, the type this
-    /// specialization gives it.
-    fn boundSlotType(self: *BodyContext, slots: BoundSlots, checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
-        if (!slots.generic) {
-            if (std.debug.runtime_safety) std.debug.assert(try self.checkedTypeIsClosed(checked_ty));
-            return try self.lowerType(checked_ty);
-        }
-        return try self.graph.specializationTypeViewForNode(try self.instNode(checked_ty));
-    }
-
-    fn boundCodeValueWith(
-        self: *BodyContext,
-        restored: DraftExprId,
-        bound_ty: Type.TypeId,
-        bound_slots: BoundSlots,
-    ) Allocator.Error!DraftExprId {
-        const slots = bound_slots.slots;
-        const bound_backing = nominalExprBackingType(self.typeStore(), bound_ty) orelse
-            Common.invariant("a call that binds input slots did not return a type built on Code.Bound");
-        const inputs_field = self.boundCodeField(bound_backing, "inputs");
-        const value_field = self.boundCodeField(bound_backing, "value");
-        const value_ty = switch (self.typeStore().get(inputs_field.ty)) {
-            .list => |elem| elem,
-            .primitive, .named, .record, .tuple, .tag_union, .box, .func, .erased, .zst, .hole => Common.invariant("Code.Bound inputs was not a list"),
-        };
-        const value_backing = nominalExprBackingType(self.typeStore(), value_ty) orelse
-            Common.invariant("Code.Value was not a nominal type");
-        const tags = switch (self.typeStore().get(value_backing)) {
-            .tag_union => |span| span,
-            .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("Code.Value was not a tag union"),
-        };
-        const v = CodeValueTypes{
-            .bound = bound_ty,
-            .value = value_ty,
-            .tags = tags,
-            .list = inputs_field.ty,
-            .str = try self.primitiveType(.str),
-            .i128 = try self.primitiveType(.i128),
-            .f64 = try self.primitiveType(.f64),
-            .u64 = try self.primitiveType(.u64),
-            .bool = try self.primitiveType(.bool),
-        };
-        var pending = std.ArrayList(PendingCodeValueDef).empty;
-        defer pending.deinit(self.allocator);
-
-        const values = try self.allocator.alloc(DraftExprId, slots.len);
-        defer self.allocator.free(values);
-        for (slots, values) |slot, *out| out.* = try self.boundSlotValue(bound_slots, slot, v, &pending);
-        while (pending.pop()) |def| try self.buildCodeValueDef(def, v, &pending);
-
-        const inputs = try self.addExpr(.{ .ty = v.list, .data = .{ .list = try self.addExprSpan(values) } });
-        const value = try self.addFieldAccessExpr(restored, value_field.name, value_field.ty);
-        const fields = recordFields(self.typeStore(), bound_backing);
-        const field_count = GuardedList.borrowLen(fields);
-        const field_exprs = try self.allocator.alloc(DraftFieldExpr, field_count);
-        defer self.allocator.free(field_exprs);
-        for (field_exprs, 0..) |*field_expr, index| {
-            const field = GuardedList.at(recordFields(self.typeStore(), bound_backing), index);
-            field_expr.* = .{
-                .name = field.name,
-                .value = if (field.name == inputs_field.name) inputs else if (field.name == value_field.name) value else Common.invariant("Code.Bound had a field other than value and inputs"),
-            };
-        }
-        return try self.addConstructorExpr(bound_ty, .{ .record = try self.addFieldExprSpan(field_exprs) });
-    }
-
-    fn boundCodeField(self: *BodyContext, record_ty: Type.TypeId, comptime text: []const u8) Type.Field {
-        const fields = recordFields(self.typeStore(), record_ty);
-        for (0..GuardedList.borrowLen(fields)) |index| {
-            const field = GuardedList.at(fields, index);
-            if (std.mem.eql(u8, self.nameStore().recordFieldLabelText(field.name), text)) return field;
-        }
-        Common.invariant("Code.Bound has no field " ++ text);
-    }
-
-    /// The `Code.Value` of one input slot: its run-time name read through
-    /// its projections, an unwrap binding the backing of a nominal value.
-    fn boundSlotValue(
-        self: *BodyContext,
-        bound_slots: BoundSlots,
-        slot: checked.CheckedCodeSlot,
-        v: CodeValueTypes,
-        pending: *std.ArrayList(PendingCodeValueDef),
-    ) Allocator.Error!DraftExprId {
-        if (slot.valueSite()) |site| {
-            // The program evaluates the value where the call binds it.
-            const value_site = ExprSite.valueSite(site);
-            const site_ty = try self.boundSlotType(bound_slots, checkedExpr(self.view, value_site).ty);
-            const site_value = try self.lowerExprAtTypeCell(value_site, DraftTypeCell.fromSealed(site_ty));
-            return try self.slotCodeValue(bound_slots, slot, site_value, site_ty, v, pending);
-        }
-        const leaf = slot.binder().?;
-        var ty = try self.boundSlotType(bound_slots, checkedBinderType(self.view, leaf));
-        const local = self.binders.get(leaf) orelse
-            Common.invariant("an input slot read a name the body has not bound");
-        var value = try self.lowerLocalAtRequestedNode(local, self.localTypeCell(local), try self.graph.importMono(ty));
-        const Unwrap = struct { pat: DraftPatId, value: DraftExprId };
-        var unwraps = std.ArrayList(Unwrap).empty;
-        defer unwraps.deinit(self.allocator);
-        for (self.boundSlotSteps(bound_slots, slot)) |step| {
-            const shape_ty = self.codeValueShapeType(ty);
-            switch (step.kind) {
-                .field => {
-                    const text = self.view.names.recordFieldLabelText(@fromBackingInt(step.value));
-                    const fields = recordFields(self.typeStore(), shape_ty);
-                    const field = for (0..GuardedList.borrowLen(fields)) |index| {
-                        const field = GuardedList.at(fields, index);
-                        if (std.mem.eql(u8, self.nameStore().recordFieldLabelText(field.name), text)) break field;
-                    } else Common.invariant("an input slot read a field its record type does not have");
-                    value = try self.addFieldAccessExpr(value, field.name, field.ty);
-                    ty = field.ty;
-                },
-                .index => {
-                    const item_ty = GuardedList.at(tupleItemTypes(self.typeStore(), shape_ty), step.value);
-                    value = try self.addExpr(.{ .ty = item_ty, .data = .{ .tuple_access = .{ .tuple = value, .elem_index = step.value } } });
-                    ty = item_ty;
-                },
-                .unwrap => {
-                    const backing = nominalExprBackingType(self.typeStore(), shape_ty) orelse
-                        Common.invariant("an input slot unwrapped a value that is not nominal");
-                    const inner = try self.addLocal(self.builder.symbols.fresh(), backing);
-                    try unwraps.append(self.allocator, .{
-                        .pat = try self.addPat(.{ .ty = shape_ty, .data = .{ .nominal = try self.bindPat(inner, backing) } }),
-                        .value = value,
-                    });
-                    value = try self.localExpr(inner, backing);
-                    ty = backing;
-                },
-            }
-        }
-        var out = try self.slotCodeValue(bound_slots, slot, value, ty, v, pending);
-        while (unwraps.pop()) |unwrap| {
-            out = try self.addExpr(.{ .ty = v.value, .data = .{ .let_ = .{ .bind = unwrap.pat, .value = unwrap.value, .rest = out } } });
-        }
-        return out;
-    }
-
-    /// The `Code.Value` of a slot's value `value` of type `ty`: built by the
-    /// helper of its type, or, for a slot whose type holds an opaque type,
-    /// the bytes its recorded encoder writes.
-    fn slotCodeValue(
-        self: *BodyContext,
-        bound_slots: BoundSlots,
-        slot: checked.CheckedCodeSlot,
-        value: DraftExprId,
-        ty: Type.TypeId,
-        v: CodeValueTypes,
-        pending: *std.ArrayList(PendingCodeValueDef),
-    ) Allocator.Error!DraftExprId {
-        if (slot.encoder.get()) |encoder| {
-            if (std.debug.runtime_safety) {
-                const shape = self.boundSlotShape(bound_slots, slot);
-                if (shape.len != 1 or shape[0] != @backingInt(checked.CodeValueShape.encoded)) {
-                    Common.invariant("an input slot with an encoder was not recorded as encoded");
-                }
-            }
-            return try self.encodedSlotValue(bound_slots, encoder, value, ty, v);
-        }
-        if (std.debug.runtime_safety) {
-            if (!try self.codeValueShapeMatches(ty, self.boundSlotShape(bound_slots, slot))) {
-                Common.invariant("an input slot's Monotype type differs from the shape of its slot type");
-            }
-        }
-        return try self.codeValueCall(value, ty, v, pending);
-    }
-
-    /// The `Code.Value` `Encoded(bytes)` of a slot whose type holds an opaque
-    /// type: the call `T.encoder_for(fmt.default())` that lowering builds
-    /// from the plans the checker made for `encoder`, the capture read the
-    /// slot is (`ExprSite.boundEncoder`), applied to the slot's value and
-    /// `[]`. Its error type is `[]`, so the `Ok` bytes are the only result.
-    fn encodedSlotValue(
-        self: *BodyContext,
-        bound_slots: BoundSlots,
-        encoder: CIR.Expr.Idx,
-        value: DraftExprId,
-        ty: Type.TypeId,
-        v: CodeValueTypes,
-    ) Allocator.Error!DraftExprId {
-        const encoder_expr = ExprSite.boundEncoder(encoder);
-        const encoder_ty = try self.boundSlotType(bound_slots, checkedExpr(self.view, encoder_expr).ty);
-        const function = functionShape(self.typeStore(), encoder_ty, "a bound capture's encoder was not a function");
-        if (function.args.len != 2) Common.invariant("a bound capture's encoder did not take a value and its bytes");
-        if (std.debug.runtime_safety) self.assertSameType(self.spanTypeAt(function.args, 0), ty, "a bound capture's encoder took a type other than its slot's");
-        const bytes_ty = self.spanTypeAt(function.args, 1);
-        const encode = try self.lowerExprAtTypeCell(encoder_expr, DraftTypeCell.fromSealed(encoder_ty));
-        const no_bytes = try self.addExpr(.{ .ty = bytes_ty, .data = .{ .list = try self.addExprSpan(&.{}) } });
-        const result = try self.addExpr(.{ .ty = function.ret, .data = .{ .call_value = .{
-            .callee = encode,
-            .args = try self.addExprSpan(&.{ value, no_bytes }),
-        } } });
-        const backing = nominalExprBackingType(self.typeStore(), function.ret) orelse
-            Common.invariant("a bound capture's encoder did not return a nominal Try");
-        const tags = switch (self.typeStore().get(backing)) {
-            .tag_union => |span| span,
-            .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("a bound capture's encoder result was not a tag union"),
-        };
-        const inner = try self.addLocal(self.builder.symbols.fresh(), backing);
-        const inner_pat = try self.addPat(.{ .ty = function.ret, .data = .{ .nominal = try self.bindPat(inner, backing) } });
-        var branches = std.ArrayList(DraftBranch).empty;
-        defer branches.deinit(self.allocator);
-        for (0..tags.len) |index| {
-            const tag = GuardedList.at(self.typeStore().tagSpan(tags), index);
-            // `Err` carries `[]`, which no value has.
-            if (try self.tagHasProvenUninhabitedPayload(tag)) continue;
-            if (tag.payloads.len != 1) Common.invariant("a bound capture's encoder result had a tag other than Ok(bytes)");
-            const bytes_local = try self.addLocal(self.builder.symbols.fresh(), bytes_ty);
-            const tag_pat = try self.addPat(.{ .ty = backing, .data = .{ .tag = .{
-                .name = tag.name,
-                .payloads = try self.addPatSpan(&.{try self.bindPat(bytes_local, bytes_ty)}),
-            } } });
-            const encoded = try self.codeValueVariant(v, "Encoded", &.{try self.localExpr(bytes_local, bytes_ty)});
-            try branches.append(self.allocator, .{ .pat = tag_pat, .body = encoded });
-        }
-        if (branches.items.len != 1) Common.invariant("a bound capture's encoder result had more than its Ok case");
-        const matched = try self.addExpr(.{ .ty = v.value, .data = .{ .match_ = .{
-            .scrutinee = try self.localExpr(inner, backing),
-            .branches = try self.addBranchSpan(branches.items),
-        } } });
-        return try self.addExpr(.{ .ty = v.value, .data = .{ .let_ = .{ .bind = inner_pat, .value = result, .rest = matched } } });
-    }
-
-    /// `ty` with its transparent aliases read through: the type a
-    /// `Code.Value` follows.
-    fn codeValueShapeType(self: *BodyContext, ty: Type.TypeId) Type.TypeId {
-        var current = ty;
-        while (true) switch (self.typeStore().get(current)) {
-            .named => |named| switch (named.kind) {
-                .alias => current = (named.backing.get() orelse Common.invariant("an alias in a slot type had no backing")).ty,
-                .nominal, .@"opaque" => return current,
-            },
-            .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return current,
-        };
-    }
-
-    /// A call of the helper that builds the `Code.Value` of a value of `ty`,
-    /// reserving the helper when the body has none yet.
-    fn codeValueCall(
-        self: *BodyContext,
-        value: DraftExprId,
-        ty: Type.TypeId,
-        v: CodeValueTypes,
-        pending: *std.ArrayList(PendingCodeValueDef),
-    ) Allocator.Error!DraftExprId {
-        const address = GeneratedHelperDefAddress{ .value_ty = @backingInt(ty), .result_ty = @backingInt(v.value) };
-        const helpers = try self.ensureGeneratedHelpers();
-        const def_id = if (helpers.code_value_defs.get(address)) |entry| entry.id() else blk: {
-            const def_id = try self.draft.reserveDef(self.draft.current_owner);
-            try helpers.code_value_defs.put(address, .{ .reserved = def_id });
-            try pending.append(self.allocator, .{
-                .def_id = def_id,
-                .value_ty = ty,
-                .arg_local = try self.addLocal(self.builder.symbols.fresh(), ty),
-            });
-            break :blk def_id;
-        };
-        const callee = try self.addExprWithTypeCell(
-            .{ .sealed = try self.functionType(&.{ty}, v.value) },
-            .{ .def_ref = .{ .draft = def_id } },
-        );
-        return try self.addExpr(.{ .ty = v.value, .data = .{ .call_value = .{
-            .callee = callee,
-            .args = try self.addExprSpan(&.{value}),
-        } } });
-    }
-
-    fn buildCodeValueDef(
-        self: *BodyContext,
-        def: PendingCodeValueDef,
-        v: CodeValueTypes,
-        pending: *std.ArrayList(PendingCodeValueDef),
-    ) Allocator.Error!void {
-        const arg = try self.localExpr(def.arg_local, def.value_ty);
-        const body = try self.codeValueBody(arg, def.value_ty, v, pending);
-        self.draft.setDef(def.def_id, .{
-            .symbol = self.builder.symbols.fresh(),
-            .fn_def = null,
-            .identity_seed = .{ .kind = "code-value-helper", .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(v.value), null, null } },
-            .args = try self.addTypedLocalSpan(&.{.{ .local = def.arg_local, .ty = def.value_ty }}),
-            .body = .{ .roc = body },
-            .ret = try self.draftTypeCell(v.value),
-        });
-        try (try self.ensureGeneratedHelpers()).code_value_defs.put(.{ .value_ty = @backingInt(def.value_ty), .result_ty = @backingInt(v.value) }, .{ .ready = def.def_id });
-    }
-
-    /// The `Code.Value` variant `text` holding `payloads`.
-    fn codeValueVariant(self: *BodyContext, v: CodeValueTypes, comptime text: []const u8, payloads: []const DraftExprId) Allocator.Error!DraftExprId {
-        const tags = self.typeStore().tagSpan(v.tags);
-        const name = for (0..GuardedList.borrowLen(tags)) |index| {
-            const tag = GuardedList.at(self.typeStore().tagSpan(v.tags), index);
-            if (std.mem.eql(u8, self.nameStore().tagLabelText(tag.name), text)) break tag.name;
-        } else Common.invariant("Code.Value has no variant " ++ text);
-        return try self.addConstructorExpr(v.value, .{ .tag = .{ .name = name, .payloads = try self.addExprSpan(payloads) } });
-    }
-
-    /// One layer of the `Code.Value` of `value`, a value of `ty`: each
-    /// component's value is a call of its type's helper.
-    fn codeValueBody(
-        self: *BodyContext,
-        value: DraftExprId,
-        ty: Type.TypeId,
-        v: CodeValueTypes,
-        pending: *std.ArrayList(PendingCodeValueDef),
-    ) Allocator.Error!DraftExprId {
-        const shape_ty = self.codeValueShapeType(ty);
-        // `Bool` lowers as a nominal tag union, and its `Code.Value` is `Bool`, not `Wrap`.
-        if (self.typeHasBuiltinOwner(shape_ty, .bool)) return try self.codeValueVariant(v, "Bool", &.{value});
-        switch (self.typeStore().get(shape_ty)) {
-            .primitive => |primitive| return switch (primitive) {
-                .bool => try self.codeValueVariant(v, "Bool", &.{value}),
-                .str => try self.codeValueVariant(v, "Str", &.{value}),
-                .u128 => try self.codeValueVariant(v, "U128", &.{value}),
-                .i128 => try self.codeValueVariant(v, "Int", &.{value}),
-                inline .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 => |int| try self.codeValueVariant(v, "Int", &.{
-                    try self.lowLevelExpr(@field(can.CIR.Expr.LowLevel, @tagName(int) ++ "_to_i128"), &.{value}, v.i128),
-                }),
-                .f32 => try self.codeValueVariant(v, "Frac", &.{try self.lowLevelExpr(.f32_to_f64, &.{value}, v.f64)}),
-                .f64 => try self.codeValueVariant(v, "Frac", &.{value}),
-                .dec => try self.codeValueVariant(v, "Dec", &.{value}),
-                .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => Common.invariant("a slot type held a vector, which the walk refuses"),
-            },
-            .named => {
-                const backing = nominalExprBackingType(self.typeStore(), shape_ty) orelse
-                    Common.invariant("a nominal type in a slot type had no backing");
-                const inner = try self.addLocal(self.builder.symbols.fresh(), backing);
-                const pat = try self.addPat(.{ .ty = shape_ty, .data = .{ .nominal = try self.bindPat(inner, backing) } });
-                const wrapped = try self.codeValueVariant(v, "Wrap", &.{try self.codeValueCall(try self.localExpr(inner, backing), backing, v, pending)});
-                return try self.addExpr(.{ .ty = v.value, .data = .{ .let_ = .{ .bind = pat, .value = value, .rest = wrapped } } });
-            },
-            .record => |span| {
-                const items = try self.allocator.alloc(DraftExprId, span.len);
-                defer self.allocator.free(items);
-                for (items, 0..) |*item, index| {
-                    const field = self.spanFieldAt(span, index);
-                    const read = try self.addFieldAccessExpr(value, field.name, field.ty);
-                    item.* = if (field.value_ty.get()) |payload_ty|
-                        try self.optionalFieldCodeValue(read, field.ty, payload_ty, v, pending)
-                    else
-                        try self.codeValueCall(read, field.ty, v, pending);
-                }
-                return try self.codeValueVariant(v, "Record", &.{try self.addExpr(.{ .ty = v.list, .data = .{ .list = try self.addExprSpan(items) } })});
-            },
-            .zst => return try self.codeValueVariant(v, "Record", &.{try self.addExpr(.{ .ty = v.list, .data = .{ .list = try self.addExprSpan(&.{}) } })}),
-            .tuple => |span| {
-                const items = try self.allocator.alloc(DraftExprId, span.len);
-                defer self.allocator.free(items);
-                for (items, 0..) |*item, index| {
-                    const item_ty = self.spanTypeAt(span, index);
-                    const read = try self.addExpr(.{ .ty = item_ty, .data = .{ .tuple_access = .{ .tuple = value, .elem_index = @intCast(index) } } });
-                    item.* = try self.codeValueCall(read, item_ty, v, pending);
-                }
-                return try self.codeValueVariant(v, "Tuple", &.{try self.addExpr(.{ .ty = v.list, .data = .{ .list = try self.addExprSpan(items) } })});
-            },
-            .tag_union => |span| {
-                var branches = std.ArrayList(DraftBranch).empty;
-                defer branches.deinit(self.allocator);
-                for (0..span.len) |index| {
-                    const tag = GuardedList.at(self.typeStore().tagSpan(span), index);
-                    if (try self.tagHasProvenUninhabitedPayload(tag)) continue;
-                    const pats = try self.allocator.alloc(DraftPatId, tag.payloads.len);
-                    defer self.allocator.free(pats);
-                    const payloads = try self.allocator.alloc(DraftExprId, tag.payloads.len);
-                    defer self.allocator.free(payloads);
-                    for (pats, payloads, 0..) |*pat, *payload, payload_index| {
-                        const payload_ty = self.spanTypeAt(tag.payloads, payload_index);
-                        const local = try self.addLocal(self.builder.symbols.fresh(), payload_ty);
-                        pat.* = try self.bindPat(local, payload_ty);
-                        payload.* = try self.codeValueCall(try self.localExpr(local, payload_ty), payload_ty, v, pending);
-                    }
-                    const tag_pat = try self.addPat(.{ .ty = shape_ty, .data = .{ .tag = .{
-                        .name = tag.name,
-                        .payloads = try self.addPatSpan(pats),
-                    } } });
-                    const name = try self.stringExpr(self.nameStore().tagLabelText(tag.name), v.str);
-                    const list = try self.addExpr(.{ .ty = v.list, .data = .{ .list = try self.addExprSpan(payloads) } });
-                    try branches.append(self.allocator, .{ .pat = tag_pat, .body = try self.codeValueVariant(v, "Tag", &.{ name, list }) });
-                }
-                return try self.addExpr(.{ .ty = v.value, .data = .{ .match_ = .{
-                    .scrutinee = value,
-                    .branches = try self.addBranchSpan(branches.items),
-                } } });
-            },
-            .list => |elem_ty| {
-                // let len = list_len(value)
-                // loop (i = 0, out = with_capacity(len))
-                //   if i == len then break out
-                //   else continue (i + 1, append_unsafe(out, value_of(get_unsafe(value, i))))
-                const len_local = try self.addLocal(self.builder.symbols.fresh(), v.u64);
-                const len_value = try self.lowLevelExpr(.list_len, &.{value}, v.u64);
-                const index_local = try self.addLocal(self.builder.symbols.fresh(), v.u64);
-                const out_local = try self.addLocal(self.builder.symbols.fresh(), v.list);
-                const index = try self.localExpr(index_local, v.u64);
-                const done = try self.lowLevelExpr(.num_is_eq, &.{ index, try self.localExpr(len_local, v.u64) }, v.bool);
-                const finish = try self.addExpr(.{ .ty = v.list, .data = .{ .break_ = try self.localExpr(out_local, v.list) } });
-                const item = try self.lowLevelExpr(.list_get_unsafe, &.{ value, try self.localExpr(index_local, v.u64) }, elem_ty);
-                const appended = try self.lowLevelExpr(.list_append_unsafe, &.{ try self.localExpr(out_local, v.list), try self.codeValueCall(item, elem_ty, v, pending) }, v.list);
-                const next_index = try self.lowLevelExpr(.num_plus, &.{ try self.localExpr(index_local, v.u64), try self.intLiteralExpr(1, v.u64) }, v.u64);
-                const step = try self.addExpr(.{ .ty = v.list, .data = .{ .continue_ = .{ .values = try self.addExprSpan(&.{ next_index, appended }) } } });
-                const params = [_]BodyTypedLocal{
-                    .{ .local = index_local, .ty = v.u64 },
-                    .{ .local = out_local, .ty = v.list },
-                };
-                const initial_values = [_]DraftExprId{
-                    try self.intLiteralExpr(0, v.u64),
-                    try self.lowLevelExpr(.list_with_capacity, &.{try self.localExpr(len_local, v.u64)}, v.list),
-                };
-                const loop = try self.addExpr(.{ .ty = v.list, .data = .{ .loop_ = .{
-                    .params = try self.addTypedLocalSpan(&params),
-                    .initial_values = try self.addExprSpan(&initial_values),
-                    .body = try self.ifExpr(done, finish, step, v.list),
-                } } });
-                const items = try self.addExpr(.{ .ty = v.list, .data = .{ .let_ = .{
-                    .bind = try self.bindPat(len_local, v.u64),
-                    .value = len_value,
-                    .rest = loop,
-                } } });
-                return try self.codeValueVariant(v, "List", &.{items});
-            },
-            .box, .func, .erased, .hole => Common.invariant("a slot type held a shape no Code.Value expresses, which publication refuses"),
-        }
-    }
-
-    /// The `Code.Value` of an optional field, read as `slot`, its presence
-    /// slot of type `slot_ty`: `Absent` when the record does not hold the
-    /// field, and a call of the helper of `payload_ty`, the field's value
-    /// type, when it does.
-    fn optionalFieldCodeValue(
-        self: *BodyContext,
-        slot: DraftExprId,
-        slot_ty: Type.TypeId,
-        payload_ty: Type.TypeId,
-        v: CodeValueTypes,
-        pending: *std.ArrayList(PendingCodeValueDef),
-    ) Allocator.Error!DraftExprId {
-        const info = try self.optionalSlotInfo(slot_ty);
-        self.assertSameType(info.payload_ty, payload_ty, "an optional field's presence slot held a type other than the field's value type");
-        const missing_pat = try self.addPat(.{ .ty = slot_ty, .data = .{ .tag = .{
-            .name = info.missing_tag.name,
-            .payloads = try self.addPatSpan(&.{}),
-        } } });
-        const payload = try self.addLocal(self.builder.symbols.fresh(), payload_ty);
-        const present_pat = try self.addPat(.{ .ty = slot_ty, .data = .{ .tag = .{
-            .name = info.present_tag.name,
-            .payloads = try self.addPatSpan(&.{try self.bindPat(payload, payload_ty)}),
-        } } });
-        const branches = [_]DraftBranch{
-            .{ .pat = missing_pat, .body = try self.codeValueVariant(v, "Absent", &.{}) },
-            .{ .pat = present_pat, .body = try self.codeValueCall(try self.localExpr(payload, payload_ty), payload_ty, v, pending) },
-        };
-        return try self.addExpr(.{ .ty = v.value, .data = .{ .match_ = .{
-            .scrutinee = slot,
-            .branches = try self.addBranchSpan(&branches),
-        } } });
-    }
-
-    /// Whether `ty` has the shape `words` (`checked.CodeValueShape`) say,
-    /// which the reifier wrote from the slot's type. Debug builds only.
-    fn codeValueShapeMatches(self: *BodyContext, ty: Type.TypeId, words: []const u32) Allocator.Error!bool {
-        const S = checked.CodeValueShape;
-        // `opt_field` holds the value type of an optional field.
-        const Item = union(enum) { ty: Type.TypeId, opt_field: Type.TypeId, field: names.RecordFieldNameId, tag: Type.Tag };
-        var pending = std.ArrayList(Item).empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .ty = ty });
-        var at: usize = 0;
-        while (pending.pop()) |item| {
-            if (at >= words.len) return false;
-            const word = words[at];
-            at += 1;
-            const current = switch (item) {
-                .field => |name| {
-                    if (!std.mem.eql(u8, self.view.names.recordFieldLabelText(@fromBackingInt(word)), self.nameStore().recordFieldLabelText(name))) return false;
-                    continue;
-                },
-                .tag => |tag| {
-                    if (!std.mem.eql(u8, self.view.names.tagLabelText(@fromBackingInt(word)), self.nameStore().tagLabelText(tag.name))) return false;
-                    if (at >= words.len or words[at] != tag.payloads.len) return false;
-                    at += 1;
-                    continue;
-                },
-                .opt_field => |payload_ty| {
-                    if (word != @backingInt(S.opt_field)) return false;
-                    try pending.append(self.allocator, .{ .ty = payload_ty });
-                    continue;
-                },
-                .ty => |current| self.codeValueShapeType(current),
-            };
-            const shape = std.enums.fromInt(S, word) orelse return false;
-            const content = self.typeStore().get(current);
-            switch (shape) {
-                .int => {
-                    if (at >= words.len) return false;
-                    const want = words[at];
-                    at += 1;
-                    const got: u32 = switch (content) {
-                        .primitive => |primitive| switch (primitive) {
-                            .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128 => @backingInt(primitive) - @backingInt(Type.Primitive.u8),
-                            .bool,
-                            .str,
-                            .f32,
-                            .f64,
-                            .dec,
-                            .u8x16,
-                            .i8x16,
-                            .u16x8,
-                            .i16x8,
-                            .u32x4,
-                            .i32x4,
-                            .u64x2,
-                            .i64x2,
-                            => return false,
-                        },
-                        .named,
-                        .record,
-                        .tuple,
-                        .tag_union,
-                        .list,
-                        .box,
-                        .func,
-                        .erased,
-                        .zst,
-                        .hole,
-                        => return false,
-                    };
-                    if (got != want) return false;
-                },
-                .frac => {
-                    if (at >= words.len) return false;
-                    const want: Type.Primitive = if (words[at] == 1) .f64 else .f32;
-                    at += 1;
-                    if (content != .primitive or content.primitive != want) return false;
-                },
-                .dec => if (content != .primitive or content.primitive != .dec) return false,
-                .bool_ => if (!self.typeHasBuiltinOwner(current, .bool) and (content != .primitive or content.primitive != .bool)) return false,
-                .str => if (content != .primitive or content.primitive != .str) return false,
-                .list => switch (content) {
-                    .list => |elem| try pending.append(self.allocator, .{ .ty = elem }),
-                    .primitive,
-                    .named,
-                    .record,
-                    .tuple,
-                    .tag_union,
-                    .box,
-                    .func,
-                    .erased,
-                    .zst,
-                    .hole,
-                    => return false,
-                },
-                .wrap => try pending.append(self.allocator, .{ .ty = nominalExprBackingType(self.typeStore(), current) orelse return false }),
-                .recursive => if (content != .named) return false,
-                // An encoded slot's whole shape; its value comes from its encoder.
-                .encoded => return false,
-                // Only the field of a record that is optional has this shape.
-                .opt_field => return false,
-                .tuple => {
-                    if (at >= words.len or content != .tuple or content.tuple.len != words[at]) return false;
-                    at += 1;
-                    var index = content.tuple.len;
-                    while (index > 0) {
-                        index -= 1;
-                        try pending.append(self.allocator, .{ .ty = self.spanTypeAt(content.tuple, index) });
-                    }
-                },
-                .record => {
-                    if (at >= words.len) return false;
-                    const span: Type.Span = switch (content) {
-                        .record => |span| span,
-                        .zst => .empty(),
-                        .primitive,
-                        .named,
-                        .tuple,
-                        .tag_union,
-                        .list,
-                        .box,
-                        .func,
-                        .erased,
-                        .hole,
-                        => return false,
-                    };
-                    if (span.len != words[at]) return false;
-                    at += 1;
-                    var index = span.len;
-                    while (index > 0) {
-                        index -= 1;
-                        const field = self.spanFieldAt(span, index);
-                        try pending.append(self.allocator, if (field.value_ty.get()) |payload_ty| .{ .opt_field = payload_ty } else .{ .ty = field.ty });
-                        try pending.append(self.allocator, .{ .field = field.name });
-                    }
-                },
-                .tag_union => {
-                    if (at >= words.len or content != .tag_union or content.tag_union.len != words[at]) return false;
-                    at += 1;
-                    var index = content.tag_union.len;
-                    while (index > 0) {
-                        index -= 1;
-                        const tag = GuardedList.at(self.typeStore().tagSpan(content.tag_union), index);
-                        var payload = tag.payloads.len;
-                        while (payload > 0) {
-                            payload -= 1;
-                            try pending.append(self.allocator, .{ .ty = self.spanTypeAt(tag.payloads, payload) });
-                        }
-                        try pending.append(self.allocator, .{ .tag = tag });
-                    }
-                },
-            }
-        }
-        return at == words.len;
-    }
+    // The methods in lower_reify.zig.
+    const boundCodeType = LowerReify.boundCodeType;
+    pub const codeBindingOf = LowerReify.codeBindingOf;
+    const boundCodeValue = LowerReify.boundCodeValue;
+    pub const genericBoundCallIndex = LowerReify.genericBoundCallIndex;
+    const boundInstanceStep = LowerReify.boundInstanceStep;
+    const stepBoundInstance = LowerReify.stepBoundInstance;
+    pub const boundInstanceValue = LowerReify.boundInstanceValue;
+    pub const boundSlotSteps = LowerReify.boundSlotSteps;
+    pub const boundSlotShape = LowerReify.boundSlotShape;
+    pub const boundSlotType = LowerReify.boundSlotType;
+    pub const boundCodeValueWith = LowerReify.boundCodeValueWith;
+    pub const boundCodeField = LowerReify.boundCodeField;
+    pub const boundSlotValue = LowerReify.boundSlotValue;
+    pub const slotCodeValue = LowerReify.slotCodeValue;
+    pub const encodedSlotValue = LowerReify.encodedSlotValue;
+    pub const codeValueShapeType = LowerReify.codeValueShapeType;
+    pub const codeValueCall = LowerReify.codeValueCall;
+    pub const buildCodeValueDef = LowerReify.buildCodeValueDef;
+    pub const codeValueVariant = LowerReify.codeValueVariant;
+    pub const codeValueBody = LowerReify.codeValueBody;
+    pub const optionalFieldCodeValue = LowerReify.optionalFieldCodeValue;
+    pub const codeValueShapeMatches = LowerReify.codeValueShapeMatches;
+    const constantInstanceRootTable = LowerReify.constantInstanceRootTable;
+    pub const assertConstantHasNoInventory = LowerReify.assertConstantHasNoInventory;
+    pub const instancesForUse = LowerReify.instancesForUse;
+    const instancesForExpr = LowerReify.instancesForExpr;
+    const closingUseRefused = LowerReify.closingUseRefused;
+    pub const useRefusedAt = LowerReify.useRefusedAt;
+    pub const refusedCodeData = LowerReify.refusedCodeData;
+    const restoreCodeSiteAtNode = LowerReify.restoreCodeSiteAtNode;
+    const omissionInstances = LowerReify.omissionInstances;
+    pub const evidenceEdgeInstances = LowerReify.evidenceEdgeInstances;
+    const checkedEvidenceRefused = LowerReify.checkedEvidenceRefused;
+    const callableBindingSchema = LowerReify.callableBindingSchema;
+    pub const implicitInstanceTable = LowerReify.implicitInstanceTable;
+    const contractCallInstances = LowerReify.contractCallInstances;
+    const directDispatchInstances = LowerReify.directDispatchInstances;
+    const comparisonInstances = LowerReify.comparisonInstances;
 
     fn selectedHoistedConstEntry(
         self: *BodyContext,
@@ -45517,7 +44492,7 @@ const BodyContext = struct {
             // place.
             .pending, .unevaluated => {
                 if (try self.restoredConstantInstance(view, template.root, request_fn_node, use_edge)) |restored| return restored;
-                return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, root, request_fn_node, evidence, null);
+                return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, root, request_fn_node, evidence);
             },
             .discarded, .expect, .runtime => Common.invariant("callable eval binding root output a non-callable payload"),
         };
@@ -45531,7 +44506,6 @@ const BodyContext = struct {
         root: checked.CompileTimeRoot,
         request_fn_node: NodeId,
         evidence: []const SpecEvidence,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(template.root) orelse
             Common.invariant("callable eval template root had no checked entry wrapper");
@@ -45557,7 +44531,6 @@ const BodyContext = struct {
             .vector = evidence,
             .instances = .of(wrapper_instances),
         });
-        body_ctx.evidence.entered_by = entered_by;
         try body_ctx.seedSubstitution(schema, subst);
         body_ctx.frozen_sealed_emission = self.frozen_sealed_emission;
         body_ctx.frozen_type_finals = self.frozen_type_finals;
@@ -52455,7 +51428,7 @@ const BodyContext = struct {
                     proc,
                     source_fn_key,
                     request_fn_node,
-                    try self.enteredAtUse(try self.evidenceForProcedureUseAtNode(proc, record.expr, null, request_fn_node, .body_lowering), record.expr),
+                    try self.evidenceForProcedureUseAtNode(proc, record.expr, null, request_fn_node, .body_lowering),
                     instances,
                     record.recursive_reference,
                 ),
@@ -52466,7 +51439,7 @@ const BodyContext = struct {
                     proc.procedure,
                     source_fn_key,
                     request_fn_node,
-                    try self.enteredAtUse(try self.evidenceForProcedureUseAtNode(proc.procedure, record.expr, proc.root_evidence, request_fn_node, .body_lowering), record.expr),
+                    try self.evidenceForProcedureUseAtNode(proc.procedure, record.expr, proc.root_evidence, request_fn_node, .body_lowering),
                     instances,
                     record.recursive_reference,
                 ),
@@ -53480,7 +52453,7 @@ const BodyContext = struct {
         };
     }
 
-    fn checkedTypeIsClosed(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
+    pub fn checkedTypeIsClosed(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
         return !try self.view.types.rootHasIdentityVariables(ty);
     }
 
@@ -53652,7 +52625,7 @@ const BodyContext = struct {
         const edge = try self.evidenceForUseSiteAtNode(task.use_expr, task.expected_node);
         var evidence = try enterEvidenceScope(self.builder, self.evidence, scope_id, alias.expr, edge);
         const entry = try self.builder.evidence_arena.allocator().create(ScopeEntry);
-        entry.* = .{ .view = self.view, .edge = .{ .use = task.use_expr }, .use_frame = self.evidence };
+        entry.* = .{ .edge = .{ .use = task.use_expr }, .use_frame = self.evidence };
         evidence.entered_by = entry;
         const scope = self.view.templates.dispatch_scopes.items()[@backingInt(scope_id)];
         const saved = try self.allocator.create(SchemeAliasSavedScope);
@@ -53959,7 +52932,7 @@ const BodyContext = struct {
                 self.useEdge(site_expr),
             );
         }
-        const edge = try self.enteredAtUse(try self.evidenceForProcedureUseAtNode(proc, site_expr, root_evidence, request_fn_node, .body_lowering), site_expr);
+        const edge = try self.evidenceForProcedureUseAtNode(proc, site_expr, root_evidence, request_fn_node, .body_lowering);
         const slot = try self.draftFnSlotForProcedureUseAtNode(
             proc,
             try procedureUseSourceFnKey(self.view, proc),
@@ -54337,7 +53310,7 @@ const BodyContext = struct {
     /// ConstStore value. The checked source type is related to that witness
     /// here, and consumers use that representation directly instead of the
     /// source type or an incidental empty row.
-    fn storedConstRootMonoType(
+    pub fn storedConstRootMonoType(
         self: *BodyContext,
         store_view: ModuleView,
         stored: checked.StoredConstTemplate,
@@ -54384,7 +53357,7 @@ const BodyContext = struct {
     /// The value of the polymorphic constant `site` names, its compile-time
     /// root's, at the type of `request_node`: the constant's body lowered at
     /// that instance. This is the instance root's own evaluation.
-    fn lowerConstantInstanceRoot(self: *BodyContext, argument: checked.LiteralArgumentRoot, request_node: NodeId) Allocator.Error!DraftExprId {
+    fn lowerConstantInstanceRoot(self: *BodyContext, root_id: checked.ComptimeRootId, argument: checked.LiteralArgumentRoot, request_node: NodeId) Allocator.Error!DraftExprId {
         const site = argument.site;
         // The entry wrapper's evidence at the instance: the instance's type
         // is closed, so the wrapper's requirements there resolve from its
@@ -54406,9 +53379,9 @@ const BodyContext = struct {
                 const evidence = try self.deriveEdgeAtRequest(templateSchemaIn(view, &entry_template), try self.graphFunctionNode(&.{}, request_node), .body_lowering);
                 // The root's Code sites read the table of its instance
                 // (design.md "Code Instance Tables").
-                const instances = self.constantInstanceRootTable(argument);
+                const instances = self.constantInstanceRootTable(root_id, argument);
                 if (instances) |table| if (table.refused()) return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), try self.refusedCodeData());
-                return try self.lowerConstBodyAtNode(view, eval, const_ref, request_node, null, null, evidence.vector, instances, try self.instanceRootEntry(argument));
+                return try self.lowerConstBodyAtNode(view, eval, const_ref, request_node, null, null, evidence.vector, instances);
             },
             .callable_binding => {
                 for (view.callable_eval_templates.templates) |template| {
@@ -54420,7 +53393,7 @@ const BodyContext = struct {
                     // reads the table of the root's instance, as a use of
                     // the binding hands its own (design.md "Code Instance
                     // Tables").
-                    const instances = self.constantInstanceRootTable(argument);
+                    const instances = self.constantInstanceRootTable(root_id, argument);
                     if (instances) |table| if (table.refused()) return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), try self.refusedCodeData());
                     const saved_binding = self.binding_instances;
                     defer self.binding_instances = saved_binding;
@@ -54428,212 +53401,12 @@ const BodyContext = struct {
                         .table = table,
                         .forwarded_lookup = template.forwarded_lookup.get(),
                     } else null;
-                    return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, constant, request_node, evidence.vector, try self.instanceRootEntry(argument));
+                    return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, constant, request_node, evidence.vector);
                 }
                 Common.invariant("a polymorphic callable binding's root has no callable-eval template");
             },
             .hoisted_validation, .expect, .numeral_conversion, .quote_conversion, .interpolation_conversion, .repl_expr, .literal_argument => Common.invariant("a constant instance names a root that is no constant"),
         }
-    }
-
-    /// The Code instance table that instance root `argument` of this body's
-    /// module evaluates its constant with (design.md "Code Instance
-    /// Tables"): the table of the root's edge, then, for each literal
-    /// requirement the edge's scheme forwards, the forward entry its edge
-    /// names, until the requirement is the constant's own value. This is
-    /// the chain of the root's literal argument, as Boxy enters it
-    /// (`lowerLiteralChain`) and as the description step reads it
-    /// (`TableBuilder.requirementEntry`). Null where the constant's entry
-    /// wrapper has no inventory; `code_output.refused_table` where the
-    /// description step refused a table of the chain.
-    fn constantInstanceRootTable(self: *BodyContext, argument: checked.LiteralArgumentRoot) ?InstanceTableId {
-        const output = self.view.code_output;
-        var table: code_output.TableId = switch (output.edgeTable(code_output.CodeEdge.ofLiteralEdge(argument.edge)) orelse return null) {
-            .table => |table| table,
-            .refused => return .{ .view = self.view, .table = code_output.refused_table },
-        };
-        var template_view = self.builder.moduleForKeyBytes(output.tableTemplate(table).module.bytes) orelse
-            Common.invariant("an instance table serves a template of a module that is not in the lowering input");
-        var requirements = template_view.templates.templateLiteralRequirements(&template_view.templates.get(@fromBackingInt(output.tableTemplate(table).template)));
-        var index = argument.callee_requirement;
-        while (true) {
-            if (index >= requirements.len) Common.invariant("an instance root's chain names a literal requirement its scheme does not have");
-            const requirement = requirements[index];
-            index = requirement.callee_requirement;
-            const edge: code_output.CodeEdge = switch (requirement.edge) {
-                .literal => {
-                    std.debug.assert(requirement.site.kind == .constant_instance); // a constant instance root's chain ends at the constant's own value
-                    return .{ .view = self.view, .table = table };
-                },
-                .use, .node => code_output.CodeEdge.ofLiteralEdge(requirement.edge),
-                // A platform requirement, a contract call and a canonical
-                // instantiation are held by no template, so no requirement
-                // forwards through them.
-                .requirement, .derivation_call, .canonical, .implicit => Common.invariant("an instance root's chain forwards through an edge no template holds"),
-            };
-            if (codeInventories(template_view).forwardIndex(edge)) |forward| {
-                table = switch (output.entry(table, forward)) {
-                    .forward => |nested| nested,
-                    .refused => return .{ .view = self.view, .table = code_output.refused_table },
-                    .node => Common.invariant("a forward entry of an instance table holds no table"),
-                };
-                const template = output.tableTemplate(table);
-                template_view = self.builder.moduleForKeyBytes(template.module.bytes) orelse
-                    Common.invariant("an instance table serves a template of a module that is not in the lowering input");
-                requirements = template_view.templates.templateLiteralRequirements(&template_view.templates.get(@fromBackingInt(template.template)));
-                continue;
-            }
-            // An edge to a generalized local function stays in the table of
-            // the template whose body holds the function.
-            const local_scope = switch (edge) {
-                .use => |use| localScopeOfUse(template_view, use),
-                .node => null,
-                .requirement, .derivation_call, .canonical, .implicit, .literal => Common.invariant("an instance root's chain forwards through an edge no template holds"),
-            };
-            if (local_scope) |scope| {
-                requirements = template_view.templates.scopeLiteralRequirements(scope);
-                continue;
-            }
-            // Any other edge that is no forward entry reaches a template with
-            // no inventory. A template that uses one with an inventory at its
-            // own variables has an inventory too, so the constant at the end
-            // of the chain has none.
-            if (@import("builtin").mode == .debug) self.assertConstantHasNoInventory(argument);
-            return null;
-        }
-    }
-
-    /// Debug check: the constant of instance root `argument` has no
-    /// inventory.
-    fn assertConstantHasNoInventory(self: *BodyContext, argument: checked.LiteralArgumentRoot) void {
-        const view = self.builder.moduleForDigest(argument.site.module);
-        const wrapper = view.entry_wrappers.lookupByRoot(argument.site.constantRoot()) orelse
-            Common.invariant("a polymorphic constant's root has no entry wrapper");
-        std.debug.assert(codeInventories(view).inventoryOf(wrapper.template.template) == null); // a chain with no table ends at a constant with no inventory
-    }
-
-    /// The scope entry of instance root `argument`'s evaluation (design.md
-    /// "Polymorphic Constants"): the chain of edges its literal argument
-    /// takes from the root's edge to the use of the constant, innermost
-    /// last. A use in the constant's body at the constant's own variables
-    /// forwards its instance, and this chain names it, as a use of a scheme
-    /// alias names it. The body's types cannot: a variable of the scheme
-    /// that the instance's type does not reach is fixed only when the
-    /// graph is sealed (roc-lang/roc#13598).
-    fn instanceRootEntry(self: *BodyContext, argument: checked.LiteralArgumentRoot) Allocator.Error!*const ScopeEntry {
-        const arena = self.builder.evidence_arena.allocator();
-        const first = try arena.create(ScopeEntry);
-        first.* = .{ .view = self.view, .edge = argument.edge, .use_frame = .{ .scope = self.evidence.scope } };
-        var entry: *const ScopeEntry = first;
-        var index = argument.callee_requirement;
-        var scheme = self.edgeScheme(self.view, argument.edge);
-        while (true) {
-            if (index >= scheme.requirements.len) Common.invariant("an instance root's chain names a literal requirement its scheme does not have");
-            const requirement = scheme.requirements[index];
-            if (requirement.edge == .literal) {
-                std.debug.assert(requirement.site.kind == .constant_instance); // a constant instance root's chain ends at the constant's own value
-                return entry;
-            }
-            const next = try arena.create(ScopeEntry);
-            next.* = .{ .view = scheme.view, .edge = requirement.edge, .use_frame = .{ .scope = self.evidence.scope, .entered_by = entry } };
-            entry = next;
-            index = requirement.callee_requirement;
-            scheme = self.edgeScheme(scheme.view, requirement.edge);
-        }
-    }
-
-    /// `edge`, entered at use `use_expr` of this body when the use's
-    /// literal edge has arguments: the specialization it requests then
-    /// names a forwarded instance through them, as an instance root's
-    /// evaluation does (`instanceRootEntry`). The specialization's types
-    /// cannot name it where the instance has a variable that the
-    /// procedure's type does not reach (roc-lang/roc#13598).
-    fn enteredAtUse(self: *BodyContext, edge: EdgeEvidence, use_expr: CIR.Expr.Idx) Allocator.Error!EdgeEvidence {
-        if (self.view.templates.literalEdgeArgs(.{ .use = use_expr }).len == 0) return edge;
-        const entry = try self.builder.evidence_arena.allocator().create(ScopeEntry);
-        entry.* = .{ .view = self.view, .edge = .{ .use = use_expr }, .use_frame = .{ .scope = self.evidence.scope, .entered_by = self.evidence.entered_by }, .specialization = true };
-        var entered = edge;
-        entered.entered_by = entry;
-        return entered;
-    }
-
-    const EdgeScheme = struct { view: ModuleView, requirements: []const checked.LiteralRequirement };
-
-    /// The literal requirements of the scheme that literal edge `edge` of
-    /// `view` instantiates, as the edge's literal arguments are ordered.
-    fn edgeScheme(self: *BodyContext, view: ModuleView, edge: checked.LiteralEdge) EdgeScheme {
-        return switch (edge) {
-            .literal => Common.invariant("a literal requirement's own literal is no edge"),
-            .canonical => |template| templateEdgeScheme(view, template),
-            .requirement => |requirement| templateEdgeScheme(view, requirement.template),
-            // The entry wrapper an implicit edge instantiates can be in
-            // another module.
-            .implicit => |index| self.refEdgeScheme(view.templates.literalImplicitEdge(index).template),
-            .node => |node| self.evidenceTargetScheme(view, node),
-            .derivation_call => |call| self.evidenceTargetScheme(view, call.node),
-            .use => |expr| blk: {
-                // The construction of a local function whose scheme it
-                // fixes is an edge at the function expression, which names
-                // no value.
-                const ref_id = view.resolved_refs.lookupIdByExpr(expr) orelse {
-                    const scope = localScopeOfUse(view, expr) orelse Common.invariant("a literal edge's use instantiates no scheme");
-                    break :blk .{ .view = view, .requirements = view.templates.scopeLiteralRequirements(scope) };
-                };
-                break :blk switch (resolvedRecord(view, .{ .source = ref_id }).ref) {
-                    .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |proc| self.procedureEdgeScheme(proc),
-                    .platform_required_proc => |proc| self.procedureEdgeScheme(proc.procedure),
-                    .local_proc => |local| .{
-                        .view = view,
-                        .requirements = view.templates.scopeLiteralRequirements(&view.templates.dispatch_scopes.items()[@backingInt(local.dispatch_scope orelse Common.invariant("a literal edge uses a local procedure with no scheme"))]),
-                    },
-                    .top_level_const, .imported_const => |const_use| self.constEdgeScheme(const_use),
-                    .platform_required_const => |required| self.constEdgeScheme(required.const_use),
-                    // A use of a name a destructuring scheme alias binds
-                    // instantiates the declaration's lookup at the use.
-                    .local_param, .local_value, .local_mutable_version, .pattern_binder => |local| {
-                        const declaration = view.bodies.index().destructuredAliasDecl(local.binder) orelse Common.invariant("a literal edge's use instantiates no scheme");
-                        break :blk switch (view.bodies.statementData(declaration)) {
-                            .decl => |decl| self.edgeScheme(view, .{ .use = decl.expr }),
-                            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .continue_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => Common.invariant("a destructured alias binder's declaration is not a declaration"),
-                        };
-                    },
-                    .selected_hoisted_const, .platform_required_declaration, .platform_required_checked_error => Common.invariant("a literal edge's use instantiates no scheme"),
-                };
-            },
-        };
-    }
-
-    fn templateEdgeScheme(view: ModuleView, template: @FieldType(checked.LiteralEdge, "canonical")) EdgeScheme {
-        return .{ .view = view, .requirements = view.templates.templateLiteralRequirements(&view.templates.get(template)) };
-    }
-
-    fn refEdgeScheme(self: *BodyContext, template_ref: names.ProcTemplate) EdgeScheme {
-        return templateEdgeScheme(self.builder.moduleForDigest(names.procTemplateModuleDigest(template_ref)), template_ref.template);
-    }
-
-    fn procedureEdgeScheme(self: *BodyContext, proc: checked.ProcedureUseTemplate) EdgeScheme {
-        if (self.builder.callableEvalForProcedureUse(proc)) |callable_eval| {
-            return self.refEdgeScheme(callableBindingOwnerTemplate(callable_eval.view, callable_eval.template));
-        }
-        return self.refEdgeScheme(self.builder.templateRefForProcedureUse(proc));
-    }
-
-    fn constEdgeScheme(self: *BodyContext, const_use: checked.ConstUseTemplate) EdgeScheme {
-        const store_view = self.builder.moduleForId(checked.constModuleId(const_use.const_ref));
-        return switch (store_view.const_templates.get(const_use.const_ref).state) {
-            .eval_template => |eval| self.refEdgeScheme(eval.entry_template),
-            .stored_const, .reserved, .unimplemented => Common.invariant("a literal edge uses a constant with no entry procedure"),
-        };
-    }
-
-    fn evidenceTargetScheme(self: *BodyContext, view: ModuleView, node_id: static_dispatch.EvidenceNodeId) EdgeScheme {
-        const node = view.static_dispatch_plans.evidenceNode(node_id);
-        if (node.instantiation == .alias) Common.invariant("an instance root's chain enters an alias instantiation");
-        return switch (node.target.kind) {
-            .procedure => |procedure| self.refEdgeScheme(procedure.template),
-            .callable_binding => |binding| self.refEdgeScheme(callableBindingOwnerTemplate(self.builder.moduleForDigest(binding.module), binding.template)),
-            .local_proc, .structural => Common.invariant("a literal edge's evidence instantiates no procedure template"),
-        };
     }
 
     /// The stored value of the constant whose compile-time root is
@@ -54781,39 +53554,37 @@ const BodyContext = struct {
     fn restoredEdgeConstantInstance(self: *BodyContext, view: ModuleView, constant: checked.ComptimeRootId, request_node: NodeId, edge: checked.LiteralEdge) Allocator.Error!?DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(constant) orelse return null;
         const own = view.templates.constantInstanceRequirement(&view.templates.get(wrapper.template.template)) orelse return null;
+        const args = self.view.templates.literalEdgeArgs(edge);
+        if (own >= args.len) return null;
         // A forwarded instance is the literal requirement of the scope the
-        // edge is in; where that scope was entered at a use (a scheme
-        // alias's use, or the use that requested a specialization,
-        // `enteredAtUse`), or is an instance root's evaluation
-        // (`instanceRootEntry`), the entering edge names it, outward until
-        // an edge names a root. Any other scope names it by its closed type.
-        var arg_view = self.view;
-        var arg = edgeLiteralArg(self.view, edge, own) orelse return null;
+        // edge is in; where that scope was entered at a use, the use's edge
+        // names it, outward until an edge names a root. A scope a
+        // specialization entered names it by its closed type instead.
+        var arg = args[own];
         var frame = self.evidence;
         const root_id = named: {
             while (true) switch (arg) {
                 .root => |root_id| break :named root_id,
                 .forwarded => |requirement| {
                     const entry = frame.entered_by orelse return null;
-                    if (entry.specialization and try self.graph.typeIsResolved(request_node)) return null;
-                    arg = edgeLiteralArg(entry.view, entry.edge, requirement) orelse
-                        Common.invariant("a scope's use supplies fewer literal arguments than the scope forwards");
-                    arg_view = entry.view;
+                    const entry_args = self.view.templates.literalEdgeArgs(entry.edge);
+                    if (requirement >= entry_args.len) Common.invariant("a scope's use supplies fewer literal arguments than the scope forwards");
+                    arg = entry_args[requirement];
                     frame = entry.use_frame;
                 },
                 .unbound => Common.invariant("a polymorphic constant's use names an unbound instance"),
             };
         };
-        const root = arg_view.compile_time_roots.root(root_id);
+        const root = self.view.compile_time_roots.root(root_id);
         const argument = root.literal_argument orelse Common.invariant("a use's constant instance names a root that is no instance");
         const readable = switch (root.payload) {
             .fn_value, .const_node => true,
-            .pending, .unevaluated => self.builder.comptimeValueReadDeclared(arg_view, root_id),
+            .pending, .unevaluated => self.builder.comptimeValueReadDeclared(self.view, root_id),
             .discarded, .expect, .runtime => false,
         };
         if (!readable) return null;
-        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(arg_view, argument)));
-        return try self.readConstantInstanceRoot(arg_view, root_id, request_node);
+        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(self.view, argument)));
+        return try self.readConstantInstanceRoot(self.view, root_id, request_node);
     }
 
     fn lowerConstEvalTemplateUse(
@@ -54857,7 +53628,7 @@ const BodyContext = struct {
             return self.declaredComptimeValueRead(store_view, body.root, DraftTypeCell.fromGraphNode(request_node), const_use);
         }
         if (try self.restoredConstantInstance(store_view, body.root, request_node, use_edge)) |restored| return restored;
-        return try self.lowerConstBodyAtNode(store_view, eval, const_use, request_node, source_region_override, current_entry_root, evidence, instances, null);
+        return try self.lowerConstBodyAtNode(store_view, eval, const_use, request_node, source_region_override, current_entry_root, evidence, instances);
     }
 
     /// The constant's body lowered at `request_node`, with `evidence` for its
@@ -54874,7 +53645,6 @@ const BodyContext = struct {
         current_entry_root: ?EntryRoot,
         evidence: []const SpecEvidence,
         instances: ?InstanceTableId,
-        entered_by: ?*const ScopeEntry,
     ) Allocator.Error!DraftExprId {
         const body = store_view.checked_const_bodies.get(eval.body);
         const entry_template = store_view.templates.get(eval.entry_template.template);
@@ -54899,7 +53669,6 @@ const BodyContext = struct {
         // own variables, which the use's table closes (D1, Q16).
         if (instances) |table| root_evidence.instances = .of(table);
         body_ctx.evidence = rootEvidenceWithSubstitution(eval.entry_template, schema, root_evidence);
-        body_ctx.evidence.entered_by = entered_by;
         try body_ctx.seedSubstitution(schema, root_evidence.subst);
         body_ctx.source_region_override = source_region_override;
         body_ctx.current_entry_root = current_entry_root orelse .{
@@ -55314,129 +54083,7 @@ const BodyContext = struct {
         } });
     }
 
-    /// The instance table a use hands the template it names (D1): the table
-    /// the description step recorded for a closing use of this module, or,
-    /// for a forward use, the entry of the table in force that the use's
-    /// index in its holder's inventory names. Null for any other use. A
-    /// refused closing use is lowered as a crash (`closingUseRefused`), so
-    /// it never reaches here.
-    fn instancesForUse(self: *BodyContext, use: CIR.Expr.Idx) ?InstanceTableId {
-        if (self.view.code_output.edgeTable(.{ .use = use })) |closing| return switch (closing) {
-            .table => |table| .{ .view = self.view, .table = table },
-            .refused => Common.invariant("a refused closing use reached its template"),
-        };
-        // A platform's use of a function it requires reads the table of the
-        // requirement's closing use in the app (design.md "Code Instance
-        // Tables").
-        if (self.view.resolved_refs.lookupIdByExpr(use)) |id| switch (self.view.resolved_refs.ref(id)) {
-            .platform_required_proc => |required| if (required.instances.get()) |table| return self.builder.requirementInstances(table),
-            .local_param, .local_value, .local_mutable_version, .pattern_binder, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .promoted_top_level_proc => {},
-        };
-        if (self.binding_instances) |binding| if (binding.forwarded_lookup) |lookup| if (lookup == use) return binding.table;
-        const index = codeInventories(self.view).forwardIndex(.{ .use = use }) orelse return null;
-        const in_force = self.evidence.instanceTable() orelse
-            Common.invariant("a forward use was lowered with no instance table in force");
-        return switch (in_force.view.code_output.entry(in_force.table, index)) {
-            .forward => |table| .{ .view = in_force.view, .table = table },
-            .node, .refused => Common.invariant("a forward use's table entry is not a table"),
-        };
-    }
-
-    /// The instance table the use `ref` hands its template, for a body node
-    /// read in place.
-    fn instancesForExpr(self: *BodyContext, ref: ExprSite) ?InstanceTableId {
-        return self.instancesForUse(ref.useNode() orelse return null);
-    }
-
-    /// Whether the description step refused the closing use that lowering
-    /// `ref` makes, and reported it (design.md "Code Instance Tables"). The
-    /// expression is then a crash in place of the use, and its operands are
-    /// not evaluated: a call whose callee is the use, the use itself, or a
-    /// platform's use of a requirement whose closing use the app refused.
-    fn closingUseRefused(self: *BodyContext, ref: ExprSite, data: ExprData) bool {
-        const node = ref.useNode() orelse return false;
-        return switch (data) {
-            .call => |call| self.useRefusedAt(call.func),
-            .lookup_local, .lookup_external, .lookup_required, .dispatch_call, .method_eq, .type_dispatch_call => self.useRefusedAt(node),
-            .numeral, .str_from_quote, .str_segment, .str, .code_site, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => false,
-        };
-    }
-
-    fn useRefusedAt(self: *BodyContext, use: CIR.Expr.Idx) bool {
-        if (self.view.code_output.edgeTable(useEdge(self.view, use))) |closing| return closing == .refused;
-        const id = self.view.resolved_refs.lookupIdByExpr(use) orelse return false;
-        return switch (self.view.resolved_refs.ref(id)) {
-            .platform_required_proc => |required| self.builder.requirementUseRefused(required.instances.get()),
-            .local_param, .local_value, .local_mutable_version, .pattern_binder, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .promoted_top_level_proc => false,
-        };
-    }
-
-    /// The crash a refused `Code` site, identity call, input binding or
-    /// closing use lowers as. The description step reported the refusal, so
-    /// it is a checked error: evaluation that reaches it reports nothing
-    /// more.
-    fn refusedCodeData(self: *BodyContext) Allocator.Error!BodyExprData {
-        return .{ .checked_error = try self.addStringLiteral("runtime error") };
-    }
-
-    /// A `Code` site's or identity call's value, restored as a constant at
-    /// `request_node`, or a crash where the description step refused it. A
-    /// site also reads the conversion roots of the literals its walk met, so
-    /// a rejected literal is evaluated and reported though nothing runs the
-    /// function it is in.
-    fn restoreCodeSiteAtNode(
-        self: *BodyContext,
-        expr: ExprSite,
-        request_node: NodeId,
-    ) Allocator.Error!DraftExprId {
-        const node = expr.node();
-        const output = self.view.code_output;
-        // An instance site (D1): the table of the closing use that reached
-        // this specialization holds its description, in the module of that
-        // use.
-        if (codeInventories(self.view).siteIndex(node)) |index| {
-            const table = self.evidence.instanceTable() orelse
-                Common.invariant("an instance site was lowered with no instance table in force");
-            return switch (table.view.code_output.entry(table.table, index)) {
-                .node => |described| try self.restoreCodeValueAtNode(table.view, described.value, described.reads, request_node),
-                .refused => try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), try self.refusedCodeData()),
-                .forward => Common.invariant("an instance site's table entry is not a description"),
-            };
-        }
-        if (self.view.module_env.store.codeReificationSiteForNode(can.ModuleEnv.nodeIdxFrom(node))) |site| {
-            // The lambda a template returns stands for every call of the
-            // template, and each call is a site described on its own. No
-            // body that lowers runs it (`template_call` sites are leaves),
-            // so it has no description of its own.
-            if (site.kind == .template) Common.invariant("a template's returned lambda was lowered");
-            return switch (output.site(node)) {
-                .described => |described| try self.restoreCodeValueAtNode(self.view, described.value, described.reads, request_node),
-                .refused => try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), try self.refusedCodeData()),
-            };
-        }
-        return switch (output.identity(node)) {
-            .value => |value| try self.restoreCodeValueAtNode(self.view, value, &.{}, request_node),
-            .refused => try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), try self.refusedCodeData()),
-        };
-    }
-
-    /// A description in `store_view`'s const store, restored at
-    /// `request_node`, with the literal roots it reads.
-    fn restoreCodeValueAtNode(
-        self: *BodyContext,
-        store_view: ModuleView,
-        value: checked.ConstNodeId,
-        reads: []const checked.CheckedCodeRead,
-        request_node: NodeId,
-    ) Allocator.Error!DraftExprId {
-        const restored = try self.restoreConstNodeAtNode(store_view, self.view, value, request_node);
-        for (reads) |read| {
-            try self.draft.recordRestoredRootRead(restored, .{ .bytes = read.module }, read.rootId());
-        }
-        return restored;
-    }
-
-    fn restoreConstNodeAtNode(
+    pub fn restoreConstNodeAtNode(
         self: *BodyContext,
         store_view: ModuleView,
         type_view: ModuleView,
@@ -57087,7 +55734,7 @@ const BodyContext = struct {
         };
     }
 
-    fn lowerExprAtTypeCell(
+    pub fn lowerExprAtTypeCell(
         self: *BodyContext,
         checked_expr: ExprSite,
         cell: DraftTypeCell,
@@ -57191,7 +55838,7 @@ const BodyContext = struct {
     /// comparison is the invariant check itself, so it is comptime-dead
     /// outside debug builds; callers whose control flow depends on type
     /// equality call `sameType` directly.
-    fn assertSameType(self: *BodyContext, expected: Type.TypeId, actual: Type.TypeId, comptime message: []const u8) void {
+    pub fn assertSameType(self: *BodyContext, expected: Type.TypeId, actual: Type.TypeId, comptime message: []const u8) void {
         if (@import("builtin").mode == .debug and !self.sameType(expected, actual)) Common.invariant(message);
     }
 
@@ -57381,12 +56028,14 @@ const BodyContext = struct {
     fn defaultedFieldValueFromDefaultAtCell(
         self: *BodyContext,
         default: checked.CheckedFieldDefault,
+        omission: u32,
         field_cell: DraftTypeCell,
     ) Allocator.Error!?DraftExprId {
         const origin_module = default.origin() orelse return null;
         return try self.defaultedFieldValueAtCell(
             self.view.names.moduleIdentityBytes(origin_module),
             default.expr_node,
+            .{ .omission = omission },
             field_cell,
         );
     }
@@ -57395,22 +56044,31 @@ const BodyContext = struct {
     fn defaultedFieldValueFromMonoDefault(
         self: *BodyContext,
         default: Type.FieldDefault,
+        source: DefaultSource,
         field_ty: Type.TypeId,
     ) Allocator.Error!?DraftExprId {
-        return try self.defaultedFieldValueFromMonoDefaultAtCell(default, .{ .sealed = field_ty });
+        return try self.defaultedFieldValueFromMonoDefaultAtCell(default, source, .{ .sealed = field_ty });
     }
 
     fn defaultedFieldValueFromMonoDefaultAtCell(
         self: *BodyContext,
         default: Type.FieldDefault,
+        source: DefaultSource,
         field_cell: DraftTypeCell,
     ) Allocator.Error!?DraftExprId {
         return try self.defaultedFieldValueAtCell(
             self.nameStore().moduleIdentityBytes(default.module),
             default.expr_node,
+            source,
             field_cell,
         );
     }
+
+    /// What materializes a default: a construction's omission, which is a
+    /// literal edge; a derived parser's fill of a missing field, which has
+    /// none; or a construction whose field kind lowering resolved, which
+    /// checking recorded no omission for.
+    const DefaultSource = union(enum) { omission: u32, parser, construction };
 
     /// Materialize a default by lowering its declaring module's archived
     /// checked expression at the construction site's field cell—
@@ -57425,8 +56083,26 @@ const BodyContext = struct {
         self: *BodyContext,
         origin_hash: *const [32]u8,
         expr_node: u32,
+        source: DefaultSource,
         field_cell: DraftTypeCell,
     ) Allocator.Error!?DraftExprId {
+        // The table the omission passes a default with an inventory, read in
+        // the consuming body's frame before the default's root replaces it.
+        const declaring = if (moduleViewIdentityMatches(self.view, origin_hash)) self.view else self.builder.moduleForIdentityHash(origin_hash) orelse
+            Common.invariant("defaulted field's declaring module was not present in the lowering input");
+        const has_inventory = codeInventories(declaring).defaultInventoryOf(declaring.templates.defaultSchemeIndex(expr_node)) != null;
+        // A derived parser's fill of a default with an inventory has no
+        // omission edge, and the description step refused the parser for it
+        // (decision D2, `CodeInventories.refused_parsers`).
+        if (has_inventory and source == .parser) return try self.addExprWithTypeCell(field_cell, try self.refusedCodeData());
+        const instances = if (!has_inventory) null else switch (source) {
+            .omission => |omission| self.omissionInstances(omission),
+            .parser => unreachable,
+            .construction => Common.invariant("a default with a Code inventory is materialized with no omission edge"),
+        };
+        // A refused omission lowers as a crash; the description step
+        // reported it.
+        if (instances) |table| if (table.refused()) return try self.addExprWithTypeCell(field_cell, try self.refusedCodeData());
         if (moduleViewIdentityMatches(self.view, origin_hash)) {
             const default_expr = self.view.bodies.defaultExpr(expr_node) orelse
                 Common.invariant("defaulted field's default expression was not archived");
@@ -57453,7 +56129,7 @@ const BodyContext = struct {
             // lexical binder entries into its local-procedure declaration
             // contexts and trip the one-context-per-binder invariant.
             const saved_binders = try self.enterFreshBinderEnvironment(self.view.bodies.nodeCount());
-            const previous_evidence = self.enterDefaultRootEvidence();
+            const previous_evidence = self.enterDefaultRootEvidence(instances);
             defer {
                 self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
@@ -57486,7 +56162,7 @@ const BodyContext = struct {
         const saved_binders = try self.enterFreshBinderEnvironment(declaring_view.bodies.nodeCount());
         const previous_in_default_expr = self.in_default_expr;
         self.in_default_expr = true;
-        const previous_evidence = self.enterDefaultRootEvidence();
+        const previous_evidence = self.enterDefaultRootEvidence(instances);
         defer {
             self.evidence = previous_evidence;
             self.in_default_expr = previous_in_default_expr;
@@ -57520,9 +56196,10 @@ const BodyContext = struct {
     /// body therefore lowers it under an empty root frame rather than that
     /// function's frame. Returns the consuming body's chain for the caller to
     /// restore.
-    fn enterDefaultRootEvidence(self: *BodyContext) EvidenceChain {
+    fn enterDefaultRootEvidence(self: *BodyContext, instances: ?InstanceTableId) EvidenceChain {
         const previous = self.evidence;
         self.evidence = rootEvidence(self.owner_template, &.{});
+        self.evidence.instances = .of(instances);
         return previous;
     }
 
@@ -58288,7 +56965,7 @@ const BodyContext = struct {
                 break :blk try self.localExpr(read_local, field.ty);
             } else if (field_kind == .defaulted) defaulted: {
                 const default = sealedDefaultedFieldIdentity(field);
-                break :defaulted (try self.defaultedFieldValueFromMonoDefault(default, field.ty)) orelse
+                break :defaulted (try self.defaultedFieldValueFromMonoDefault(default, .construction, field.ty)) orelse
                     Common.invariant("sealed defaulted field had no archived default value");
             } else if (field_kind == .optional)
                 // An OMITTED OPTIONAL field (admitted by width absorption)
@@ -58543,10 +57220,11 @@ const BodyContext = struct {
                 break :blk try self.addExprWithTypeCell(read_cell, .{ .local = read_local });
             } else omitted: {
                 produced_fields[index] = field;
-                if (self.omittedRecordFieldDefault(checked_expr, field.name)) |default| {
+                if (self.omittedRecordFieldDefault(checked_expr, field.name)) |omitted| {
                     const value_node = field.value_ty.get() orelse field.ty;
                     break :omitted (try self.defaultedFieldValueFromDefaultAtCell(
-                        default,
+                        omitted.default,
+                        omitted.omission,
                         DraftTypeCell.fromGraphNode(value_node),
                     )) orelse
                         Common.invariant("checker-selected omitted default had no archived default value");
@@ -58557,6 +57235,7 @@ const BodyContext = struct {
                         const value_node = field.value_ty.get() orelse field.ty;
                         break :blk (try self.defaultedFieldValueFromMonoDefaultAtCell(
                             default,
+                            .construction,
                             DraftTypeCell.fromGraphNode(value_node),
                         )) orelse
                             Common.invariant("resolved defaulted field had no archived default value");
@@ -58786,14 +57465,14 @@ const BodyContext = struct {
         self: *BodyContext,
         checked_expr: ExprSite,
         field_name: names.RecordFieldNameId,
-    ) ?checked.CheckedFieldDefault {
+    ) ?struct { default: checked.CheckedFieldDefault, omission: u32 } {
         const wanted = self.nameStore().recordFieldLabelText(field_name);
         // A hoisted validation's unit result omits no field.
         const record_expr = exprSourceNode(self.view, checked_expr) orelse return null;
-        for (self.view.bodies.recordOmittedDefaultsOf(record_expr)) |omitted| {
-            const entry = self.view.bodies.recordOmittedDefault(omitted);
+        for (self.view.bodies.recordOmittedDefaultsOf(record_expr)) |*omitted| {
+            const entry = self.view.bodies.recordOmittedDefault(omitted.*);
             if (Ident.textEql(self.view.names.recordFieldLabelText(entry.field_name), wanted)) {
-                return entry.default;
+                return .{ .default = entry.default, .omission = self.view.bodies.omissionIndex(omitted) };
             }
         }
         return null;
@@ -59465,7 +58144,7 @@ const BodyContext = struct {
 
     /// `literalRootRead` with `identity`, the content-derived bytes that
     /// name the root next to its value type.
-    fn literalRootReadWith(
+    pub fn literalRootReadWith(
         self: *BodyContext,
         site: Common.LiteralRejectionSite,
         value: DraftExprId,
@@ -59519,7 +58198,7 @@ const BodyContext = struct {
         return switch (checkedExpr(self.view, expr_id).data) {
             .numeral => |node| self.view.bodies.numeralPlan(node),
             .str_from_quote => |node| self.view.bodies.quotePlan(node),
-            .interpolation => |interpolation| self.view.bodies.dispatchPlan(@backingInt(interpolation.node)),
+            .interpolation => |interpolation| self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)),
             .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("literal conversion did not point at a conversion expression"),
         };
     }
@@ -60000,7 +58679,7 @@ const BodyContext = struct {
 
     /// Forwards to the scope that owns the type store; the query itself
     /// has one implementation.
-    fn typeHasBuiltinOwner(self: *BodyContext, ty: Type.TypeId, owner: static_dispatch.BuiltinOwner) bool {
+    pub fn typeHasBuiltinOwner(self: *BodyContext, ty: Type.TypeId, owner: static_dispatch.BuiltinOwner) bool {
         return switch (methodOwnerFromType(self.typeStore(), ty) orelse return false) {
             .builtin => |actual| actual == owner,
             .nominal => false,
@@ -60351,13 +59030,46 @@ const BodyContext = struct {
         // that dispatch's graph-free classification does not describe the
         // restored value's type cell.
         if (self.restoredHoistedConstEntry(expr_id) != null) return null;
-        const expr = checkedExpr(self.view, expr_id);
-        const plan_id = switch (expr.data) {
-            .dispatch_call => |plan_node| self.view.bodies.dispatchPlan(plan_node),
-            .type_dispatch_call, .method_eq => |plan| plan,
-            // An interpolation's value is its conversion result's `Ok` payload.
-            .numeral, .str_from_quote, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return null,
-        } orelse return null;
+        const plan_node: u32 = switch (expr_id.kind()) {
+            .read => blk: {
+                const source = expr_id.node();
+                if (self.view.resolved_ref_index.rowCoercion(source) != null) return null;
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => {
+                        // `checkedExpr` reads a refused closing use as a runtime error.
+                        if (isRefusedUse(self.view, source)) return null;
+                        break :blk @backingInt(source);
+                    },
+                    .numeral, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .coerced_value => blk: {
+                const source = expr_id.node();
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .value_site => blk: {
+                const source = expr_id.node();
+                switch (self.view.bodies.openingValueSite(source).exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .code_site, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .continue_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .literal_guard => @backingInt(expr_id.literalPattern()),
+            // A bound capture plan is not keyed by its node (`boundCaptureCall`).
+            .bound_default => return try self.closedDirectGraphFreeResultType(self.view.static_dispatch_plans.plans.items()[
+                @backingInt(self.view.static_dispatch_plans.boundCaptureDefaultPlan(expr_id.boundNode()) orelse
+                    Common.invariant("a Code.Binds site had no default plan"))
+            ]),
+            .bound_encoder => return try self.closedDirectGraphFreeResultType(self.view.static_dispatch_plans.plans.items()[
+                @backingInt(self.view.static_dispatch_plans.boundCaptureEncoderPlan(expr_id.boundNode()) orelse
+                    Common.invariant("a bound capture read had no encoder plan"))
+            ]),
+            .hoisted_root, .hoisted_result, .literal_value, .literal_conversion => return null,
+        };
+        const plan_id = self.view.resolved_ref_index.dispatchPlan(plan_node) orelse return null;
         const plan = self.view.static_dispatch_plans.plans.items()[@backingInt(plan_id)];
         return try self.closedDirectGraphFreeResultType(plan);
     }
@@ -60528,7 +59240,12 @@ const BodyContext = struct {
         }
         for (frames, 0..) |*frame, i| {
             const view = self.builder.moduleForDigest(names.procTemplateModuleDigest(frame.scope.owner));
+            // A frame keeps the Code instance table it was stored with: a
+            // default's root frame holds its omission's (design.md "Code
+            // Instance Tables").
+            const instances = frame.instances;
             frame.* = try self.restoreEvidenceFrame(view, frame.scope.owner, frame.scope.lexical, frame.vector, if (i == 0) null else &frames[i - 1]);
+            frame.instances = instances;
         }
         return frames[count - 1];
     }
@@ -61283,7 +60000,12 @@ const BodyContext = struct {
         var contract: []const SpecEvidence = &.{};
         const vector = try self.deriveCheckedEvidenceVectorKeepingContract(schema, subst, site_view, refs, purpose, &contract);
         if (key) |shared| {
-            if (!evidenceVectorHasLocalProcContext(contract) and !evidenceVectorHasLocalProcContext(vector)) {
+            // The memo outlives this body: a lane keeps it for the bodies it
+            // lowers later, before the coordinator accepts this one. Evidence
+            // that names this body's state, such as a target substitution
+            // recorded in its graph, which commits only with this body, does
+            // not go in it.
+            if (evidenceVectorSelfContained(contract) and evidenceVectorSelfContained(vector)) {
                 try self.builder.site_evidence_memo.put(shared, .{ .contract = contract, .vector = vector });
             }
         }
@@ -61543,9 +60265,10 @@ const BodyContext = struct {
         site_view: ModuleView,
         node_id: static_dispatch.EvidenceNodeId,
     ) Allocator.Error!*const SpecEvidenceTarget {
-        const target = try self.enterEvidenceTarget(site_view, site_view.static_dispatch_plans.evidenceNode(node_id), false, .body_lowering);
+        const target = try self.enterEvidenceTarget(site_view, node_id, false, .body_lowering);
         try self.runCheckedEvidenceRefs(site_view, .{
             .refs = target.refs,
+            .params_view = target.params_view,
             .params = .{ .each = target.params },
             .out = target.nested,
             .owner = .root,
@@ -61939,45 +60662,6 @@ const BodyContext = struct {
         } };
         try self.draft.recorded_target_substitutions.append(self.draft.allocator, recorded);
         return .{ .recorded = recorded };
-    }
-
-    /// The Code instance table of evidence edge `node_id` of `site_view`
-    /// (design.md "Code Instance Tables"): a closed edge's own table, or,
-    /// for an edge at the variables of the template whose body holds it, the
-    /// entry of the table in force that its index in the template's
-    /// inventory names. Null where the node's target has no inventory.
-    fn evidenceEdgeInstances(self: *BodyContext, site_view: ModuleView, node_id: static_dispatch.EvidenceNodeId) ?InstanceTableId {
-        if (site_view.code_output.edgeTable(.{ .node = node_id })) |closing| return switch (closing) {
-            .table => |table| .{ .view = site_view, .table = table },
-            // The edge's target lowers as a crash where it is reached.
-            .refused => .{ .view = site_view, .table = code_output.refused_table },
-        };
-        const index = codeInventories(site_view).forwardIndex(.{ .node = node_id }) orelse return null;
-        const in_force = self.evidence.instanceTable() orelse
-            Common.invariant("a forward evidence edge was materialized with no instance table in force");
-        return switch (in_force.view.code_output.entry(in_force.table, index)) {
-            .forward => |table| .{ .view = in_force.view, .table = table },
-            .node, .refused => Common.invariant("a forward evidence edge's table entry is not a table"),
-        };
-    }
-
-    /// Whether the method a `direct` checked evidence reference selects was
-    /// refused (Q17): the key is the method of requirement `param`, whose
-    /// names are `params_view`'s, at the owner of the reference's
-    /// dispatcher. Evidence derived from a type reads the same refusal
-    /// (`findMethodTargetByNameFromStore`), so both give `checked_error`.
-    fn checkedEvidenceRefused(
-        self: *BodyContext,
-        site_view: ModuleView,
-        ref: static_dispatch.CheckedEvidence,
-        params_view: ModuleView,
-        param: static_dispatch.EvidenceParamRecord,
-    ) bool {
-        // A dispatcher with no nominal head has no owner whose registry a
-        // refusal names, as for evidence derived from a type
-        // (`methodOwnerFromNode`).
-        const owner = checkedMethodOwner(site_view, ref.dispatcher_ty) orelse return false;
-        return self.builder.declaredMethodRefused(site_view.names, owner, params_view.names.methodNameText(param.method));
     }
 
     fn evidenceVectorCarriesCheckedContract(vector: []const SpecEvidence) bool {
@@ -64165,21 +62849,12 @@ const BodyContext = struct {
 
     /// The scope a computed callable's binding owns: its root's entry
     /// wrapper, which instantiates the binding's types.
-    fn callableBindingOwnerTemplate(view: ModuleView, template_id: checked.CallableEvalTemplateId) names.ProcTemplate {
+    pub fn callableBindingOwnerTemplate(view: ModuleView, template_id: checked.CallableEvalTemplateId) names.ProcTemplate {
         const raw = @backingInt(template_id);
         if (raw >= view.callable_eval_templates.templates.len) Common.invariant("callable binding method named a missing checked template");
         const wrapper = view.entry_wrappers.lookupByRoot(view.callable_eval_templates.templates[raw].root) orelse
             Common.invariant("callable binding method root had no checked entry wrapper");
         return wrapper.template;
-    }
-
-    /// The scheme of a method bound to a computed callable: its entry
-    /// wrapper's, as a use of the binding by name reads it. The binding is a
-    /// value, so a use in its own module instantiates nothing. A use in
-    /// another module instantiates each variable that the value's type leaves
-    /// open, and its edge records a substitution of this scheme.
-    fn callableBindingSchema(view: ModuleView, binding: static_dispatch.CallableBindingTarget) SchemeRequirements {
-        return templateSchemaIn(view, &view.templates.get(callableBindingOwnerTemplate(view, binding.template).template));
     }
 
     /// The callee of a dispatch to a method bound to a computed callable:
@@ -64203,30 +62878,6 @@ const BodyContext = struct {
         // dispatch supplies it, as a read of the binding does.
         const edge = try self.deriveTargetEdge(&target_ctx, self.methodTargetSchema(lookup), evidence_source);
         return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .value_fn_node = if (at_request == target_root_node) request_fn_node else target_root_node, .evidence = edge.vector, .instances = .of(instances) } };
-    }
-
-    /// The table of a call the compiler makes of `lookup`'s target by the
-    /// type of a value (Q17): the description step's table of `method` at
-    /// the request's first parameter, or null where the target has no
-    /// inventory.
-    fn implicitInstanceTable(
-        self: *BodyContext,
-        lookup: MethodLookup,
-        method: code_analyses.DescriptorMethod,
-        request_fn_node: NodeId,
-    ) Allocator.Error!?InstanceTableId {
-        const template: names.ProcTemplate = switch (lookup.target.kind) {
-            .procedure => |procedure| procedure.template,
-            .callable_binding => |binding| callableBindingOwnerTemplate(lookup.view, binding.template),
-            .local_proc, .structural => return null,
-        };
-        const template_view = self.builder.moduleForDigest(names.procTemplateModuleDigest(template));
-        if (codeInventories(template_view).inventoryOf(template.template) == null) return null;
-        const request_fn = try self.graph.functionNodes(request_fn_node);
-        if (request_fn.args.len == 0) Common.invariant("a descriptor method's request takes no owner");
-        const owner = (try self.specializationLookupTypeForNode(request_fn.args[0])) orelse
-            Common.invariant("the owner type of a call the compiler makes of a descriptor method is open at the call");
-        return self.builder.implicitInstanceTable(method, self.typeStore().equalityDigest(self.nameStore(), owner));
     }
 
     /// The procedure callee a call of `slot` names. A computed callable's
@@ -64754,27 +63405,6 @@ const BodyContext = struct {
         );
     }
 
-    /// The Code instance table of the contract call `anchor` names
-    /// (design.md "Code Instance Tables"): the table of its edge, keyed by
-    /// the call's own contract and node. A contract call is closed, so the
-    /// table is the edge's own.
-    fn contractCallInstances(anchor: CheckedCodecContractAnchor) MethodInstances {
-        const plans = anchor.view.static_dispatch_plans;
-        const call = plans.generated_codec_derivations.items()[@backingInt(anchor.derivation)].callsSlice(plans)[anchor.call_index];
-        const node = switch (call.resolution) {
-            .callable => |node| node,
-            .structural, .pending, .checked_error, .forwarded => Common.invariant("a codec call's target is no evidence node"),
-        };
-        const closing = anchor.view.code_output.edgeTable(.{ .derivation_call = .{ .derivation = anchor.derivation, .node = node } }) orelse return .none;
-        return .{
-            .table = switch (closing) {
-                .table => |table| .{ .view = anchor.view, .table = table },
-                // The target lowers as a crash where it is reached.
-                .refused => .{ .view = anchor.view, .table = code_output.refused_table },
-            },
-        };
-    }
-
     /// Format methods with ordinary values and callable arguments need no
     /// enclosing codec contract. Generated writer arguments retain their own
     /// prepared calls; the method's checked callable and evidence fully
@@ -65060,15 +63690,6 @@ const BodyContext = struct {
                 break :blk try self.callableBindingMethodCallee(lookup, binding, request_fn_node, evidence_source, self.directDispatchInstances(plan));
             },
             .structural => Common.invariant("direct checked call targeted a structural derivation"),
-        };
-    }
-
-    /// The Code instance table a direct dispatch passes its target: the
-    /// table of its node's edge (design.md "Code Instance Tables").
-    fn directDispatchInstances(self: *BodyContext, plan: static_dispatch.StaticDispatchCallPlan) ?InstanceTableId {
-        return switch (plan.resolution) {
-            .direct_closed, .direct_parametric => |direct| self.evidenceEdgeInstances(self.view, direct.evidence),
-            .direct_pending, .evidence_dependent, .structural, .checked_error, .@"unreachable" => Common.invariant("a direct dispatch's plan names no direct target"),
         };
     }
 
@@ -67155,7 +65776,7 @@ const BodyContext = struct {
         } } };
     }
 
-    fn functionType(self: *BodyContext, arg_tys: []const Type.TypeId, ret_ty: Type.TypeId) Allocator.Error!Type.TypeId {
+    pub fn functionType(self: *BodyContext, arg_tys: []const Type.TypeId, ret_ty: Type.TypeId) Allocator.Error!Type.TypeId {
         return try self.typeStore().add(.{ .func = .{
             .args = try self.typeStore().addSpan(arg_tys),
             .ret = ret_ty,
@@ -68365,6 +66986,7 @@ const BodyContext = struct {
         const value = (try self.defaultedFieldValueAtCell(
             self.nameStore().moduleIdentityBytes(default.module),
             default.expr_node,
+            .parser,
             DraftTypeCell.fromGraphNode(field_node),
         )) orelse Common.invariant("structural parser field default had no archived expression");
         try self.draft.prepared_field_defaults.append(self.allocator, .{
@@ -71104,7 +69726,7 @@ const BodyContext = struct {
                 Common.invariant("frozen parser emission had no prepared field-default table");
             break :blk prepared.take(default, field_ty) orelse
                 Common.invariant("frozen parser emission demanded an unprepared defaulted-field value");
-        } else (try self.defaultedFieldValueFromMonoDefault(default, field_ty)) orelse
+        } else (try self.defaultedFieldValueFromMonoDefault(default, .parser, field_ty)) orelse
             Common.invariant("defaulted record parse finish had no archived default to materialize");
         const present_field = try self.localExpr(payload_local, payload_ty);
         const presence_word = recordPresenceWordIndex(field_index);
@@ -71642,17 +70264,6 @@ const BodyContext = struct {
             .node = node,
             .planned = .{ .method = .{ .callee = try self.preparedCallee(callee), .lookup = lookup } },
         });
-    }
-
-    /// Where a component method a derived comparison or hash calls finds
-    /// its Code instance table: the call the compiler makes of `is_eq` or
-    /// `to_hash` by the component's type (Q17).
-    fn comparisonInstances(mode: DraftStructuralDerivationMode) MethodInstances {
-        return .{ .implicit = switch (mode) {
-            .equality => .is_eq,
-            .hash => .to_hash,
-            .tag_discriminant => Common.invariant("tag-discriminant equality requested a structural method call"),
-        } };
     }
 
     /// The callable of a component method at the component type `node`.
@@ -79974,7 +78585,8 @@ fn fieldAccessAnySegmentOptional(view: ModuleView, segments: CIR.Expr.FieldAcces
     return false;
 }
 
-fn checkedPayload(view: ModuleView, checked_ty: checked.CheckedTypeId) checked.CheckedTypePayload {
+/// The checked type payload of `checked_ty`.
+pub fn checkedPayload(view: ModuleView, checked_ty: checked.CheckedTypeId) checked.CheckedTypePayload {
     return view.types.payload(checked_ty);
 }
 
@@ -80054,7 +78666,8 @@ fn checkedNestedSite(view: ModuleView, nested: anytype) checked.NestedProcSite {
     Common.invariant("stored nested function referenced a missing checked nested site");
 }
 
-fn checkedBinderType(view: ModuleView, binder: BinderId) checked.CheckedTypeId {
+/// The checked type of `binder`.
+pub fn checkedBinderType(view: ModuleView, binder: BinderId) checked.CheckedTypeId {
     if (@backingInt(binder) >= view.bodies.nodeCount()) Common.invariant("stored function capture binder was outside its module's nodes");
     return view.bodies.patternType(binder);
 }
@@ -80159,18 +78772,6 @@ fn specializedLiteralKind(site: Common.LiteralRejectionSite) checked.LiteralArgu
     };
 }
 
-/// The identity of the root of a generic bound call at the closing use
-/// whose instance table is `table`: the call and the table.
-fn boundRootIdentity(module: checked.ModuleId, call: ExprSite, table: InstanceTableId) [32]u8 {
-    var hasher = TypeDigestHasher.init();
-    hasher.update("roc.monotype.bound-root.v1");
-    hasher.update(&module.bytes);
-    hashU32(&hasher, call.rawNode() orelse Common.invariant("a generic bound call had no CIR node"));
-    hasher.update(&table.view.key.bytes);
-    hashU32(&hasher, @backingInt(table.table));
-    return hasher.finalResult();
-}
-
 /// Content bytes identifying a procedure-use root: the module it was
 /// requested from, the request's kind and checked source site, and the
 /// procedure binding's declared function type key.
@@ -80198,14 +78799,6 @@ fn callableBindingEntryIdentity(module: names.CheckedModuleDigest, template: che
         hashU32(&hasher, @backingInt(table.table));
     }
     return hasher.finalResult();
-}
-
-/// Whether two optional Code instance tables are the same table: the same
-/// module and the same table in its code output.
-fn sameOptionalInstanceTable(left: ?InstanceTableId, right: ?InstanceTableId) bool {
-    const l = left orelse return right == null;
-    const r = right orelse return false;
-    return moduleBytesEqual(l.view.key.bytes, r.view.key.bytes) and l.table == r.table;
 }
 
 /// The canonical key of the function type a procedure use requests, read
@@ -80242,7 +78835,8 @@ fn procedureUseRootIdentity(request: checked.RootRequest, source_fn_key: names.T
     return hasher.finalResult();
 }
 
-fn hashU32(hasher: *TypeDigestHasher, value: u32) void {
+/// Add `value` to `hasher`.
+pub fn hashU32(hasher: *TypeDigestHasher, value: u32) void {
     const little = std.mem.nativeToLittle(u32, value);
     hasher.update(std.mem.asBytes(&little));
 }
@@ -80252,20 +78846,6 @@ fn hostedTemplate(hosted: anytype) names.ProcTemplate {
     if (Hosted == names.ProcTemplate) return hosted;
     if (Hosted == Ast.HostedFn) return hosted.template;
     @compileError("unsupported hosted function payload");
-}
-
-/// The static-dispatch owner of checked type `ty` of `view`, in `view`'s
-/// names. Aliases are transparent, as in `BodyContext.methodOwnerFromNode`.
-fn checkedMethodOwner(view: ModuleView, ty: checked.CheckedTypeId) ?static_dispatch.MethodOwner {
-    var current = ty;
-    while (true) switch (view.types.payload(current)) {
-        .alias => |alias| current = alias.backing,
-        .nominal => |nominal| {
-            if (builtinOwner(nominal.builtin)) |owner| return .{ .builtin = owner };
-            return .{ .nominal = .{ .module = nominal.origin_module, .source_decl = nominal.source_decl } };
-        },
-        .pending, .err, .flex, .rigid, .record, .tuple, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => return null,
-    };
 }
 
 fn methodOwnerFromType(types: *const Type.Store, ty: Type.TypeId) ?static_dispatch.MethodOwner {
@@ -80464,7 +79044,8 @@ fn codecRepresentationDecided(graph: *InstGraph, kind: CodecRepresentationKind, 
     };
 }
 
-fn builtinOwner(builtin: ?checked.CheckedBuiltinNominal) ?static_dispatch.BuiltinOwner {
+/// The method owner of a builtin nominal type, or null.
+pub fn builtinOwner(builtin: ?checked.CheckedBuiltinNominal) ?static_dispatch.BuiltinOwner {
     return switch (builtin orelse return null) {
         .bool => .bool,
         .str => .str,
@@ -80530,7 +79111,8 @@ fn branchCount(view: ModuleView, branches: MatchBranches) usize {
     return count;
 }
 
-fn moduleBytesEqual(a: [32]u8, b: [32]u8) bool {
+/// Whether two module digests are the same.
+pub fn moduleBytesEqual(a: [32]u8, b: [32]u8) bool {
     return std.mem.eql(u8, a[0..], b[0..]);
 }
 
@@ -80648,7 +79230,8 @@ const CheckedTemplateAddress = struct {
     template: names.CheckedProcedureTemplateId,
 };
 
-fn checkedTypeAddress(view: ModuleView, checked_ty: checked.CheckedTypeId) CheckedTypeAddress {
+/// The address of `checked_ty` across modules.
+pub fn checkedTypeAddress(view: ModuleView, checked_ty: checked.CheckedTypeId) CheckedTypeAddress {
     return .{
         .module = view.lowering_module orelse
             Common.invariant("checked module view was read before its lowering module id was seeded"),

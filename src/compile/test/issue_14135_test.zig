@@ -115,6 +115,7 @@ fn runProbe(lowered: *const lir.CheckedPipeline.LoweredProgram, form: usize, n: 
         &program.layouts,
         static_strings.view(),
         &counting.ops,
+        .fall_back,
     );
     defer interpreter.deinit();
     if (static_data) |*data| {

@@ -10,6 +10,7 @@ const types = @import("types");
 const collections = @import("collections");
 const dependencies = @import("checking_dependencies.zig");
 const copy_import = @import("copy_import.zig");
+const reify_interface = @import("reify_interface.zig");
 const canonical_type_keys = @import("canonical_type_keys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -129,6 +130,7 @@ pub fn complete(env: *ModuleEnv, scope: *const dependencies.Scope, published: *c
     const dependency = &env.checking_dependency;
     if (env.module_role == .builtin) {
         // Its complete content identity is its checking contract.
+        reify_interface.assertBuiltinHasNoReifyFacts(env);
         dependency.owners.deinit(env.gpa);
         dependency.owners = .{};
         dependency.owners = try scope.copyOwners(env.gpa);
@@ -145,6 +147,7 @@ pub fn complete(env: *ModuleEnv, scope: *const dependencies.Scope, published: *c
         dependencies.hashU32(&hasher, @intFromBool(env.defInvokes(def)));
         dependencies.hashU32(&hasher, @intFromBool(env.callableAllowsStoredConst(def)));
         try dependencies.hashBytes(&hasher, if (env.diagnosticHostedReturn(def)) |origin| env.getIdent(origin) else "");
+        try reify_interface.hashDefinition(&hasher, env, def);
     }
     dependencies.hashU32(&hasher, @intCast(published.defaults.items.len));
     if (published.defaults.items.len != 0) {
@@ -402,19 +405,27 @@ const Publication = struct {
             const constraint = self.env.types.getStaticDispatchConstraintAt(requirement.constraint_index);
             // These roots share the binding's one copy map, preserving evidence
             // identities that are not reachable from the ordinary callable root.
-            const fn_var = try self.ty(constraint.fn_var);
+            _ = try self.ty(constraint.fn_var);
+            if (constraint.openRowValue()) |row_value| _ = try self.ty(row_value);
             try self.value(constraint.fn_name);
             try self.value(constraint.origin);
             try self.value(requirement.requires_instantiation);
             try self.value(requirement.is_synthetic);
             try self.value(requirement.validation_only);
             if (!first_publication) continue;
-            // An importer places its own copy of the relation, so provenance
-            // that names this module's expressions stays here.
-            var published = constraint;
-            published.fn_var = fn_var;
-            published.fn_name = try self.projected.idents.insert(self.env.gpa, base.Ident.for_text(self.env.getIdent(constraint.fn_name)));
-            published.provenance = .{};
+            // The copy names only the interface's store, and drops provenance
+            // that names this module's expressions.
+            const published = try copy_import.copyConstraint(
+                &self.env.types,
+                &self.projected.types,
+                constraint,
+                &self.copied,
+                &self.finished,
+                .of(self.env),
+                .ofInterface(&self.projected, self.env.gpa),
+                self.env.gpa,
+                .keep,
+            );
             const range = try self.projected.types.appendStaticDispatchConstraints(&.{published});
             _ = try self.projected.codec_requirements.append(self.env.gpa, .{
                 .node_idx = @backingInt(node_id),

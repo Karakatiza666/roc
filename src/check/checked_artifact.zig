@@ -2030,7 +2030,7 @@ const CompileTimeRequestScheduler = struct {
         const node_id: ?static_dispatch.EvidenceNodeId = switch (edge) {
             .node => |id| id,
             .derivation_call => |call| call.node,
-            .literal, .use, .pattern_base, .requirement, .canonical, .implicit => null,
+            .literal, .use, .pattern_base, .requirement, .canonical, .implicit, .omission => null,
         };
         if (node_id) |id| switch (self.static_dispatch_plans.evidenceNode(id).target.kind) {
             .procedure => |procedure| try self.addTemplateFact(procedure.template),
@@ -2058,6 +2058,7 @@ const CompileTimeRequestScheduler = struct {
                 if (default.artifact.eql(self.artifact_key.digest())) {
                     try self.readValueRefFacts(self.procedure_templates.defaultScheme(default.expr_node).value_refs);
                 }
+            },
             // The call the compiler makes of a method bound to a
             // polymorphic callable binding reads the binding, as a dispatch
             // edge to it does.
@@ -9986,11 +9987,14 @@ pub const CheckedTypeSubstitution = struct {
     /// type of the scope holding the instantiation stays the type it is.
     reached: ?*SubstitutionReach = null,
 
-    /// Every formal is a flex or rigid variable, an alias a platform
-    /// requirement names one by, or a record or tag union of a scheme that a
-    /// use has a whole type for (`RowInstanceRelation`), so every formal
-    /// varies by use (`CheckedTypeStoreView.rootVariesByUse`). `formals` and
-    /// `actuals` must outlive the substitution.
+    /// A formal is a flex or rigid variable, an alias a platform requirement
+    /// names one by, or a record or tag union of a scheme that a use has a
+    /// whole type for (`RowInstanceRelation`). The formals of an imported or
+    /// builtin type application are its solved arguments, which can be any
+    /// type. A formal that reaches no variable must have an actual that reaches
+    /// none: the two are the same type, and no root matches it. Every other
+    /// formal varies by use (`CheckedTypeStoreView.rootVariesByUse`).
+    /// `formals` and `actuals` must outlive the substitution.
     pub fn init(
         allocator: Allocator,
         formals: []const CheckedTypeId,
@@ -10036,7 +10040,11 @@ pub const CheckedTypeSubstitution = struct {
             switch (store.rootIdentity(formal)) {
                 .unsettled, .reaches => {},
                 .tag_tail => self.binds_tag_tails = true,
-                .free => unreachable, // every formal varies by use
+                // No root matches it (`init`).
+                .free => {
+                    std.debug.assert(store.rootIdentity(actual) != .reaches);
+                    continue;
+                },
             }
             const entry = try bound.getOrPut(self.images.allocator, store.identityOrigin(formal));
             if (!entry.found_existing) entry.value_ptr.* = actual;
@@ -14815,6 +14823,7 @@ fn lookupTargetOf(
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -14905,6 +14914,7 @@ pub fn lookupTargetInReach(
         .e_derived_method,
         .e_return,
         .e_break,
+        .e_continue,
         .e_for,
         .e_hosted_lambda,
         .e_run_low_level,
@@ -15001,6 +15011,7 @@ pub fn foreignModule(view: ImportedModuleView, lookup: code_reifier.ForeignLooku
             .callable_eval_templates = view.callable_eval_templates,
             .entry_wrappers = view.entry_wrappers,
             .const_bodies = view.checked_const_bodies,
+            .compile_time_roots = view.compile_time_roots,
             .top_level_values = view.top_level_values,
             .method_registry = view.method_registry,
         },
@@ -15934,8 +15945,17 @@ const TemplateIteratorRefs = struct {
     bound_call_spans: []artifact_serialize.Span = &.{},
     bound_calls: []CIR.Expr.Idx = &.{},
     bound_call_scopes: []DispatchScope = &.{},
+    /// Each expression a template body visits, grouped per template, with
+    /// the scope that holds it: the sites of type occurrences at the
+    /// variables of a scheme (`ImplicitEdgeScan`).
+    type_site_spans: []artifact_serialize.Span = &.{},
+    type_sites: []CIR.Expr.Idx = &.{},
+    type_site_scopes: []DispatchScope = &.{},
 
     fn deinit(self: *TemplateIteratorRefs, allocator: Allocator) void {
+        allocator.free(self.type_site_spans);
+        allocator.free(self.type_sites);
+        allocator.free(self.type_site_scopes);
         allocator.free(self.bound_call_spans);
         allocator.free(self.bound_calls);
         allocator.free(self.bound_call_scopes);
@@ -16173,10 +16193,15 @@ fn sealCheckedProcedureTemplateRefs(
     for (module.moduleEnvConst().store.codeReificationSites()) |site| {
         if (site.bound_call == can.NodeStore.CodeReificationSite.no_bound_call or site.bound_reads != .sites_only) continue;
         if (bodies.index().nodeKind(site.bound_call) != .expr) continue;
+        const site_expr: CIR.Expr.Idx = @fromBackingInt(site.node_idx);
         // A site that no body reaches is inside an expression that checking
         // replaced with a runtime error after the call bound the site, so
-        // that call is no call any more.
-        if (!bodies.index().reachesExpr(@fromBackingInt(site.node_idx))) continue;
+        // that call is no call any more. A site that checking replaced
+        // itself (a where clause of the call's callee that the site's type
+        // does not satisfy) is no code site: it keeps the reported error,
+        // and the description walk reads no site there, so it binds
+        // nothing.
+        if (!bodies.index().isCodeSite(site_expr) or !bodies.index().reachesExpr(site_expr)) continue;
         try bound_call_set.put(site.bound_call, {});
     }
     {
@@ -16299,6 +16324,12 @@ fn sealCheckedProcedureTemplateRefs(
     errdefer bound_call_pool.deinit(allocator);
     var bound_call_scope_pool = std.ArrayList(DispatchScope).empty;
     errdefer bound_call_scope_pool.deinit(allocator);
+    const type_site_spans = try allocator.alloc(artifact_serialize.Span, templates.templates.items().len);
+    errdefer allocator.free(type_site_spans);
+    var type_site_pool = std.ArrayList(CIR.Expr.Idx).empty;
+    errdefer type_site_pool.deinit(allocator);
+    var type_site_scope_pool = std.ArrayList(DispatchScope).empty;
+    errdefer type_site_scope_pool.deinit(allocator);
 
     var staged_pool = std.ArrayList(StagedLambdaRefs).empty;
     errdefer staged_pool.deinit(allocator);
@@ -16460,6 +16491,8 @@ fn sealCheckedProcedureTemplateRefs(
         try dispatch_ref_scope_pool.appendSlice(allocator, collector.dispatch_ref_scopes.items);
         try iterator_scope_pool.appendSlice(allocator, collector.iterator_ref_scopes.items);
         try scheme_use_scope_pool.appendSlice(allocator, collector.scheme_use_scopes.items);
+        type_site_spans[template_index] = try artifact_serialize.appendSpan(artifact_serialize.Span, CIR.Expr.Idx, &type_site_pool, allocator, collector.type_sites.items);
+        try type_site_scope_pool.appendSlice(allocator, collector.type_site_scopes.items);
         bound_call_spans[template_index] = .{ .start = @intCast(bound_call_pool.items.len), .len = @intCast(collector.bound_hits.items.len) };
         for (collector.bound_hits.items) |hit| {
             try bound_call_pool.append(allocator, hit.expr);
@@ -16594,6 +16627,9 @@ fn sealCheckedProcedureTemplateRefs(
         .bound_call_spans = bound_call_spans,
         .bound_calls = try bound_call_pool.toOwnedSlice(allocator),
         .bound_call_scopes = try bound_call_scope_pool.toOwnedSlice(allocator),
+        .type_site_spans = type_site_spans,
+        .type_sites = try type_site_pool.toOwnedSlice(allocator),
+        .type_site_scopes = try type_site_scope_pool.toOwnedSlice(allocator),
     };
 }
 
@@ -21229,7 +21265,7 @@ const EvidencePass = struct {
             if (self.site_seen.contains(site_key)) continue;
             self.current_chain = &.{};
             if (try self.evidenceRefsForRecord(record_idx, .commit)) |spans| {
-                try self.site_seen.put(site_key, {});
+                try self.site_seen.put(site_key, self.currentPosition());
                 try self.site_evidence.append(self.allocator, .{
                     .key = site_key,
                     .start = spans.refs.start,
@@ -21242,7 +21278,7 @@ const EvidencePass = struct {
             const record = module_env.scheme_uses.items()[record_idx];
             const pairs = module_env.scheme_use_pairs.items()[record.pairs_start .. record.pairs_start + record.pairs_len];
             const subst = try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), pairs, &.{});
-            try self.site_seen.put(site_key, {});
+            try self.site_seen.put(site_key, self.currentPosition());
             try self.site_evidence.append(self.allocator, .{
                 .key = site_key,
                 .start = 0,
@@ -21633,6 +21669,10 @@ const CheckedTemplateRefCollector = struct {
     iterator_ref_scopes: std.ArrayList(DispatchScope),
     scheme_use_sites: std.ArrayList(CollectedSchemeUseSite),
     scheme_use_scopes: std.ArrayList(DispatchScope),
+    /// Each visited expression with the scope that holds it, for the scan
+    /// of type occurrences at a scheme's variables (`ImplicitEdgeScan`).
+    type_sites: std.ArrayList(CIR.Expr.Idx) = .empty,
+    type_site_scopes: std.ArrayList(DispatchScope) = .empty,
     scope_sites: std.ArrayList(CollectedScopeConstructionSite),
     omission_sites: std.ArrayList(CollectedOmissionSite),
     specialization_relations: std.ArrayList(SpecializationInterfaceRelation),
@@ -21724,6 +21764,8 @@ const CheckedTemplateRefCollector = struct {
         self.iterator_ref_scopes.deinit(self.allocator);
         self.scheme_use_sites.deinit(self.allocator);
         self.scheme_use_scopes.deinit(self.allocator);
+        self.type_sites.deinit(self.allocator);
+        self.type_site_scopes.deinit(self.allocator);
         self.scope_sites.deinit(self.allocator);
         self.omission_sites.deinit(self.allocator);
         self.specialization_relations.deinit(self.allocator);
@@ -21744,6 +21786,8 @@ const CheckedTemplateRefCollector = struct {
         self.iterator_ref_scopes.clearRetainingCapacity();
         self.scheme_use_sites.clearRetainingCapacity();
         self.scheme_use_scopes.clearRetainingCapacity();
+        self.type_sites.clearRetainingCapacity();
+        self.type_site_scopes.clearRetainingCapacity();
         self.scope_sites.clearRetainingCapacity();
         self.omission_sites.clearRetainingCapacity();
         self.specialization_relations.clearRetainingCapacity();
@@ -21983,6 +22027,10 @@ const CheckedTemplateRefCollector = struct {
         }
         // The scope stays pushed until every child has been collected.
         if (local_scheme != null) try self.work.append(self.allocator, .pop_scope);
+        // A generalized lambda's own type is over its own scheme's
+        // variables, so it is in the scope it opens.
+        try self.type_sites.append(self.allocator, expr_id);
+        try self.type_site_scopes.append(self.allocator, self.currentScope());
 
         // A value site a call binds runs its expression here, and its
         // encoder, at a `Code.Binds` position, runs where the call binds it.
@@ -22885,11 +22933,6 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The literal arguments of each contract call edge, by derivation and
     /// then evidence node, ascending.
     literal_derivation_edges: collections.SafeList(LiteralDerivationEdgeEntry) = .{},
-    /// The literal arguments of each polymorphic constant's canonical
-    /// instantiation, by its entry wrapper's template, ascending
-    /// (`canonicalEdgeArgs`). Boxy's canonical frame derives them from its
-    /// types; Monotype names them by this edge (roc-lang/roc#13598).
-    literal_canonical_edges: collections.SafeList(LiteralEdgeEntry) = .{},
     /// The edge of each platform requirement with a sealed solution, by
     /// requires index, ascending.
     literal_requirement_edges: collections.SafeList(LiteralRequirementEdge) = .{},
@@ -22936,7 +22979,6 @@ pub const CheckedProcedureTemplateTable = struct {
         omission_defaults: SerializedSlice(OmissionDefault) = .{},
         literal_pattern_base_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_derivation_edges: SerializedSlice(LiteralDerivationEdgeEntry) = .{},
-        literal_canonical_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_requirement_edges: SerializedSlice(LiteralRequirementEdge) = .{},
         literal_implicit_edges: SerializedSlice(LiteralImplicitEdge) = .{},
         literal_requirement_subst_pool: SerializedSlice(CheckedTypeId) = .{},
@@ -23489,14 +23531,6 @@ pub const CheckedProcedureTemplateTable = struct {
         return self.literal_edge_args_pool.items()[found.args.start .. found.args.start + found.args.len];
     }
 
-    /// The literal arguments of the canonical instantiation of the
-    /// polymorphic constant whose entry wrapper is `template`, in its
-    /// literal requirement order.
-    pub fn canonicalEdgeArgs(self: *const CheckedProcedureTemplateTable, template: canonical.CheckedProcedureTemplateId) []const LiteralArgSource {
-        const found = artifact_serialize.binarySearchByKey(LiteralEdgeEntry, u32, self.literal_canonical_edges.items(), @backingInt(template), literalEdgeEntryOrder) orelse return &.{};
-        return self.literal_edge_args_pool.items()[found.args.start .. found.args.start + found.args.len];
-    }
-
     /// The edge of platform requirement `requires_idx`, or null where its
     /// solution was not sealed.
     pub fn literalRequirementEdge(self: *const CheckedProcedureTemplateTable, requires_idx: u32) ?LiteralRequirementEdge {
@@ -23715,8 +23749,12 @@ const NestedProcSiteBuilder = struct {
     /// expression, with that binder: the procedure's source name ends in it.
     named_procs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx) = .empty,
     /// Each promoted local procedure's binder, with the procedure whose body
-    /// declares it: the procedure's source name begins with that one's.
+    /// declares it: the procedure's source name begins with that one's. This
+    /// includes a declaration in a described body
+    /// (`recordDescribedPromotions`).
     promoted_parents: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, SourceNameParent) = .empty,
+    /// Scratch of `recordDescribedPromotions`.
+    described_work: std.ArrayList(DescribedWork) = .empty,
     /// Whether the current scan is a hoisted root's entry wrapper's. A
     /// top-level value that always crashes is evaluated by both a constant's
     /// root and a hoisted root, so both scans reach its expression; a
@@ -23730,6 +23768,14 @@ const NestedProcSiteBuilder = struct {
         /// A defaulted field's expression, which no procedure encloses: the
         /// name begins with the field's (`nameProcedures`).
         default_root: CIR.Expr.Idx,
+    };
+
+    /// A node of a described body that `recordDescribedPromotions` has yet
+    /// to visit.
+    const DescribedWork = union(enum) {
+        expr: CIR.Expr.Idx,
+        statement: CIR.Statement.Idx,
+        generated_interpolation_segments: CIR.Expr.Idx,
     };
 
     const LocalProcUse = struct {
@@ -23786,6 +23832,7 @@ const NestedProcSiteBuilder = struct {
         self.local_proc_uses.deinit(self.allocator);
         self.named_procs.deinit(self.allocator);
         self.promoted_parents.deinit(self.allocator);
+        self.described_work.deinit(self.allocator);
         self.work.deinit(self.allocator);
     }
 
@@ -24090,10 +24137,208 @@ const NestedProcSiteBuilder = struct {
             .crash,
             .ellipsis,
             .anno_only,
+            => {},
+            // A described body is no code that runs: it holds no site, capture
+            // or selection. A local function the checker promoted out of it is
+            // still a template, whose name begins with the name of the
+            // procedure around the site.
+            .code_site => try self.recordDescribedPromotions(expr_id, owner),
+        }
+        self.endChildren(children);
+    }
+
+    /// Record the parent of every promoted local procedure that the described
+    /// body under the `Code` site `site` declares, at any depth, nested sites
+    /// included. The walk records nothing else. It does not enter a promoted
+    /// procedure's lambda: that is its own template's body, scanned with it.
+    fn recordDescribedPromotions(self: *NestedProcSiteBuilder, site: CIR.Expr.Idx, owner: NestedProcSiteOwner) Allocator.Error!void {
+        const work = &self.described_work;
+        std.debug.assert(work.items.len == 0);
+        defer work.clearRetainingCapacity();
+        try work.append(self.allocator, .{ .expr = site });
+        while (work.pop()) |item| switch (item) {
+            .statement => |statement_id| try self.pushDescribedStatement(statement_id, owner),
+            .generated_interpolation_segments => |expr_id| {
+                const data = self.bodies.exprData(expr_id);
+                if (data != .interpolation) {
+                    checkedArtifactInvariant("generated interpolation segments operand pointed at non-interpolation expression", .{});
+                }
+                try work.append(self.allocator, .{ .expr = data.interpolation.first });
+                for (data.interpolation.parts) |part| try work.append(self.allocator, .{ .expr = part });
+            },
+            .expr => |expr_id| {
+                if (self.inert) |inert| if (inert.isSet(@backingInt(expr_id))) continue;
+                const data = if (self.bodies.index().isCodeSite(expr_id)) data: {
+                    // A site that names a function, and a Code identity call,
+                    // hold a name only.
+                    const code_site = self.bodies.env.codeReificationSiteForNode(ModuleEnv.nodeIdxFrom(expr_id)) orelse continue;
+                    switch (code_site.kind) {
+                        .named_function, .template_callee => continue,
+                        .inline_lambda, .template, .template_call, .value => {},
+                    }
+                    break :data self.bodies.exprDataPastCodeSite(expr_id);
+                } else self.bodies.exprData(expr_id);
+                try self.pushDescribedChildren(expr_id, data);
+            },
+        };
+    }
+
+    /// Push the child expressions and statements of `expr_id`, whose data is
+    /// `data`, for `recordDescribedPromotions`. Patterns hold no statement.
+    fn pushDescribedChildren(self: *NestedProcSiteBuilder, expr_id: CIR.Expr.Idx, data: checked_bodies_mod.ExprData) Allocator.Error!void {
+        const bodies = &self.bodies;
+        switch (data) {
+            .closure => |closure| try self.pushDescribedExpr(closure.lambda),
+            .lambda => |lambda| try self.pushDescribedExpr(lambda.body),
+            .str => |segments| if (bodies.quoteIsCustom(@backingInt(expr_id))) {
+                try self.pushDescribedPlanArgs(bodies.quotePlan(@backingInt(expr_id)) orelse checkedArtifactInvariant("checked from_quote expression reached nested procedure site collection without a dispatch plan", .{}));
+            } else {
+                for (segments) |segment| try self.pushDescribedExpr(segment);
+            },
+            .list, .tuple => |items| for (items) |item| try self.pushDescribedExpr(item),
+            .match_ => |match| {
+                try self.pushDescribedExpr(match.cond);
+                for (match.branches) |branch_idx| {
+                    const branch = bodies.matchBranch(branch_idx);
+                    if (branch.guard) |guard| try self.pushDescribedExpr(guard);
+                    try self.pushDescribedExpr(branch.value);
+                }
+            },
+            .if_ => |if_| {
+                for (if_.branches) |branch_idx| {
+                    const branch = bodies.ifBranch(branch_idx);
+                    try self.pushDescribedExpr(branch.cond);
+                    try self.pushDescribedExpr(branch.body);
+                }
+                try self.pushDescribedExpr(if_.final_else);
+            },
+            .call => |call| {
+                try self.pushDescribedExpr(call.func);
+                for (call.args) |arg| try self.pushDescribedExpr(arg);
+            },
+            .record => |record| {
+                if (record.ext) |ext| try self.pushDescribedExpr(ext);
+                for (record.fields) |field| try self.pushDescribedExpr(bodies.recordFieldValue(field));
+            },
+            .block => |block| {
+                for (block.statements) |statement| try self.described_work.append(self.allocator, .{ .statement = statement });
+                try self.pushDescribedExpr(block.final_expr);
+            },
+            .tag => |tag| for (tag.args) |arg| try self.pushDescribedExpr(arg),
+            .nominal => |nominal| try self.pushDescribedExpr(nominal.backing_expr),
+            .binop => |binop| {
+                try self.pushDescribedExpr(binop.lhs);
+                try self.pushDescribedExpr(binop.rhs);
+            },
+            inline .unary_minus, .dbg, .expect => |child| try self.pushDescribedExpr(child),
+            .expect_err => |expect_err| try self.pushDescribedExpr(expect_err.expr),
+            .return_ => |ret| try self.pushDescribedExpr(ret.expr),
+            .field_access => |field| try self.pushDescribedExpr(field.receiver),
+            .dispatch_call,
+            .method_eq,
+            .type_dispatch_call,
+            => try self.pushDescribedPlanArgs(bodies.dispatchPlan(@backingInt(expr_id)) orelse checkedArtifactInvariant("checked dispatch expression reached nested procedure site collection without a static-dispatch plan", .{})),
+            .interpolation => |interpolation| if (bodies.interpolationIsBuiltinStr(expr_id)) {
+                try self.pushDescribedExpr(interpolation.first);
+                for (interpolation.parts) |part| try self.pushDescribedExpr(part);
+            } else {
+                try self.pushDescribedPlanArgs(bodies.dispatchPlan(@backingInt(expr_id)) orelse checkedArtifactInvariant("checked interpolation expression reached nested procedure site collection without a static-dispatch plan", .{}));
+            },
+            .numeral => if (bodies.numeralPlan(@backingInt(expr_id))) |plan_id| try self.pushDescribedPlanArgs(plan_id),
+            .structural_eq => |eq| {
+                try self.pushDescribedExpr(eq.lhs);
+                try self.pushDescribedExpr(eq.rhs);
+            },
+            .structural_hash => |h| {
+                try self.pushDescribedExpr(h.value);
+                try self.pushDescribedExpr(h.hasher);
+            },
+            .tuple_access => |access| try self.pushDescribedExpr(access.tuple),
+            .for_ => |for_| {
+                try self.pushDescribedExpr(for_.expr);
+                try self.pushDescribedExpr(for_.body);
+            },
+            .run_low_level => |run| for (run.args) |arg| try self.pushDescribedExpr(arg),
+            .runtime_error => |runtime_error| for (runtime_error.evaluated) |operand| try self.pushDescribedExpr(operand),
+            .hosted_lambda,
+            .lookup_local,
+            .lookup_external,
+            .lookup_required,
+            .break_,
+            .continue_,
+            .str_segment,
+            .bytes_literal,
+            .empty_list,
+            .empty_record,
+            .zero_argument_tag,
+            .crash,
+            .ellipsis,
+            .anno_only,
             .code_site,
             => {},
         }
-        self.endChildren(children);
+    }
+
+    fn pushDescribedExpr(self: *NestedProcSiteBuilder, expr_id: CIR.Expr.Idx) Allocator.Error!void {
+        try self.described_work.append(self.allocator, .{ .expr = expr_id });
+    }
+
+    fn pushDescribedPlanArgs(self: *NestedProcSiteBuilder, plan_id: static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
+        const raw = @backingInt(plan_id);
+        if (raw >= self.static_dispatch_plans.plans.items().len) {
+            checkedArtifactInvariant("checked template static-dispatch plan id was outside the plan table", .{});
+        }
+        const plan = self.static_dispatch_plans.plans.items()[raw];
+        for (plan.argsSlice(self.static_dispatch_plans)) |arg| switch (arg) {
+            .checked_expr => |expr| try self.pushDescribedExpr(expr),
+            .generated_interpolation_segments => |expr| try self.described_work.append(self.allocator, .{ .generated_interpolation_segments = expr }),
+            .generated_numeral, .generated_quote, .literal_pattern_value, .literal_pattern_conversion, .bound_capture_default => {},
+        };
+    }
+
+    /// Visit a statement of a described body for `recordDescribedPromotions`:
+    /// record a promoted procedure's parent, and push the expressions of the
+    /// other statements.
+    fn pushDescribedStatement(self: *NestedProcSiteBuilder, statement_id: CIR.Statement.Idx, owner: NestedProcSiteOwner) Allocator.Error!void {
+        switch (self.bodies.statementData(statement_id)) {
+            .promoted_proc => |promoted| {
+                std.debug.assert(self.bodies.index().isPromotedPattern(promoted.pattern));
+                try self.recordPromotedParent(promoted.pattern, owner);
+            },
+            .decl => |decl| try self.pushDescribedExpr(decl.expr),
+            .var_ => |var_| try self.pushDescribedExpr(var_.expr),
+            .reassign => |reassign| try self.pushDescribedExpr(reassign.expr),
+            inline .dbg, .expr, .expect => |child| try self.pushDescribedExpr(child),
+            .return_ => |ret| try self.pushDescribedExpr(ret.expr),
+            .for_ => |for_| {
+                try self.pushDescribedExpr(for_.expr);
+                try self.pushDescribedExpr(for_.body);
+            },
+            inline .while_, .infinite_loop, .breakable_loop => |while_| {
+                try self.pushDescribedExpr(while_.cond);
+                try self.pushDescribedExpr(while_.body);
+            },
+            .var_uninitialized, .crash, .break_, .continue_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+        }
+    }
+
+    /// Record that the declaration of the promoted local procedure `pattern`
+    /// stands where the scan is now: its parent is the innermost open site,
+    /// or else the scan's owner. A hoisted root's scan keeps the parent
+    /// another scan recorded (`hoisted_scan`).
+    fn recordPromotedParent(self: *NestedProcSiteBuilder, pattern: CIR.Pattern.Idx, owner: NestedProcSiteOwner) Allocator.Error!void {
+        const parent: SourceNameParent = if (self.open_sites.getLastOrNull()) |open_site|
+            .{ .site = @backingInt(open_site) }
+        else switch (owner) {
+            .template => |template| .{ .template = template.template },
+            .default_root => |root| .{ .default_root = root },
+        };
+        if (!self.hoisted_scan) {
+            try self.promoted_parents.put(self.allocator, pattern, parent);
+        } else {
+            const entry = try self.promoted_parents.getOrPut(self.allocator, pattern);
+            if (!entry.found_existing) entry.value_ptr.* = parent;
+        }
     }
 
     fn exitExpr(self: *NestedProcSiteBuilder, exit: ExprExit) void {
@@ -24197,20 +24442,7 @@ const NestedProcSiteBuilder = struct {
             // The promoted procedure's sites belong to its own template. When
             // a constant's scan also reaches a hoisted root's declaration, the
             // procedure or constant that scan reaches it in is its parent.
-            .promoted_proc => |promoted| {
-                const parent: SourceNameParent = if (self.open_sites.getLastOrNull()) |site|
-                    .{ .site = @backingInt(site) }
-                else switch (owner) {
-                    .template => |template| .{ .template = template.template },
-                    .default_root => |root| .{ .default_root = root },
-                };
-                if (!self.hoisted_scan) {
-                    try self.promoted_parents.put(self.allocator, promoted.pattern, parent);
-                } else {
-                    const entry = try self.promoted_parents.getOrPut(self.allocator, promoted.pattern);
-                    if (!entry.found_existing) entry.value_ptr.* = parent;
-                }
-            },
+            .promoted_proc => |promoted| try self.recordPromotedParent(promoted.pattern, owner),
             .var_ => |var_| {
                 try self.recordNamedProc(var_.pattern, var_.expr);
                 try self.pushPattern(var_.pattern, owner);
@@ -27742,7 +27974,7 @@ pub fn boundLeafDefiningStatements(allocator: Allocator, bodies: CheckedBodies) 
         const pattern = switch (bodies.statementData(statement)) {
             .decl => |decl| decl.pattern,
             .promoted_proc => |proc| proc.pattern,
-            .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => continue,
+            .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => continue,
         };
         binders.clearRetainingCapacity();
         try can.DependencyGraph.appendPatternBinders(bodies.env, pattern, &binders, &scratch, allocator);
@@ -27811,7 +28043,7 @@ pub fn appendBoundSiteLeaves(
                 continue;
             },
             .promoted_proc => continue,
-            .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+            .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .continue_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
         };
         if (read.folds) continue;
         if (sliceContains(CIR.Pattern.Idx, leaves.items, read.binder)) continue;
@@ -27930,7 +28162,7 @@ fn appendOuterReads(
                     try work.append(allocator, .{ .expr = loop.cond });
                     try work.append(allocator, .{ .expr = loop.body });
                 },
-                .crash, .break_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+                .crash, .break_, .continue_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
             },
             .interpolation_parts => |id| {
                 const interpolation = bodies.exprData(id).interpolation;
@@ -28021,7 +28253,7 @@ fn appendOuterReads(
                 },
                 // A lambda with no captures reads nothing around it. A
                 // literal's conversion reads only the literal.
-                .lambda, .hosted_lambda, .numeral, .str_segment, .bytes_literal, .lookup_external, .lookup_required, .empty_list, .empty_record, .zero_argument_tag, .runtime_error, .crash, .ellipsis, .anno_only, .break_ => {},
+                .lambda, .hosted_lambda, .numeral, .str_segment, .bytes_literal, .lookup_external, .lookup_required, .empty_list, .empty_record, .zero_argument_tag, .runtime_error, .crash, .ellipsis, .anno_only, .break_, .continue_ => {},
             },
         }
     }
@@ -28250,13 +28482,15 @@ const RowInstanceRelation = struct {
     }
 };
 
-/// The closed type occurrences of a descriptor method's owner in one
-/// module's bodies, where the method is bound to a polymorphic callable
-/// binding (`LiteralEdge.implicit`, design.md "Code Instance Tables"). The
-/// scan reads the types the description step's occurrence scan reads
+/// The type occurrences of a descriptor method's owner in one module's
+/// bodies, where the method is bound to a polymorphic callable binding
+/// (`LiteralEdge.implicit`, design.md "Code Instance Tables"). The scan
+/// reads the types the description step's occurrence scan reads
 /// (`code_reifier.ImplicitScan`): the type of each reached expression and
 /// pattern and each use substitution, closed over components, nominal
-/// arguments and nominal backings.
+/// arguments and nominal backings. One pass finds the closed occurrences in
+/// all bodies. The other finds the occurrences at the variables of a
+/// scheme, each with the innermost scheme around its expression.
 const ImplicitEdgeScan = struct {
     allocator: Allocator,
     store: *CheckedTypeStore,
@@ -28270,22 +28504,34 @@ const ImplicitEdgeScan = struct {
     /// The entry wrapper templates of this module's polymorphic constants.
     own_polymorphic: *const std.AutoHashMapUnmanaged(u32, void),
     found: std.ArrayListUnmanaged(Found) = .empty,
-    visited: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    /// The pass records open occurrences, else closed ones.
+    open: bool = false,
+    /// The scope of the expression the open pass reads.
+    scope: ?Scope = null,
+    visited: std.AutoHashMapUnmanaged(Visit, void) = .empty,
     /// The nominal instances whose backings the scan walked, by type
-    /// identity, so a recursive nominal stops.
-    backings: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    /// identity and scope, so a recursive nominal stops.
+    backings: std.AutoHashMapUnmanaged(Backing, void) = .empty,
     targets: std.AutoHashMapUnmanaged(NominalKey, [descriptor_methods.len]?Target) = .empty,
     work: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
 
     const descriptor_methods = std.enums.values(code_analyses.DescriptorMethod);
     const NominalKey = struct { module: [32]u8, decl: u32 };
     const Target = struct { binding: static_dispatch.CallableBindingTarget, template: canonical.ProcedureTemplateRef };
+    /// A template and its generalized local scope (null at the template's
+    /// root).
+    const Scope = struct { template: u32, scope: ?u32 };
+    const Visit = struct { ty: CheckedTypeId, scope: ?Scope };
+    const Backing = struct { identity: [32]u8, scope: ?Scope };
 
     const Found = struct {
         method: code_analyses.DescriptorMethod,
         target: Target,
         owner: CheckedTypeId,
         expr: CIR.Expr.Idx,
+        /// The innermost scheme around an open occurrence; null for a
+        /// closed one.
+        scope: ?Scope,
     };
 
     fn deinit(self: *ImplicitEdgeScan) void {
@@ -28320,7 +28566,7 @@ const ImplicitEdgeScan = struct {
         self.work.clearRetainingCapacity();
         try self.work.append(allocator, ty);
         while (self.work.pop()) |current| {
-            if ((try self.visited.getOrPut(allocator, current)).found_existing) continue;
+            if ((try self.visited.getOrPut(allocator, .{ .ty = current, .scope = self.scope })).found_existing) continue;
             switch (self.store.payload(current)) {
                 .pending, .err, .flex, .rigid, .empty_record, .empty_tag_union, .field_kind => {},
                 .alias => |alias| try self.work.append(allocator, alias.backing),
@@ -28348,12 +28594,12 @@ const ImplicitEdgeScan = struct {
         const allocator = self.allocator;
         // A builtin's methods are Builtin's, which binds none to a computed
         // callable.
-        if (nominal.builtin == null) {
+        // An open occurrence is found in the pass that knows its scope.
+        if (nominal.builtin == null and try self.store.rootContainsIdentityVariables(ty) == self.open) {
             const targets = try self.targetsOf(nominal);
             for (descriptor_methods, targets) |method, maybe_target| {
                 const target = maybe_target orelse continue;
-                if (try self.store.rootContainsIdentityVariables(ty)) break;
-                try self.found.append(allocator, .{ .method = method, .target = target, .owner = ty, .expr = expr });
+                try self.found.append(allocator, .{ .method = method, .target = target, .owner = ty, .expr = expr, .scope = self.scope });
             }
         }
         try self.work.appendSlice(allocator, nominal.args);
@@ -28361,7 +28607,7 @@ const ImplicitEdgeScan = struct {
         if (nominal.args.len == 0) return try self.work.append(allocator, backing);
         // The backing reads the declaration's formal arguments, each the
         // argument given here.
-        if ((try self.backings.getOrPut(allocator, try literalRequirementTypeIdentity(self.store, self.orderer, ty))).found_existing) return;
+        if ((try self.backings.getOrPut(allocator, .{ .identity = try literalRequirementTypeIdentity(self.store, self.orderer, ty), .scope = self.scope })).found_existing) return;
         const view = self.store.view();
         const declaration = view.nominalDeclarationForPayload(nominal) orelse
             checkedArtifactInvariant("a nominal with a backing has no declaration", .{});
@@ -28714,13 +28960,20 @@ fn publishLiteralArgumentRoots(
         // The constant's canonical instance stands for it, so nothing asks
         // for the constant's own root.
         root.request_eligibility = .ineligible;
-        const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
-        if (slot.found_existing) checkedArtifactInvariant("a polymorphic constant's own value was required twice", .{});
-        slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
+        // The own requirement is the instance root's evaluation slot, which
+        // the root never fills, so no edge may share it: it is not in the
+        // index that forwarded requirements use. An implicit edge that the
+        // wrapper holds at its own variables forwards the same site at the
+        // same type, and gets a requirement of its own (design.md
+        // "Polymorphic Constants").
+        if (builtin.mode == .debug) for (entry.value_ptr.list.items) |requirement| {
+            if (requirement.edge == .literal and requirement.site.kind == .constant_instance) checkedArtifactInvariant("a polymorphic constant's own value was required twice", .{});
+        };
+        const own_requirement: u32 = @intCast(entry.value_ptr.list.items.len);
         try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = try typeRootForIdentity(allocator, &type_roots, identity, ty), .edge = .literal, .callee_requirement = 0 });
         try polymorphic_constants.append(allocator, .{
             .template = template_index,
-            .requirement = slot.value_ptr.*,
+            .requirement = own_requirement,
             .root = root.id,
             .ty = ty,
             .owner_expr = root.expr.get() orelse checkedArtifactInvariant("a polymorphic constant's root has no expression", .{}),
@@ -28795,13 +29048,15 @@ fn publishLiteralArgumentRoots(
                 leaf_sources.types = store.view();
                 for (site_nodes.items) |node_idx| {
                     const site_expr: CIR.Expr.Idx = @fromBackingInt(@intCast(node_idx));
-                    if (!bodies.index().reachesExpr(site_expr)) continue;
+                    // The sites the description walk reads, as the
+                    // inventory's record of the call's leaves has them.
+                    if (!bodies.index().isCodeSite(site_expr) or !bodies.index().reachesExpr(site_expr)) continue;
                     try appendBoundSiteLeaves(allocator, leaf_sources, site_expr, &leaves, &elems);
                 }
                 try elems.append(allocator, template.checked_fn_root);
                 const ty = try appendExplicitCheckedTypePayload(allocator, store, .{ .tuple = try allocator.dupe(CheckedTypeId, elems.items) });
 
-                const key = scopeKeyOf(@intCast(template_index), scope);
+                const key = SchemeKey.of(scopeKeyOf(@intCast(template_index), scope));
                 const entry = try scope_states.getOrPut(allocator, key);
                 if (!entry.found_existing) entry.value_ptr.* = .{};
                 const site: LiteralSite = .{ .module = owner_artifact, .node = @backingInt(call), .kind = .bound_call };
@@ -28812,19 +29067,6 @@ fn publishLiteralArgumentRoots(
             }
         }
     }
-    {
-        const span = template_iterator_refs.default_plan_refs;
-        for (plans.template_refs.items()[span.start..][0..span.len]) |plan_id| {
-            const plan = plans.plans.items()[@backingInt(plan_id)];
-            if (literalKindOfPlan(plans, plan) == null) continue;
-            switch (plan.resolution) {
-                .evidence_dependent, .direct_parametric => checkedArtifactInvariant("a defaulted field expression's literal has no scheme to carry its obligation", .{}),
-                .direct_closed, .checked_error, .@"unreachable", .structural => {},
-                .direct_pending => checkedArtifactInvariant("a literal conversion plan was left pending at literal argument publication", .{}),
-            }
-        }
-    }
-
     // The edges: every instantiation of a scheme inside this module.
     const ScopeRef = struct { module: CheckedModuleDigest, id: DispatchScopeId };
     // A defaulted-field expression a construction's omission instantiates:
@@ -29154,11 +29396,14 @@ fn publishLiteralArgumentRoots(
             try self.edge_walk.nodes(self, null);
         }
 
-        /// The edge of the contract call `node_id`, at type `callable_ty`, of
-        /// contract `id`: the node's substitution with each variable the
-        /// contract renamed replaced by the type of the relation it renamed.
+        /// The edge of the codec contract call `node_id`, at type
+        /// `callable_ty`, of contract `id`: the node's substitution with each
+        /// variable the contract renamed replaced by the type of the
+        /// relation it renamed.
         pub fn contractCall(self: *@This(), id: static_dispatch.GeneratedCodecDerivationId, callable_ty: CheckedTypeId, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!void {
             const derivation = self.plans.generated_codec_derivations.items()[@backingInt(id)];
+            // The walk gives the calls of a comparison contract as nodes.
+            std.debug.assert(!derivation.kind.isComparison());
             const node = self.plans.evidenceNode(node_id);
             switch (node.target.kind) {
                 .procedure => |procedure| {
@@ -29182,7 +29427,7 @@ fn publishLiteralArgumentRoots(
                     });
                 },
                 // As for any other node (`evidenceNode`).
-                .local_proc, .structural, .callable_binding => {},
+                .local_proc, .structural, .callable_binding => try self.evidenceNode(node_id, node),
             }
         }
 
@@ -29361,12 +29606,15 @@ fn publishLiteralArgumentRoots(
 
         const UseInstantiation = struct { callee: CalleeRef, subst: []const CheckedTypeId, instance_ty: CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence };
 
-        /// The use `expr` of `callee` as checking recorded it.
+        /// The use `expr` of `callee` as checking recorded it. The instance
+        /// is the type of the value the use reads. At a value site that is
+        /// the value's own type, not the `Code` its node holds (design.md
+        /// "Value Code Positions").
         fn recordedUse(self: *const @This(), callee: CalleeRef, expr: CIR.Expr.Idx) UseInstantiation {
             return .{
                 .callee = callee,
                 .subst = self.plans.siteSubstitution(expr) orelse &.{},
-                .instance_ty = self.bodies.exprType(expr),
+                .instance_ty = self.bodies.exprTypeOpeningValueSite(expr),
                 .evidence = self.plans.siteEvidence(expr) orelse &.{},
             };
         }
@@ -29401,7 +29649,7 @@ fn publishLiteralArgumentRoots(
             try name_actuals.appendSlice(self.allocator, actuals);
             var relation: RowInstanceRelation = .{ .allocator = self.allocator, .store = self.store, .formals = &name_formals, .actuals = &name_actuals };
             defer relation.deinit();
-            try relation.relate(self.bodies.patternType(binder), self.bodies.exprType(record.expr));
+            try relation.relate(self.bodies.patternType(binder), self.bodies.exprTypeOpeningValueSite(record.expr));
             var substitution = CheckedTypeSubstitution.init(self.allocator, name_formals.items, name_actuals.items);
             defer substitution.deinit();
             var reached: SubstitutionReach = .{ .allocator = self.allocator };
@@ -29697,12 +29945,15 @@ fn publishLiteralArgumentRoots(
         });
     }
 
-    // Each closed type occurrence of a descriptor method's owner, where the
-    // method is bound to a polymorphic callable binding, is the call the
-    // compiler makes of the method there (design.md "Code Instance
-    // Tables"). The edge is held by no template. It instantiates the
-    // binding's entry wrapper so that the method takes the owner first, so
-    // the instance at the owner type is a root of this module.
+    // Each type occurrence of a descriptor method's owner, where the method
+    // is bound to a polymorphic callable binding, is the call the compiler
+    // makes of the method there (design.md "Code Instance Tables"). The
+    // edge instantiates the binding's entry wrapper so that the method
+    // takes the owner first. At a closed owner it is held by no template,
+    // so the instance at the owner type is a root of this module. At an
+    // owner over the variables of a scheme, the innermost scheme around the
+    // occurrence holds it, and the instance is forwarded to the scheme's
+    // callers.
     var implicit_edges = std.ArrayListUnmanaged(LiteralImplicitEdge).empty;
     defer implicit_edges.deinit(allocator);
     {
@@ -29739,15 +29990,41 @@ fn publishLiteralArgumentRoots(
                     try scan.occurrences(expr, ty);
                 };
             }
+            // An occurrence at the variables of a scheme is held by the
+            // innermost scheme around its expression. A defaulted field
+            // expression has no scheme, so it has no such occurrence.
+            scan.open = true;
+            for (template_iterator_refs.type_site_spans, 0..) |span, template_index| {
+                const sites = template_iterator_refs.type_sites[span.start..][0..span.len];
+                const site_scopes = template_iterator_refs.type_site_scopes[span.start..][0..span.len];
+                for (sites, site_scopes) |expr, site_scope| {
+                    scan.scope = .{ .template = @intCast(template_index), .scope = switch (site_scope) {
+                        .root => null,
+                        .generalized => |id| @backingInt(id),
+                    } };
+                    try scan.occurrences(expr, bodies.exprType(expr));
+                    if (plans.siteSubstitution(expr)) |subst| for (subst) |ty| {
+                        if (store.payloadTag(ty) == .field_kind) continue;
+                        try scan.occurrences(expr, ty);
+                    };
+                }
+            }
         }
-        const SeenKey = struct { method: code_analyses.DescriptorMethod, module: [32]u8, binding: u32, owner: [32]u8 };
+        const SeenKey = struct { method: code_analyses.DescriptorMethod, module: [32]u8, binding: u32, owner: [32]u8, holder: LiteralImplicitEdge.Holder };
         var seen = std.AutoHashMapUnmanaged(SeenKey, void).empty;
         defer seen.deinit(allocator);
         var formals = std.ArrayListUnmanaged(CheckedTypeId).empty;
         defer formals.deinit(allocator);
         for (scan.found.items) |found| {
             const owner_identity = try literalRequirementTypeIdentity(store, &identity_orderer, found.owner);
-            const seen_key: SeenKey = .{ .method = found.method, .module = found.target.binding.module.bytes, .binding = @backingInt(found.target.binding.template), .owner = owner_identity };
+            const scope: ?ScopeKey = if (found.scope) |at| .{ .template = at.template, .scope = at.scope } else null;
+            const holder: LiteralImplicitEdge.Holder = if (scope) |at| switch (SchemeKey.of(at)) {
+                .template => |template| .{ .template = @fromBackingInt(template) },
+                .scope => |id| .{ .scope = @fromBackingInt(id) },
+                // An occurrence's scope names a template and a scope only.
+                .default, .inspect_use => checkedArtifactInvariant("a type occurrence is held by a default or an inspection use", .{}),
+            } else .none;
+            const seen_key: SeenKey = .{ .method = found.method, .module = found.target.binding.module.bytes, .binding = @backingInt(found.target.binding.template), .owner = owner_identity, .holder = holder };
             if ((try seen.getOrPut(allocator, seen_key)).found_existing) continue;
             // The wrapper's scheme in this module's store.
             const tref = found.target.template;
@@ -29785,13 +30062,14 @@ fn publishLiteralArgumentRoots(
                 .owner = found.owner,
                 .callable = callable,
                 .expr = found.expr,
+                .holder = holder,
             });
             try collector.add(.{
                 .key = .{ .implicit = edge_index },
                 .callee = .{ .template = tref },
                 .subst = subst,
                 .instance_ty = callable,
-                .scope = null,
+                .scope = scope,
                 .owner_expr = found.expr,
             });
         }
@@ -30170,9 +30448,10 @@ fn publishLiteralArgumentRoots(
                 } else {
                     // Checking validates a codec relation that mentions a
                     // scheme's variable at each use of the scheme, so a
-                    // contract's relation is closed, or a template's own
-                    // instance that no use fixes.
-                    std.debug.assert(edge.key != .derivation_call); // contract relations mention no scheme variable
+                    // codec contract's relation is closed, or a template's
+                    // own instance that no use fixes. A comparison
+                    // contract's calls are `.node` edges.
+                    std.debug.assert(edge.key != .derivation_call); // codec relations mention no scheme variable
                     const scope_key = SchemeKey.of(edge.scope orelse checkedArtifactInvariant("an edge no scheme encloses instantiates a literal obligation at an open type", .{}));
                     const state = try scope_states.getOrPut(allocator, scope_key);
                     if (!state.found_existing) state.value_ptr.* = .{};
@@ -30329,8 +30608,6 @@ fn publishLiteralArgumentRoots(
         errdefer pattern_edges.deinit(allocator);
         var derivation_edges = std.ArrayListUnmanaged(LiteralDerivationEdgeEntry).empty;
         errdefer derivation_edges.deinit(allocator);
-        var canonical_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
-        errdefer canonical_edges.deinit(allocator);
         var demand = try allocator.alloc(std.ArrayListUnmanaged(ComptimeRootId), template_count);
         defer {
             for (demand) |*list| list.deinit(allocator);
@@ -30342,16 +30619,27 @@ fn publishLiteralArgumentRoots(
         var requirement_subst_pool = std.ArrayListUnmanaged(CheckedTypeId).empty;
         errdefer requirement_subst_pool.deinit(allocator);
         for (edges.items, edge_args.items, edge_templates.items) |edge, args, holders| {
+            // A canonical instantiation is held by no template, and its
+            // frame derives its literal arguments from its types.
+            if (edge.key == .canonical) continue;
             // A requirement's invocation is held by no template. Only a
-            // requirement whose solution was sealed records its edge, with
-            // no arguments too: its presence says the solution was sealed
-            // (design.md "Code Instance Tables"). The frame of any other
-            // derives its literal arguments from its types.
+            // function requirement whose solution was sealed records its
+            // edge, with no arguments too: its presence says the solution
+            // was sealed (design.md "Code Instance Tables"). The frame of any
+            // other derives its literal arguments from its types, and so
+            // does the read of a required value, which has no closing use
+            // (design.md "Platform-Required Values").
             const requirement_use: ?code_reifier.RequirementUse = switch (edge.key) {
                 .requirement => |requirement| use: {
                     const use = for (requirement_uses) |candidate| {
                         if (candidate.requires_idx == requirement.requires_idx) break candidate;
-                    } else checkedArtifactInvariant("a requirement edge has no platform requirement use", .{});
+                    } else {
+                        const solution = for (requirement_solutions) |candidate| {
+                            if (candidate.requires_idx == requirement.requires_idx) break candidate;
+                        } else checkedArtifactInvariant("a requirement edge has no platform requirement solution", .{});
+                        if (solution.is_function) checkedArtifactInvariant("a function requirement edge has no platform requirement use", .{});
+                        continue;
+                    };
                     if (use.sealed == null) continue;
                     break :use use;
                 },
@@ -30398,6 +30686,7 @@ fn publishLiteralArgumentRoots(
                     const template_ref = switch (edge.callee) {
                         .template => |template_ref| template_ref,
                         .scope => checkedArtifactInvariant("a requirement edge instantiates a local scope", .{}),
+                        .default => checkedArtifactInvariant("a requirement edge instantiates a default", .{}),
                     };
                     // The frame's types are the ones the sealed solution
                     // fixes the scheme's variables to.
@@ -30424,7 +30713,7 @@ fn publishLiteralArgumentRoots(
                     implicit.args = arg_span;
                 },
                 .literal => checkedArtifactInvariant("a literal obligation's own literal is no edge", .{}),
-                .canonical => |template| try canonical_edges.append(allocator, .{ .key = @backingInt(template), .args = arg_span }),
+                .canonical => unreachable, // the loop skips canonical edges above
             }
         }
         std.sort.pdq(LiteralEdgeEntry, node_edges.items, {}, literalEdgeEntryLessThan);
@@ -30434,7 +30723,6 @@ fn publishLiteralArgumentRoots(
         templates.literal_omission_edges = .fromOwnedSlice(try omission_edges.toOwnedSlice(allocator));
         std.sort.pdq(LiteralEdgeEntry, pattern_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralDerivationEdgeEntry, derivation_edges.items, {}, literalDerivationEdgeEntryLessThan);
-        std.sort.pdq(LiteralEdgeEntry, canonical_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralRequirementEdge, requirement_edges.items, {}, literalRequirementEdgeLessThan);
         templates.literal_requirement_edges.deinit(allocator);
         templates.literal_requirement_edges = .fromOwnedSlice(try requirement_edges.toOwnedSlice(allocator));
@@ -30452,8 +30740,6 @@ fn publishLiteralArgumentRoots(
         templates.literal_pattern_base_edges = .fromOwnedSlice(try pattern_edges.toOwnedSlice(allocator));
         templates.literal_derivation_edges.deinit(allocator);
         templates.literal_derivation_edges = .fromOwnedSlice(try derivation_edges.toOwnedSlice(allocator));
-        templates.literal_canonical_edges.deinit(allocator);
-        templates.literal_canonical_edges = .fromOwnedSlice(try canonical_edges.toOwnedSlice(allocator));
 
         var demand_pool = std.ArrayListUnmanaged(ComptimeRootId).empty;
         errdefer demand_pool.deinit(allocator);
@@ -32940,11 +33226,11 @@ pub const LiteralEdge = union(enum(u8)) {
     omission: u32,
     derivation_call: DerivationCallEdge,
     /// The call the compiler makes of a descriptor method (`to_inspect`,
-    /// `is_eq`, `to_hash`) at a closed type occurrence of its owner in this
+    /// `is_eq`, `to_hash`) at a type occurrence of its owner in this
     /// module, where the method is bound to a polymorphic callable binding
     /// (design.md "Code Instance Tables"): an index of
-    /// `CheckedProcedureTemplateTable.literal_implicit_edges`. It is held by
-    /// no template.
+    /// `CheckedProcedureTemplateTable.literal_implicit_edges`. At a closed
+    /// owner it is held by no template; at an open one, by its `holder`.
     implicit: u32,
 
     /// Only the base lookup itself belongs to the pattern root. References
@@ -32968,16 +33254,17 @@ pub const LiteralEdge = union(enum(u8)) {
     }
 };
 
-/// The call the compiler makes of a descriptor method at a closed type
-/// occurrence of its owner (`LiteralEdge.implicit`): the binding's entry
-/// wrapper instantiated so that the method takes the owner first.
+/// The call the compiler makes of a descriptor method at a type occurrence
+/// of its owner (`LiteralEdge.implicit`): the binding's entry wrapper
+/// instantiated so that the method takes the owner first.
 pub const LiteralImplicitEdge = struct {
     method: code_analyses.DescriptorMethod,
     /// The method's polymorphic callable binding.
     binding: static_dispatch.CallableBindingTarget,
     /// The binding's entry wrapper, whose scheme the edge instantiates.
     template: canonical.ProcedureTemplateRef,
-    /// The closed owner type, in this module's store.
+    /// The owner type, in this module's store: closed, or over the
+    /// variables of `holder`.
     owner: CheckedTypeId,
     /// The method's function at the owner: the binding's value type at
     /// `subst`.
@@ -32990,6 +33277,16 @@ pub const LiteralImplicitEdge = struct {
     /// The first expression whose type holds the occurrence, where a report
     /// points.
     expr: CIR.Expr.Idx,
+    /// The scheme that holds the edge: none at a closed owner, else the
+    /// innermost scheme around the occurrence, whose literal requirements
+    /// take the instance.
+    holder: Holder,
+
+    pub const Holder = union(enum(u8)) {
+        none,
+        template: canonical.CheckedProcedureTemplateId,
+        scope: DispatchScopeId,
+    };
 };
 
 /// A platform requirement's invocation of this module's procedure `template`.
@@ -45789,7 +46086,7 @@ pub fn publishFromTypedModule(
     const requirement_uses = try platformRequirementClosingUses(
         allocator,
         module,
-        .{ .current_owner = artifact_key.digest(), .direct = inputs.imports, .available = inputs.available_artifacts, .relations = inputs.relation_artifacts },
+        .{ .current_owner = artifact_key.digest(), .direct = inputs.imports, .available = inputs.available_artifacts, .relations = inputs.relation_artifacts, .index = &dependency_views },
         &checked_type_publication.store,
         &top_level_values,
         requirement_solutions,
@@ -48059,8 +48356,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x61, 0xC7, 0xE9, 0x94, 0x29, 0x79, 0xDE, 0x6E, 0xCA, 0x49, 0xC3, 0xF2, 0x2C, 0xEE, 0xCE, 0xA1,
-        0x8B, 0xA6, 0x82, 0x13, 0x14, 0xB3, 0x60, 0xCA, 0x37, 0x9F, 0xD2, 0x36, 0x53, 0xFA, 0xE0, 0xEC,
+        0x07, 0x44, 0xFB, 0x14, 0xBA, 0x9B, 0x65, 0x1E, 0xBD, 0x9E, 0x34, 0xBB, 0xE2, 0x10, 0x36, 0xC0,
+        0xEF, 0x25, 0xFC, 0xFF, 0xF0, 0x0D, 0x7A, 0x7A, 0x4F, 0xCC, 0xFA, 0x50, 0x7B, 0xBA, 0xB3, 0x29,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

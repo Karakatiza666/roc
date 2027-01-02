@@ -10,6 +10,7 @@
 const std = @import("std");
 const compile = @import("compile");
 const pos = @import("position.zig");
+const source_symbols = @import("source_symbols.zig");
 
 const Allocator = std.mem.Allocator;
 const default_app = compile.default_app;
@@ -116,6 +117,40 @@ pub const StagedDocument = struct {
     /// document, and `path` itself for any other file.
     pub fn modulePath(self: *const StagedDocument, path: []const u8) []const u8 {
         return if (std.mem.eql(u8, path, self.user_path)) self.staged_path else path;
+    }
+
+    /// The document's text after `edit`, an edit of the staged source. Null
+    /// when the edit changes text that staging wrote or rewrote, which the
+    /// document does not have.
+    pub fn editedDocumentText(self: *const StagedDocument, allocator: Allocator, edit: *const source_symbols.Edit) Allocator.Error!?[]u8 {
+        const body_start: u32 = @intCast(self.staged.body_start);
+        const header_len: u32 = @intCast(self.staged.header_len);
+        // Staging can write text after the user's source too.
+        const staged_body_end: u32 = @intCast(self.staged.original_source.len + self.staged.header_len);
+        for (edit.regions.items) |change| {
+            const start = change.before.start.offset;
+            const end = change.before.end.offset;
+            if (start < body_start + header_len and end > body_start) return null;
+            if (!self.staged.prefix_verbatim and start < body_start) return null;
+            if (end > staged_body_end) return null;
+        }
+        const edited_header_start = edit.mapOffset(body_start);
+        const prefix = if (self.staged.prefix_verbatim)
+            edit.text.items[0..edited_header_start]
+        else
+            self.staged.original_source[0..body_start];
+        const body = edit.text.items[edited_header_start + header_len .. edit.mapOffset(staged_body_end)];
+        return try std.mem.concat(allocator, u8, &.{ prefix, body });
+    }
+
+    /// The module offset of a position a report gives in the document. A
+    /// position in a header that staging rewrote keeps its document offset:
+    /// no rename edits that text (`editedDocumentText` refuses such an
+    /// edit), so the offset names the same text in the document before and
+    /// after a rename, and it is below every offset in the body.
+    pub fn reportOffset(self: *const StagedDocument, offset: u32) u32 {
+        if (offset >= self.staged.body_start) return @intCast(offset + self.staged.header_len);
+        return offset;
     }
 
     /// The staged offset of an offset in the document's current text, which

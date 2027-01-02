@@ -745,7 +745,7 @@ Sql :: {}.{
 		Dec => Ok("NUMERIC")
 		F64 => Ok("DOUBLE PRECISION")
 		Named(_, _, backing) => Sql.column_type(backing, extensions)
-		Opaque(name, id, _) => match extensions.join_map(|e| e.types).find_first(|entry| entry.type == id) {
+		Abstract(name, id, _) => match extensions.join_map(|e| e.types).find_first(|entry| entry.type == id) {
 			Ok(entry) => Ok(entry.column)
 			Err(_) => Err(BadSchema("`${name}` has no column type; pass an extension that covers it"))
 		}

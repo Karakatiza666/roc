@@ -1474,6 +1474,27 @@ const Rebuild = struct {
         if (select.items.len == 0) for (0..tys.len) |k| {
             if (self.p.outputRead(n, @intCast(k))) try select.append(self.gpa, @intCast(k));
         };
+        // Per old output that N13g takes out of the switch: its value.
+        var repl: []Ref = &.{};
+        errdefer self.gpa.free(repl);
+        if (!self.opts.raw and select.items.len > 1 and self.b.algorithmOn(.invariant_output)) {
+            // A switch with no output is an exiting switch, so where every
+            // output is invariant the first stays, and the table row of N13g
+            // takes the switch in the next build of it.
+            var kept: usize = 0;
+            for (select.items) |k| {
+                const value_of = try self.invariantOutput(arms, old_names, args[0], k, tys[k]) orelse {
+                    select.items[kept] = k;
+                    kept += 1;
+                    continue;
+                };
+                if (repl.len == 0) repl = try self.gpa.alloc(Ref, tys.len);
+                repl[k] = value_of;
+                self.b.algorithmFired(.invariant_output);
+            }
+            if (kept == 0) kept = 1;
+            select.shrinkRetainingCapacity(kept);
+        }
         const new_tys = try self.gpa.alloc(TyId, select.items.len);
         defer self.gpa.free(new_tys);
         for (select.items, new_tys) |k, *t| t.* = tys[k];
@@ -1535,7 +1556,52 @@ const Rebuild = struct {
             try self.b.make(spec)
         else
             Ref.of(try self.b.exitingSwitch(args[0], new_arms, joins, aux));
-        try self.nodes.put(self.gpa, n, .{ .ref = ref, .outs = outs, .width = @intCast(select.items.len) });
+        try self.nodes.put(self.gpa, n, .{ .ref = ref, .outs = outs, .repl = repl, .width = @intCast(select.items.len) });
+    }
+
+    // N13g: the value of output `k` of the value switch whose old arms are
+    // `arms`, where every live arm ends with one and the same value from
+    // outside the arm, of the output's type `ty`. Null for any other output.
+    // The value is read outside the switch, so it is built before the arms.
+    fn invariantOutput(self: *Rebuild, arms: []const RegionId, names: ?[]const NameId, scrutinee: Ref, k: u32, ty: TyId) Allocator.Error!?Ref {
+        const s = self.store();
+        var found: ?Ref = null;
+        for (arms, 0..) |arm, i| {
+            if (names) |all| if (!self.b.tagLive(scrutinee, all[i])) continue;
+            const old = s.refSlice((self.valueEnd(arm) orelse return null).refs)[k];
+            const inside = switch (old.kind) {
+                .row_param, .input => false,
+                .region_param => s.encloses(arm, old.regionId()),
+                .node => s.encloses(arm, self.p.info.get(self.p.aliasOf(old.nodeId())).?.place),
+            };
+            if (inside) return null;
+            const new = self.mapRef(old);
+            if (found) |first| {
+                if (!std.meta.eql(first, new)) return null;
+            } else found = new;
+        }
+        const value = found orelse return null;
+        return if (self.b.store.refTy(self.b.row, value) == ty) value else null;
+    }
+
+    // The end that gives the outputs of the value arm `r`: its own, or that
+    // of the join its exiting switches continue in.
+    fn valueEnd(self: *const Rebuild, r: RegionId) ?ir.End {
+        const s = self.store();
+        var at = r;
+        while (true) {
+            const end = s.region(at).end;
+            switch (end.kind) {
+                .value => return end,
+                .branch => {
+                    const nd = s.node(NodeId.of(end.target));
+                    const joins = s.regionSlice(nd.regions)[nd.payload..];
+                    if (joins.len != 1) return null;
+                    at = joins[0];
+                },
+                .open, .jump, .return_, .continue_, .break_ => return null,
+            }
+        }
     }
 };
 
@@ -1593,4 +1659,42 @@ test "inlining a call over a narrower argument drops the arms of the tags the ar
     var strict = try eval.Evaluator.init(arena.allocator(), &store, &types, .strict);
     try testing.expect((try strict.run(main, &.{.{ .tag = .{ .name = names[1], .payload = &.{} } }})).eql(.{ .int = 2 }));
     try testing.expect((try strict.run(main, &.{.{ .tag = .{ .name = names[2], .payload = &.{} } }})).eql(.{ .int = 3 }));
+}
+
+test "N13g: an output that every arm gives as one outside value leaves a switch of several, and the knockout stops it" {
+    for ([_]bool{ false, true }) |off| {
+        var store = ir.Store.init(testing.allocator);
+        defer store.deinit();
+        var types = types_mod.Types.init(testing.allocator);
+        defer types.deinit();
+        var b = Builder.init(testing.allocator, &store, &types);
+        defer b.deinit();
+        if (off) b.hooks.algorithms_off.insert(.invariant_output);
+        const i64_ty = try types.intTy(.i64);
+        const bool_ty = try types.boolTy();
+        const pair = try types.tupleTy(&.{ i64_ty, i64_ty });
+
+        // f(c, x, y) = { (a, b) = if c (x, y) else (x, 1); (a, b) }
+        const row = try b.beginRow(&.{ bool_ty, i64_ty, i64_ty }, pair);
+        var arms: [2]RegionId = undefined;
+        arms[0] = try b.openArm(Ref.rowParam(0), 0);
+        try b.close(.{ .value = &.{ Ref.rowParam(1), try b.litInt(i64_ty, 1) } });
+        arms[1] = try b.openArm(Ref.rowParam(0), 1);
+        try b.close(.{ .value = &.{ Ref.rowParam(1), Ref.rowParam(2) } });
+        const sw = (try b.switchOn(Ref.rowParam(0), &arms, &.{}, &.{ i64_ty, i64_ty }, &.{})).nodeId();
+        try b.endRow(.{ .value = &.{try b.tuple(pair, &.{ Ref.node(sw, 0), Ref.node(sw, 1) })} });
+
+        var returns = try live_mod.Returns.init(testing.allocator, &store);
+        defer returns.deinit(testing.allocator);
+        var p = try place.plan(testing.allocator, &store, &returns, row, .simplify);
+        defer p.deinit();
+        try run(testing.allocator, &b, &p, .{});
+
+        const end = store.region(store.row(row).body).end;
+        const result = store.node(store.refSlice(end.refs)[0].nodeId());
+        const components = store.refSlice(result.args);
+        try testing.expectEqual(off, components[0].kind == .node);
+        try testing.expectEqual(@as(usize, if (off) 2 else 1), store.tySlice(store.node(components[1].nodeId()).tys).len);
+        if (!off) try testing.expectEqual(Ref.rowParam(1), components[0]);
+    }
 }
